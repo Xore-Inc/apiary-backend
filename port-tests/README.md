@@ -8,7 +8,7 @@ so results reflect actual parity, not fixtures.
 ## Prerequisites
 
 - Elasticsearch reachable (default `http://127.0.0.1:19200`). On the
-  devbox that's a tunnel: `ssh -N -L 19200:172.16.1.12:9200 xore@192.168.1.250 &`
+  devbox that's a tunnel: `ssh -N -L 19200:172.16.1.12:9200 xore@$HOMESERVER_HOST &`
   (it dies occasionally — restart it before blaming a failure on code).
 - Rust toolchain (`cargo`) and Node 22+ / `npm ci` done in `frontend-next/`.
 
