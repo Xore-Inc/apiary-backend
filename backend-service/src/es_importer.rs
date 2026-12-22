@@ -1524,4 +1524,23 @@ mod tests {
         let doc = build_document(&Source { id_fields: &[], ..source("X", "label", "idx", "*") }, &payload);
         assert_eq!(doc["file"]["hash"]["sha256"], "deadbeef");
     }
+
+    /// Every file the analysis workers promise beside a result has a source
+    /// here, in the same folder and with the same content type.
+    #[test]
+    fn every_analysis_artifact_of_the_contract_is_imported() {
+        let runs: serde_json::Value = serde_json::from_str(include_str!("../contracts/analysis/runs.json")).unwrap();
+        let sources = sources();
+        let mut seen = 0;
+        for run in runs["runs"].as_array().unwrap() {
+            let dir = run["result"]["dir"].as_str().unwrap();
+            for artifact in run["artifacts"].as_array().unwrap() {
+                let name = artifact["name"].as_str().unwrap().replace("{sha256}", &"a".repeat(64));
+                let source = sources.iter().find(|s| s.env == dir && s.binary && glob_matches(s.glob, &name)).unwrap_or_else(|| panic!("nothing imports {name}"));
+                assert_eq!(source.content_type, artifact["content_type"].as_str(), "{name}");
+                seen += 1;
+            }
+        }
+        assert!(seen > 0);
+    }
 }

@@ -1,0 +1,143 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Result of a Rev-Deck run",
+  "type": "object",
+  "properties": {
+    "contract_version": {
+      "type": "string",
+      "pattern": "^1\\.\\d+$",
+      "description": "version in runs.json; a result without it is 1.0"
+    },
+    "version": {
+      "const": 2
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "requested_at": {
+      "type": "string",
+      "description": "ISO 8601, UTC"
+    },
+    "started_at": {
+      "type": "string",
+      "description": "ISO 8601, UTC"
+    },
+    "completed_at": {
+      "type": "string",
+      "description": "ISO 8601, UTC"
+    },
+    "exit_status": {
+      "enum": [
+        "ok",
+        "error"
+      ]
+    },
+    "error": {
+      "type": "string"
+    },
+    "revdeck": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "properties": {
+        "workflow": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "answer": {
+          "type": "string"
+        },
+        "steps": {
+          "type": "integer"
+        },
+        "tool_calls": {
+          "type": "integer"
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "citations": {
+          "type": "object"
+        },
+        "initial_answer": {
+          "type": "string"
+        },
+        "next_steps": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "next_steps_source": {
+          "type": "string"
+        },
+        "verdict_source": {
+          "type": "string"
+        },
+        "session": {
+          "type": "object"
+        },
+        "transcript": {
+          "type": "object"
+        },
+        "followups": {
+          "type": "object"
+        },
+        "profile": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "workflow",
+        "status",
+        "answer",
+        "steps",
+        "tool_calls",
+        "warnings",
+        "citations"
+      ]
+    },
+    "revdeck_chat_threads": {
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "revdeck_recovery": {
+      "type": [
+        "object",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "version",
+    "sha256",
+    "requested_at",
+    "started_at",
+    "completed_at",
+    "exit_status",
+    "revdeck",
+    "revdeck_chat_threads",
+    "revdeck_recovery"
+  ],
+  "if": {
+    "properties": {
+      "exit_status": {
+        "const": "error"
+      }
+    }
+  },
+  "then": {
+    "required": [
+      "error"
+    ]
+  }
+}

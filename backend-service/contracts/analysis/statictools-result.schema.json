@@ -1,0 +1,260 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Result of a static tools run",
+  "type": "object",
+  "properties": {
+    "contract_version": {
+      "type": "string",
+      "pattern": "^1\\.\\d+$",
+      "description": "version in runs.json; a result without it is 1.0"
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "requested_at": {
+      "type": "string",
+      "description": "ISO 8601, UTC"
+    },
+    "started_at": {
+      "type": "string",
+      "description": "ISO 8601, UTC"
+    },
+    "completed_at": {
+      "type": "string",
+      "description": "ISO 8601, UTC"
+    },
+    "exit_status": {
+      "enum": [
+        "ok",
+        "error"
+      ]
+    },
+    "error": {
+      "type": "string"
+    },
+    "kind": {
+      "const": "statictools"
+    },
+    "format": {
+      "type": "string"
+    },
+    "capa_capabilities": {
+      "type": "integer"
+    },
+    "floss_strings": {
+      "type": "integer"
+    },
+    "statictools": {
+      "type": "object",
+      "properties": {
+        "lief": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "properties": {
+            "format": {
+              "type": "string"
+            },
+            "architecture": {
+              "type": "string"
+            },
+            "entrypoint": {
+              "type": "string"
+            },
+            "is_dll": {
+              "type": "boolean"
+            },
+            "is_pie": {
+              "type": "boolean"
+            },
+            "stripped": {
+              "type": "boolean"
+            },
+            "libraries": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "compile_timestamp": {
+              "type": "integer"
+            },
+            "sections": {
+              "type": "array",
+              "items": {
+                "type": "object"
+              }
+            },
+            "section_count": {
+              "type": "integer"
+            },
+            "sections_truncated": {
+              "type": "boolean"
+            }
+          },
+          "required": []
+        },
+        "fuzzy_hashes": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "properties": {
+            "ssdeep": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "tlsh": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "ssdeep_error": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "tlsh_error": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": []
+        },
+        "capa": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "properties": {
+            "capabilities": {
+              "type": "array",
+              "items": {
+                "type": "object"
+              }
+            },
+            "capabilities_truncated": {
+              "type": "boolean"
+            },
+            "attack": {
+              "type": "array",
+              "items": {
+                "type": "object"
+              }
+            },
+            "mbc": {
+              "type": "array",
+              "items": {
+                "type": "object"
+              }
+            },
+            "arch": {
+              "type": "string"
+            },
+            "os": {
+              "type": "string"
+            },
+            "format": {
+              "type": "string"
+            },
+            "unsupported": {
+              "type": "string",
+              "description": "why capa can't read this file; the other fields are then absent"
+            }
+          },
+          "required": []
+        },
+        "floss": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "properties": {
+            "unsupported": {
+              "type": "string",
+              "description": "why FLOSS can't read this file; the other fields are then absent"
+            },
+            "truncated": {
+              "type": "boolean"
+            },
+            "static_strings": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "static_strings_total": {
+              "type": "integer"
+            },
+            "stack_strings": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "stack_strings_total": {
+              "type": "integer"
+            },
+            "tight_strings": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "tight_strings_total": {
+              "type": "integer"
+            },
+            "decoded_strings": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "decoded_strings_total": {
+              "type": "integer"
+            }
+          },
+          "required": []
+        }
+      },
+      "required": [
+        "lief",
+        "fuzzy_hashes",
+        "capa",
+        "floss"
+      ]
+    }
+  },
+  "required": [
+    "sha256",
+    "requested_at",
+    "started_at",
+    "completed_at",
+    "exit_status",
+    "kind",
+    "format",
+    "capa_capabilities",
+    "floss_strings",
+    "statictools"
+  ],
+  "if": {
+    "properties": {
+      "exit_status": {
+        "const": "error"
+      }
+    }
+  },
+  "then": {
+    "required": [
+      "error"
+    ]
+  }
+}
