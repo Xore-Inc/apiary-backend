@@ -881,7 +881,7 @@ Where the values go:
   1. Generate the value as root into a 0700 directory
      (`openssl rand -hex 32`, no newline).
   2. `docker secret create backend-api_service_token_v<N+1> <that file>`.
-  3. Bump the name in `swarm/stacks/backend-api/stack.yml`, merge, and run
+  3. Bump the name in `stacks/backend-api/stack.yml`, merge, and run
      `stackctl deploy backend-api`.
   4. Replace the dashboard's file in place and run
      `docker service update --force dashboard_dashboard`.

@@ -1,0 +1,4 @@
+# Findings of the secret scan that are no secrets.
+history:
+  backend-service/src/entity_details.rs: TLS fingerprints (JA4) in test data
+  backend-service/src/stores.rs: made-up token of a test document

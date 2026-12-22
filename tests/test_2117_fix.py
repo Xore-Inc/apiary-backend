@@ -37,7 +37,7 @@ second model in), and still require exactly one production call site.
 
 import re
 
-LLM_SEARCH_RS = "arcane/home/honeypot-dashboard/backend-service/src/llm_search.rs"
+LLM_SEARCH_RS = "backend-service/src/llm_search.rs"
 
 
 def _read():

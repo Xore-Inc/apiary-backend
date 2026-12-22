@@ -391,7 +391,7 @@ mod tests {
     // corpus's own authors hand-labeled. Same file the old Python worker's
     // test_worker.py::TestFullPipelineAgainstRealCorpus loads.
     const CORPUS_JSONL: &str =
-        include_str!("../../../honeypot-agent-intrusion-worker/analysis/agent-intrusion-corpus/corpus.jsonl");
+        include_str!("../../corpus/agent-intrusion/corpus.jsonl");
 
     fn load_corpus() -> Vec<(CorrelatorEvent, bool)> {
         CORPUS_JSONL

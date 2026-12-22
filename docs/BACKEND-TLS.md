@@ -179,7 +179,7 @@ on top.
 2. **Names the certificates carry.** The server certificates name
    `backend-api.apiary.internal` and `backend-mounted.apiary.internal` (and the
    link address). Add those two names as aliases of `api` and `mounted` on
-   `bff` in `swarm/stacks/backend-api/stack.yml`, or reissue the server
+   `bff` in `stacks/backend-api/stack.yml`, or reissue the server
    certificates with the overlay names. Verification stays on: never dial a
    name the certificate does not carry.
 3. **Dashboard settings.** `BACKEND_URL=https://backend-api.apiary.internal:8443`,

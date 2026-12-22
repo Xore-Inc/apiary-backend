@@ -77,13 +77,10 @@ async fn failed_shards_mark_the_profile_partial() {
 #[test]
 fn every_suricata_field_the_profile_aggregates_on_is_a_keyword_sub_field() {
     let source = include_str!("investigate.rs");
-    let template = include_str!("../../../honeypot-init/analysis/elasticsearch-setup.sh");
+    let section = include_str!("../contracts/elasticsearch/suricata-events.template.txt");
     // The template declares the alert signature as text with a keyword
     // sub-field, so `.keyword` exists on every new index, exactly as the
     // dynamic default gave the older ones.
-    let start = template.find("_index_template/suricata-events").expect("suricata-events template");
-    let end = start + template[start..].find("\nJSON\n").expect("end of the template body");
-    let section = &template[start..end];
     for field in ["signature", "category"] {
         let needle = format!("\"{field}\": {{ \"type\": \"text\", \"fields\": {{ \"keyword\": {{ \"type\": \"keyword\", \"ignore_above\": 256 }} }} }}");
         assert!(section.contains(&needle), "suricata-events must map alert.{field} as text with a keyword sub-field");

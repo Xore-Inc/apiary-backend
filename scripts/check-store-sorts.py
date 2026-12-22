@@ -32,7 +32,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-STORES_RS = ROOT / "arcane/home/honeypot-dashboard/backend-service/src/stores.rs"
+STORES_RS = ROOT / "backend-service/src/stores.rs"
 
 # ("index", "sort field", "type", ...) in the generic store table, and the
 # direct store_page(&state, &["index"], "field", "type", ...) callers.

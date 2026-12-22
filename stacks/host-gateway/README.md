@@ -10,7 +10,7 @@ services the host paths they cannot have on precision:
 - the services-adapter socket.
 
 It serves only `/healthz`, `/livez` and `/host/v1`. API, rules and settings:
-[docs/BACKEND-HOST-GATEWAY.md](../../../docs/BACKEND-HOST-GATEWAY.md).
+[docs/BACKEND-HOST-GATEWAY.md](../../docs/BACKEND-HOST-GATEWAY.md).
 
 - **Network:** the encrypted, internal overlay `host-gateway_host`
   (`10.200.100.0/24`), with alias `host-gateway` on port 8083. No published
@@ -18,8 +18,7 @@ It serves only `/healthz`, `/livez` and `/host/v1`. API, rules and settings:
 - **Credential:** the swarm secret `host_gateway_token_v1`, read through
   `HOST_GATEWAY_TOKEN_FILE`. It must differ from `SERVICE_TOKEN` and
   `EXPORT_TOKEN`.
-- **Mounts:** the same host paths and volumes `backend-service-mounted`
-  (Compose) uses, plus `services-adapter-socket`. Only the six `requests/pending`
+- **Mounts:** the same host paths and volumes the `mounted` service uses, plus `services-adapter-socket`. Only the six `requests/pending`
   directories and the socket directory are writable.
 
 ## Deploy
@@ -42,5 +41,5 @@ existing path.
 
 ## Rollback
 
-`ops/swarm/stackctl.py pause host-gateway`, or `remove --yes`. The Compose
-backends on the homeserver keep their own mounts and never depend on it.
+`ops/swarm/stackctl.py pause host-gateway`. The backend on the homeserver keeps its
+own mounts and doesn't depend on it.

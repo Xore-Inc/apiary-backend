@@ -25,7 +25,7 @@ Stdlib only, matching the other checkers in this directory.
 Usage:
     python scripts/check-api-auth-tier.py --base-url http://127.0.0.1:8081
     python scripts/check-api-auth-tier.py --base-url ... \\
-        --contract arcane/home/honeypot-dashboard/backend-service/openapi.json
+        --contract backend-service/openapi.json
 
 Exits non-zero on any mismatch, naming the operation and the status it
 answered instead.
@@ -42,7 +42,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_CONTRACT = ROOT / "arcane/home/honeypot-dashboard/backend-service/openapi.json"
+DEFAULT_CONTRACT = ROOT / "backend-service/openapi.json"
 TIMEOUT = 15
 WORKERS = 8
 

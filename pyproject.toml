@@ -1,0 +1,26 @@
+# Settings for ruff only; nothing here is a Python package. Same rules as APIARY.
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+include = ["*.py"]
+
+[tool.ruff.lint]
+select = ["F", "E", "W", "I", "B", "UP", "C4", "PIE", "S"]
+ignore = [
+    "S101", # assert is used to narrow types; nothing runs with -O
+    "E501", # the formatter owns line length
+    "S603", # flags every subprocess call, also the safe form
+    "S607",
+    "S311", # randomness here is for test data, never for secrets
+    "S310", # every URL here is built by our own code
+    "S110",
+    "S112",
+    "UP031",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"**/tests/**" = ["S102", "S104", "S105", "S106", "S108"]
+"tests/**" = ["S102", "S104", "S105", "S106", "S108"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests", "services-adapter", "corpus"]

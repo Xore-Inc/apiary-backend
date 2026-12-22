@@ -40,6 +40,8 @@ COPY src ./src
 # #1628's prep work added this image to containers.yml's build matrix
 # for the first time).
 COPY assets_pdf ./assets_pdf
+# Compiled in by sensor_catalog.rs. The other contracts are read by tests only.
+COPY contracts/sensors/sensor-catalog.json ./contracts/sensors/
 RUN cargo build --release
 
 FROM ghcr.io/xore-inc/base-debian:trixie-slim@sha256:8ba306b76bfefd1e0e07206e0bddc97c517813078e9b1420585687d07d5d85bf

@@ -1042,7 +1042,7 @@ mod tests {
             eprintln!("openssl not installed; skipping");
             return;
         }
-        let scripts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../scripts/service-identity");
+        let scripts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("contracts/service-identity");
         let dir = std::env::temp_dir().join(format!("apiary-4422-shell-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let registry_path = dir.join("registry");

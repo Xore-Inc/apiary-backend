@@ -1,0 +1,18 @@
+name: Feature or improvement
+description: A change in what the images, workflows or tools do
+title: "feat(<scope>): "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What is missing or painful today, and which repositories it affects.
+    validations: {required: true}
+  - type: textarea
+    id: proposal
+    attributes: {label: Proposal}
+    validations: {required: true}
+  - type: textarea
+    id: done
+    attributes: {label: Done when}
