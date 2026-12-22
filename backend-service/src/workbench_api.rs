@@ -1339,8 +1339,8 @@ fn share_viewer(
     }
 }
 
-/// Body of an attempt to open a share link by its token (apiary-dashboard#578):
-/// the token as the link carries it, and the rest as [`OpenShareBody`].
+/// An attempt to open a share link: the token from the link, the code if the
+/// link needs one, and who opens it.
 #[derive(Deserialize, utoipa::ToSchema)]
 pub struct OpenShareLinkBody {
     token: String,
