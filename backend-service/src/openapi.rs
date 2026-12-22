@@ -425,7 +425,7 @@ validate), the declared status codes, and the media type of every \
 response. That is what `.github/workflows/weekly-schemathesis.yml` \
 checks.
 
-`arcane/home/honeypot-dashboard/backend-service/src/openapi.rs` is the \
+`backend-service/src/openapi.rs` is the \
 source of truth. Regenerate the committed copy with \
 `cargo run --bin openapi > openapi.json`; the drift tests in that module \
 and a diff step in `quality.yml` both fail if you forget.";

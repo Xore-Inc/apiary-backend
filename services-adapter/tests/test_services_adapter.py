@@ -311,19 +311,6 @@ class SwarmServiceTests(unittest.TestCase):
         self.assertTrue(mocked.call_args.args[1].startswith("/services/sensor-cowrie_cowrie/logs?"))
 
 
-class SwarmNamesTests(unittest.TestCase):
-    def test_every_service_is_declared_by_a_stack(self):
-        root = HERE.parents[3]
-        for service in adapter.SWARM_SERVICES.values():
-            stack, _, key = service.partition("_")
-            files = list((root / "swarm" / "stacks" / stack).glob("*.yml"))
-            self.assertTrue(files, f"no stack {stack}")
-            self.assertTrue(
-                any(f"\n  {key}:\n" in path.read_text() for path in files),
-                f"{stack} does not declare {key}",
-            )
-
-
 class _UnixHTTPConnection(http.client.HTTPConnection):
     """Minimal AF_UNIX HTTP client used to drive the real handler end to end."""
 

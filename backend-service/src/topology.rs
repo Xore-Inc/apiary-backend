@@ -884,11 +884,11 @@ mod tests {
     /// Parse the portbridge RULES line straight out of the VPS compose file.
     /// Format (vps/portbridge/main.go parseRules): proto:public:host-ip:port[:pp].
     fn compose_rules() -> Vec<(String, u16, u16, bool)> {
-        let compose = include_str!("../../../../../vps/docker-compose.yml");
+        let compose = include_str!("../contracts/edge/portbridge-rules.txt");
         let line = compose
             .lines()
             .find(|l| l.trim_start().starts_with("- \"RULES="))
-            .expect("vps/docker-compose.yml must keep a RULES= line");
+            .expect("the contract holds the RULES= line");
         let body = line.split("RULES=").nth(1).unwrap().trim_end_matches('"');
         body
             .split_whitespace()
@@ -926,7 +926,7 @@ mod tests {
         let mut claimed = claimed_rules();
         actual.sort();
         claimed.sort();
-        assert_eq!(actual, claimed, "EXPOSURE ports and vps/docker-compose.yml RULES diverged");
+        assert_eq!(actual, claimed, "EXPOSURE ports and the edge RULES diverged");
     }
 
     /// Tunnel-only ports (public == 0) must never accidentally claim a

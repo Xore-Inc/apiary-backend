@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/Xore/APIARY/analysis/agent-intrusion-corpus/schema.json",
+  "$id": "https://github.com/Xore/APIARY/corpus/agent-intrusion/schema.json",
   "title": "Agent-intrusion synthetic replay corpus event (#154 phase 1)",
   "description": "One ordered event in the synthetic replay corpus. See README.md for the full design rationale and safety constraints -- this schema only enforces shape, not the safety rules (no real indicators, TEST-NET-only addresses, etc.), which validate_corpus.py checks separately since JSON Schema can't express 'this string must not look like a real secret.'",
   "type": "object",
@@ -38,7 +38,7 @@
     "trust_boundary": {
       "type": "string",
       "minLength": 1,
-      "description": "The boundary this event's technique crosses, in APIARY's own terms (e.g. 'honeypot-session -> local-filesystem-recon'), not a generic label -- matches docs/agent-intrusion-threat-model.md's own per-area boundary language."
+      "description": "The boundary this event's technique crosses, in APIARY's own terms (e.g. 'honeypot-session -> local-filesystem-recon'), not a generic label -- matches the per-area boundaries of the research for #154."
     },
     "sensor": {
       "type": "string",

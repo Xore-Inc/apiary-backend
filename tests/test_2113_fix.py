@@ -38,8 +38,8 @@ import sys
 
 import pytest
 
-REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
-BACKEND_SRC = REPO_ROOT / "arcane" / "home" / "honeypot-dashboard" / "backend-service" / "src"
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
+BACKEND_SRC = REPO_ROOT / "backend-service" / "src"
 DASHBOARD_RS = BACKEND_SRC / "dashboard.rs"
 EVENTS_RS = BACKEND_SRC / "events.rs"
 

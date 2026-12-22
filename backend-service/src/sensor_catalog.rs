@@ -1,9 +1,8 @@
 //! What each sensor is and how to read its own fields (#4112).
 //!
-//! The rows come from the sensor add-on manifests: `scripts/apiary addon render`
-//! writes `generated/sensor-catalog.json` from `addons/*/addon.yaml`, and CI
-//! fails when the two differ. The dashboard used to keep the same list by hand
-//! (`sensorSpecs.ts`), so a new sensor had to be described twice.
+//! The rows come from the sensor add-on manifests, which live with the sensors.
+//! `contracts/sensors/sensor-catalog.json` is a pinned copy of the list made
+//! from them (`scripts/contracts.py`).
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -12,7 +11,7 @@ use serde_json::{json, Value};
 
 static CATALOG: LazyLock<HashMap<String, Value>> = LazyLock::new(|| {
     let doc: Value =
-        serde_json::from_str(include_str!("generated/sensor-catalog.json")).expect("the generated catalog is valid JSON");
+        serde_json::from_str(include_str!("../contracts/sensors/sensor-catalog.json")).expect("the generated catalog is valid JSON");
     let mut rows: HashMap<String, Value> = doc["sensors"]
         .as_array()
         .into_iter()

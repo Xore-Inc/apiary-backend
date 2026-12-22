@@ -1,0 +1,21 @@
+name: Bug
+description: An image, a shared workflow or a tool behaves wrongly
+title: "fix(<scope>): "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: This repository is public. Remove credentials, tokens and production addresses before pasting.
+  - type: textarea
+    id: observed
+    attributes:
+      label: Observed
+      description: What happened, with the exact error text and a link to the run.
+    validations: {required: true}
+  - type: textarea
+    id: expected
+    attributes: {label: Expected}
+    validations: {required: true}
+  - type: textarea
+    id: reproduce
+    attributes: {label: How to reproduce or check it}

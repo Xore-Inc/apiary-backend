@@ -1,0 +1,5 @@
+paths:
+  .github/workflows/reuse-*.yml:
+    ignore:
+      # Newer than actionlint 1.7.12: the commit of the reusable workflow itself.
+      - 'property "workflow_sha" is not defined in object type'

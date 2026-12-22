@@ -21,16 +21,8 @@ quietly drops the check fails a plain `pytest` run too.
 
 import pathlib
 
-REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
-ARTIFACTS_RS = (
-    REPO_ROOT
-    / "arcane"
-    / "home"
-    / "honeypot-dashboard"
-    / "backend-service"
-    / "src"
-    / "artifacts.rs"
-)
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
+ARTIFACTS_RS = REPO_ROOT / "backend-service" / "src" / "artifacts.rs"
 
 
 def _read_source():

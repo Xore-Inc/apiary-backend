@@ -1,0 +1,57 @@
+{
+  "elasticsearch/suricata-events.template.txt": {
+    "repo": "Xore-Inc/APIARY",
+    "path": "arcane/home/honeypot-init/analysis/elasticsearch-setup.sh",
+    "from": "_index_template/suricata-events",
+    "to": "\nJSON\n",
+    "why": "the fields the attacker profile counts on have to stay countable",
+    "commit": "7da4020f24d16a0aa56649fa002e2e7ba1b14a4a",
+    "sha256": "94a2d74638ad87e3a8d826038c8708f97e943c658de39c2f07bbca55901f7ffa"
+  },
+  "edge/portbridge-rules.txt": {
+    "repo": "Xore-Inc/APIARY",
+    "path": "swarm/stacks/vps-portbridge/stack.yml",
+    "from": "- \"RULES=",
+    "to": "\n",
+    "why": "every forwarded port has a row on the topology page, and no other",
+    "commit": "7da4020f24d16a0aa56649fa002e2e7ba1b14a4a",
+    "sha256": "c12dac96dc03cabedc7f6f7696a94573904415384706be4e4a241bb730a59e56"
+  },
+  "sensors/dnp3-function-codes.txt": {
+    "repo": "Xore-Inc/APIARY",
+    "path": "arcane/home/honeypot-dnp3/dnp3-honeypot/main.go",
+    "from": "applicationFunctionCodes = map",
+    "to": "\n}\n",
+    "why": "the severity table names only functions the sensor reports",
+    "commit": "7da4020f24d16a0aa56649fa002e2e7ba1b14a4a",
+    "sha256": "4dcf6c9061443a300f8ad7b48ccee92b3269d8bb2e013ffcb9f17e3c4f320f7b"
+  },
+  "sensors/sensor-catalog.json": {
+    "repo": "Xore-Inc/APIARY",
+    "path": "arcane/home/honeypot-dashboard/backend-service/src/generated/sensor-catalog.json",
+    "why": "what each sensor is and which fields its events have; compiled into the backend",
+    "commit": "7da4020f24d16a0aa56649fa002e2e7ba1b14a4a",
+    "sha256": "c48ef6bdf64b8cc48a9f2b7e9519d630d0411d19deae6a0ad7c887aaa85060e6"
+  },
+  "elasticsearch/security.json": {
+    "repo": "Xore-Inc/APIARY",
+    "path": "ops/elasticsearch/security.json",
+    "why": "the backend may only use indices its Elasticsearch role may open",
+    "commit": "7da4020f24d16a0aa56649fa002e2e7ba1b14a4a",
+    "sha256": "8f286d2fe01106bdcff46f11e9673327de96c5bd528f91a882d2ae4b64499660"
+  },
+  "service-identity/issue-service-identity.sh": {
+    "repo": "Xore-Inc/APIARY",
+    "path": "scripts/service-identity/issue-service-identity.sh",
+    "why": "what these scripts sign, the backend has to accept",
+    "commit": "7da4020f24d16a0aa56649fa002e2e7ba1b14a4a",
+    "sha256": "60ecb8f8bd03c410b79897788c57216ab09d5c09e1c9dfb20da01bbe34e0c69e"
+  },
+  "service-identity/mint-service-assertion.sh": {
+    "repo": "Xore-Inc/APIARY",
+    "path": "scripts/service-identity/mint-service-assertion.sh",
+    "why": "what these scripts sign, the backend has to accept",
+    "commit": "7da4020f24d16a0aa56649fa002e2e7ba1b14a4a",
+    "sha256": "0bf6d627467bab61fa486f4060dd5a93c0895fddf376abd29b80cfe89575e98b"
+  }
+}

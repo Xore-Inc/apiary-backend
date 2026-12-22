@@ -1,7 +1,7 @@
 name: Weekly schemathesis fuzz of the /api contract
 
 # #3325's second half. The contract in
-# arcane/home/honeypot-dashboard/backend-service/openapi.json is checked in
+# backend-service/openapi.json is checked in
 # and gated against the router by quality.yml, so it cannot drift from the
 # route table -- but "the routes are all listed" is not "the routes behave
 # the way the document says". This job boots the real service and holds it
@@ -86,14 +86,12 @@ jobs:
       run:
         # The contract and the crate both live here, so every step that
         # names either path gets it for free.
-        working-directory: arcane/home/honeypot-dashboard/backend-service
+        working-directory: backend-service
     services:
       elasticsearch:
         image: docker.elastic.co/elasticsearch/elasticsearch:9.6.0@sha256:af6b869f3145a0f58406a780a6a212e50f54ab52f7eee94b402790d45858cb17
-        # Same pin as arcane/home/honeypot-elk/compose.yml and
-        # arcane/home/honeypot-init/compose.yml. #2315 is why a fuzz run
-        # must not quietly measure a different cluster than the one that
-        # ships.
+        # Same version as the elasticsearch stack in APIARY, so a fuzz run
+        # measures the cluster that ships.
         env:
           discovery.type: single-node
           xpack.security.enabled: "false"

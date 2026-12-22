@@ -1,0 +1,10 @@
+# One row per image (rules: README.md of Xore-Inc/apiary-build). An image gets its row once this
+# repository may publish it; until then APIARY builds it, and never both.
+#
+#   - image: backend-service
+#     context: backend-service
+#     stamp: true # the binary reports the commit it was built from
+#     smoke: scripts/smoke-backend-service.sh
+#   - image: services-adapter
+#     context: services-adapter
+images: []
