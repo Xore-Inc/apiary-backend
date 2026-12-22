@@ -77,13 +77,19 @@ async fn failed_shards_mark_the_profile_partial() {
 #[test]
 fn every_suricata_field_the_profile_aggregates_on_is_a_keyword_sub_field() {
     let source = include_str!("investigate.rs");
-    let section = include_str!("../contracts/elasticsearch/suricata-events.template.txt");
+    let section = include_str!("../contracts/elasticsearch/suricata-mappings.template.txt");
+    let index_templates = include_str!("../contracts/elasticsearch/suricata-index-templates.txt");
     // The template declares the alert signature as text with a keyword
     // sub-field, so `.keyword` exists on every new index, exactly as the
     // dynamic default gave the older ones.
+    for index_template in ["suricata-events", "suricata-daily"] {
+        let start = index_templates.find(&format!("_index_template/{index_template}")).expect(index_template);
+        let body = index_templates[start..].split(">/dev/null").next().unwrap_or_default();
+        assert!(body.contains("\"suricata-mappings\""), "{index_template} must use the shared mappings");
+    }
     for field in ["signature", "category"] {
         let needle = format!("\"{field}\": {{ \"type\": \"text\", \"fields\": {{ \"keyword\": {{ \"type\": \"keyword\", \"ignore_above\": 256 }} }} }}");
-        assert!(section.contains(&needle), "suricata-events must map alert.{field} as text with a keyword sub-field");
+        assert!(section.contains(&needle), "suricata-mappings must map alert.{field} as text with a keyword sub-field");
     }
     // And the profile never aggregates on the bare `suricata.*` field.
     for line in source.lines().filter(|line| line.contains("\"terms\": {\"field\": \"suricata.")) {

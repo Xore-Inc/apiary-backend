@@ -1,12 +1,21 @@
 {
-  "elasticsearch/suricata-events.template.txt": {
+  "elasticsearch/suricata-mappings.template.txt": {
+    "repo": "Xore-Inc/APIARY",
+    "path": "arcane/home/honeypot-init/analysis/elasticsearch-setup.sh",
+    "from": "_component_template/suricata-mappings",
+    "to": "\nJSON\n",
+    "why": "the fields the attacker profile counts on have to stay countable",
+    "commit": "23d727a4ed26df5070b46fa6c90e47f7822a5901",
+    "sha256": "219d4f17a2fa1699ba39b595b1bc0c9c39525de1a9ac04bd66a80f614aeca493"
+  },
+  "elasticsearch/suricata-index-templates.txt": {
     "repo": "Xore-Inc/APIARY",
     "path": "arcane/home/honeypot-init/analysis/elasticsearch-setup.sh",
     "from": "_index_template/suricata-events",
-    "to": "\nJSON\n",
-    "why": "the fields the attacker profile counts on have to stay countable",
-    "commit": "7da4020f24d16a0aa56649fa002e2e7ba1b14a4a",
-    "sha256": "94a2d74638ad87e3a8d826038c8708f97e943c658de39c2f07bbca55901f7ffa"
+    "to": "\n\n# ",
+    "why": "every Suricata index uses those shared mappings",
+    "commit": "23d727a4ed26df5070b46fa6c90e47f7822a5901",
+    "sha256": "951991bf6dadd84da305c3d4b1c654b91920eac15091ef9191f1be5f63b6752c"
   },
   "edge/portbridge-rules.txt": {
     "repo": "Xore-Inc/APIARY",

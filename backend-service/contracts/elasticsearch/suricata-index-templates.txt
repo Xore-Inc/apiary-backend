@@ -1,0 +1,7 @@
+curl -fsS -X PUT "$es_url/_index_template/suricata-events" \
+  -H 'Content-Type: application/json' \
+  --data-binary '{"index_patterns":["suricata-*"],"composed_of":["apiary-correlation-v1","suricata-mappings"],"priority":400,"template":{"settings":{"index.lifecycle.name":"suricata-60d"}}}' >/dev/null
+
+curl -fsS -X PUT "$es_url/_index_template/suricata-daily" \
+  -H 'Content-Type: application/json' \
+  --data-binary '{"index_patterns":["suricata-v2-alert-*","suricata-v2-dns-*","suricata-v2-tls-*"],"composed_of":["apiary-correlation-v1","suricata-mappings"],"priority":410,"template":{"settings":{"index.lifecycle.name":"suricata-7d"}}}' >/dev/null
