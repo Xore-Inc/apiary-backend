@@ -2617,4 +2617,56 @@ mod named_result_tests {
         assert!(kept.iter().any(|k| k.contains("revdeck")));
         assert!(kept.iter().any(|k| k.contains("b.exe")));
     }
+
+    /// The analysis workers' published file (`contracts/analysis/`): the
+    /// backend asks for runs, names their states and finds their results the
+    /// same way, and every field it settles a run by is in the result's schema.
+    #[test]
+    fn the_analysis_contract_is_the_one_this_backend_speaks() {
+        const COMMON: &[&str] = &["exit_status", "error", "requested_at", "completed_at"];
+        let runs: Value = serde_json::from_str(include_str!("../contracts/analysis/runs.json")).unwrap();
+        assert_eq!(runs["format"], 1);
+        assert_eq!(runs["version"].as_str().unwrap().split('.').next(), Some("1"), "a new first number means a removed or changed field");
+        let expected: [(&str, Root, &str, &[&str], &str); 3] = [
+            (
+                "ghidra",
+                Root::GhidraRequests,
+                ".request",
+                &["functions", "imports", "findcrypt", "revdeck"],
+                include_str!("../contracts/analysis/ghidra-result.schema.json"),
+            ),
+            (
+                "statictools",
+                Root::GhidraRequests,
+                STATICTOOLS_SUFFIX,
+                &["capa_capabilities", "floss_strings", "format"],
+                include_str!("../contracts/analysis/statictools-result.schema.json"),
+            ),
+            (
+                "revdeck",
+                Root::RevdeckRequests,
+                ".request",
+                &["revdeck"],
+                include_str!("../contracts/analysis/revdeck-result.schema.json"),
+            ),
+        ];
+        assert_eq!(runs["runs"].as_array().unwrap().len(), expected.len(), "a run kind this backend doesn't know");
+        for (route, requests, suffix, fields, schema) in expected {
+            let run = runs["runs"].as_array().unwrap().iter().find(|run| run["route"] == route).unwrap_or_else(|| panic!("no {route}"));
+            assert_eq!(run["request"]["dir"], requests.env(), "{route}");
+            assert_eq!(run["request"]["name"], format!("{{sha256}}{suffix}"), "{route}");
+            assert_eq!(run["request"]["options"], json!({}), "{route}: this backend sends no options");
+            let states: Value = MARKER_STATES.iter().map(|(name, state, _)| (name.replacen(".request", suffix, 1), json!(state))).collect::<serde_json::Map<_, _>>().into();
+            assert_eq!(run["states"], states, "{route}");
+            let (results, ending) = hash_result(route).unwrap();
+            assert_eq!(run["result"]["dir"], results.env(), "{route}");
+            assert_eq!(run["result"]["name"], format!("{{sha256}}{ending}"), "{route}");
+            let schema: Value = serde_json::from_str(schema).unwrap();
+            assert!(schema["required"].as_array().unwrap().contains(&json!("sha256")), "{route}: a result is found by its sha256");
+            for field in COMMON.iter().chain(fields) {
+                assert!(RESULT_FIELDS.iter().any(|(name, _)| name == field), "{field} is no longer read; drop it here");
+                assert!(schema["properties"].get(field).is_some(), "{route}: the schema has no {field}");
+            }
+        }
+    }
 }
