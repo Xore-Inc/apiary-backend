@@ -1602,8 +1602,8 @@ mod tests {
         ] {
             for language in [EVENTS, STORES] {
                 let clause = viewer_clause(text, language, fields).unwrap_or_else(|refusal| panic!("{text}: {refusal:?}"));
-                assert!(clause.to_string().contains(&json!(sent).to_string()), "{text}: {clause}");
-                assert!(searches(&clause).iter().all(|(query, _)| query == sent), "{text}: {clause}");
+                assert!(clause.to_string().contains(&json!(sent).to_string()), "{text}");
+                assert!(searches(&clause).iter().all(|(query, _)| query == sent), "{text}");
             }
         }
     }
