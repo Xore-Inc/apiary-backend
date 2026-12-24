@@ -516,7 +516,7 @@ async fn readyz(State(state): State<AppState>) -> (StatusCode, Json<Readiness>) 
     (status, Json(readiness))
 }
 
-/// A boot refusal carries the code the cutover doc and dashboards grep
+/// A boot refusal carries the code that people and dashboards grep
 /// for, plus the exact remedy — the whole point of #2183 is that a
 /// misconfigured instance explains itself instead of silently opening
 /// every route. `std::fmt::Display` rather than deriving Debug on an enum:
@@ -533,7 +533,7 @@ impl ServiceTokenRefusal {
                 "[E-SERVICE-TOKEN] refusing to start: SERVICE_TOKEN is unset or empty, ",
                 "which would leave every /api/v1 route open to unauthenticated requests ",
                 "(the BFF proxy tier mirrors this check). ",
-                "Set SERVICE_TOKEN to a shared secret — see docs/DASHBOARD-CUTOVER.md step 2 — ",
+                "Set SERVICE_TOKEN to a random secret, the same one the dashboard gets, ",
                 "or, for local development only, set APIARY_ALLOW_UNAUTH_DEV=1 explicitly (#2183).",
             )
             .to_string(),
