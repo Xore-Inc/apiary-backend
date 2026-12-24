@@ -2795,7 +2795,10 @@ mod named_result_tests {
         const COMMON: &[&str] = &["exit_status", "error", "requested_at", "completed_at"];
         let runs: Value = serde_json::from_str(include_str!("../contracts/analysis/runs.json")).unwrap();
         assert_eq!(runs["format"], 1);
-        assert_eq!(runs["version"].as_str().unwrap().split('.').next(), Some("1"), "a new first number means a removed or changed field");
+        // 2.0: a count without an answer is null, a nested file that was not stored has no
+        // hash, and a run in which no tool answered is an error. `statictools_summary` and
+        // `payload_static` read results of 1.x and 2.x.
+        assert_eq!(runs["version"].as_str().unwrap().split('.').next(), Some("2"), "a new first number means a removed or changed field");
         let expected: [(&str, Root, &str, &[&str], &str); 3] = [
             (
                 "ghidra",
@@ -2808,7 +2811,7 @@ mod named_result_tests {
                 "statictools",
                 Root::GhidraRequests,
                 STATICTOOLS_SUFFIX,
-                &["capa_capabilities", "floss_strings", "format"],
+                &["capa_capabilities", "floss_strings", "static_coverage", "format"],
                 include_str!("../contracts/analysis/statictools-result.schema.json"),
             ),
             (
