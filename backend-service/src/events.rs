@@ -867,7 +867,10 @@ pub fn build_filters(q: &EventsQuery) -> Vec<Value> {
         filters.push(filter);
     }
     if let Some(shasum) = q.shasum.as_deref().filter(|v| !v.is_empty()) {
-        filters.push(json!({"term": {"honeypot.shasum": shasum}}));
+        // Dionaea writes the file's name to the second field only. A file can
+        // have two names there and here, so this takes a comma list.
+        let names: Vec<String> = shasum.split(',').map(str::trim).filter(|name| !name.is_empty()).map(String::from).collect();
+        filters.push(any_of_terms(&["honeypot.shasum", "honeypot.canonical_shasum"], &names));
     }
     if let Some(flow) = q.community_id.as_deref().filter(|v| !v.is_empty()) {
         // Promoted to a real keyword field by the ingest pipeline on every

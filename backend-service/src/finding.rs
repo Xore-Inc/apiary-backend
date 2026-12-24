@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use crate::services_control::urlencode;
 
 /// Raised when stored references have to be built again.
-pub const REFS_VERSION: u64 = 1;
+pub const REFS_VERSION: u64 = 2;
 
 const MAX_EVENTS: usize = 20;
 const MAX_FEW: usize = 10;
@@ -300,6 +300,9 @@ pub struct Finding {
     pub looked_up_for: String,
     /// Whether the look-up has been made.
     pub looked_up: bool,
+    /// Whether title and reason change from pass to pass, so that they are
+    /// written anew when the looked-up references stay.
+    pub text_moves: bool,
 }
 
 pub const SEVERITIES: &[&str] = &["critical", "high", "medium", "low", "info"];
@@ -339,7 +342,21 @@ impl Finding {
             refs: Refs::default(),
             looked_up_for: String::new(),
             looked_up: false,
+            text_moves: false,
         }
+    }
+
+    /// Asks for a look-up, once for each `version` of what the finding is
+    /// built on.
+    pub fn to_look_up(mut self, version: &str) -> Finding {
+        self.looked_up_for = format!("{REFS_VERSION} {version}");
+        self
+    }
+
+    /// Takes back what was said to be missing.
+    pub fn found(mut self, part: Part) -> Finding {
+        self.refs.missing.retain(|missing| missing.what != part.name());
+        self
     }
 
     pub fn key(&self) -> String {
@@ -512,6 +529,7 @@ impl Finding {
             refs: serde_json::from_value(record["Refs"].clone()).ok()?,
             looked_up_for: text("LookedUpFor"),
             looked_up: !text("LookedUpFor").is_empty(),
+            text_moves: false,
         })
     }
 

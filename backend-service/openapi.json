@@ -11844,7 +11844,7 @@
         "operationId": "get_api_v1_payloads__id__delivery",
         "parameters": [
           {
-            "description": "Payload SHA-256 (honeypot.canonical_shasum).",
+            "description": "Payload SHA-256. Events that name the file by its MD5 (Dionaea) are found through the inventory.",
             "in": "path",
             "name": "id",
             "required": true,

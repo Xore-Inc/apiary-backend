@@ -31,6 +31,15 @@ fn session_events() -> Value {
     })
 }
 
+/// Dionaea's deliveries: an address, and no session.
+fn deliveries() -> Value {
+    json!({
+        "hits": {"total": {"value": 40}, "hits": [{"_id": "d1", "_index": "honeypot-v2-x", "_source": {"@timestamp": "2026-12-24T15:20:31.654Z", "event": {"sensor": "dionaea"}}}]},
+        "aggregations": {"sensors": {"buckets": [{"key": "dionaea"}]}, "sources": {"buckets": [{"key": "192.0.2.7"}, {"key": "10.8.0.1"}]}, "sessions": {"buckets": []},
+                         "first": {"value_as_string": "2026-12-04T00:00:00.000Z"}, "last": {"value_as_string": "2026-12-24T15:20:31.654Z"}}
+    })
+}
+
 /// What the kind's check hands to its function. No wildcard arm: a new kind
 /// needs its example here.
 fn examples(kind: AlertKind) -> Vec<Finding> {
@@ -53,6 +62,8 @@ fn examples(kind: AlertKind) -> Vec<Finding> {
         }
         AlertKind::DeadLetters => vec![dead_letters(1), dead_letters(12)],
         AlertKind::Yara => vec![
+            with_delivery(yara(&json!({"sha256": SHA, "matches": ["Rule_A"]})), &[SHA.into(), "c".repeat(32)], &deliveries()),
+            with_delivery(yara(&json!({"sha256": SHA, "matches": ["Rule_A"]})), &[SHA.into()], &json!({"hits": {"total": {"value": 0}}})),
             yara(&json!({"sha256": SHA, "matches": ["Rule_A", "Rule_B", "Rule_C"], "source": "dionaea", "scanned_at": "2026-12-24T10:00:00Z"})),
             yara(&json!({"sha256": SHA, "matches": ["Rule_A"]})),
         ],
@@ -87,11 +98,15 @@ fn examples(kind: AlertKind) -> Vec<Finding> {
         AlertKind::SandboxWorker | AlertKind::GhidraWorker | AlertKind::CapeWorker | AlertKind::GithubWorker => {
             vec![worker_stopped(kind, "The sandbox", "It reports an error.", 0, 0)]
         }
-        AlertKind::SandboxFailed | AlertKind::GhidraFailed | AlertKind::CapeFailed | AlertKind::GithubFailed => vec![queue_failed(kind, "the sandbox", 6)],
-        AlertKind::PayloadCapture => ["cowrie", "zeek-proxy-extract"]
+        AlertKind::SandboxFailed => vec![
+            sandbox_failed(1, &[json!({"sha256": SHA, "source": "cowrie", "requested_at": "2026-12-24T10:00:00Z", "state": "failed"})]),
+            sandbox_failed(6, &[]),
+        ],
+        AlertKind::GhidraFailed | AlertKind::CapeFailed | AlertKind::GithubFailed => vec![queue_failed(kind, "Ghidra", 6)],
+        AlertKind::PayloadCapture => [("cowrie", vec![]), ("cowrie", vec![SHA.to_string()]), ("dionaea", vec!["c".repeat(32)]), ("zeek-proxy-extract", vec![])]
             .into_iter()
-            .map(|sensor| {
-                payload_capture(&PayloadCaptureHealth { sensor: sensor.into(), seen_24h: 9, captured_24h: 4, truncated_24h: 0, seen_not_captured: 5, state: "gap".into() })
+            .map(|(sensor, missing)| {
+                payload_capture(&PayloadCaptureHealth { sensor: sensor.into(), seen_24h: 9, captured_24h: 4, truncated_24h: 0, seen_not_captured: 5, state: "gap".into(), missing: missing.clone() })
             })
             .collect(),
         AlertKind::GhidraError => vec![ghidra_error(&json!({"sha256": SHA, "error": "job completed but returned nothing"})), ghidra_error(&json!({"sha256": SHA}))],
@@ -182,6 +197,22 @@ fn a_password_in_a_command_is_not_stored() {
     let hit = json!({"_id": "o1", "_source": {"event": {"sensor": "conpot"}, "honeypot": {"canonical_command": "login password=hush-1"}}});
     let finding = ot_command("192.0.2.7", "conpot", &[&hit]);
     assert!(!finding.stored().to_string().contains("hush-1"), "{:?}", finding.refs.facts);
+}
+
+#[test]
+fn a_file_is_followed_to_who_delivered_it() {
+    let finding = with_delivery(yara(&json!({"sha256": SHA, "matches": ["Rule_A"]})), &[SHA.into(), "c".repeat(32)], &deliveries());
+    let refs = &finding.refs;
+    assert_eq!((refs.files[0].sha256.as_str(), refs.files[0].md5.as_str()), (SHA, "c".repeat(32).as_str()));
+    assert_eq!((refs.sensors.clone(), refs.sources.clone(), refs.events[0].id.as_str()), (vec!["dionaea".to_string()], vec!["192.0.2.7".to_string()], "d1"));
+    assert_eq!((finding.event_count, finding.event_count_of.as_str()), (Some(40), "events that delivered this file"));
+    assert_eq!(refs.missing.iter().map(|missing| missing.what.as_str()).collect::<Vec<_>>(), ["sessions"]);
+}
+
+#[test]
+fn a_record_without_a_file_asks_for_no_look_up() {
+    assert!(sandbox_risk(&json!({"sandbox": {"job": "linux-1"}, "risk_score": 65}), 50).looked_up_for.is_empty());
+    assert!(llm_flagged(&json!({"analysis_id": ANALYSIS, "severity": "high"})).looked_up_for.is_empty());
 }
 
 #[test]

@@ -98,6 +98,17 @@ pub struct PayloadCaptureHealth {
     pub seen_not_captured: u64,
     /// "gap" when seen_not_captured > 0, "ok" otherwise, "idle" when nothing was seen.
     pub state: String,
+    /// For the alert, not for the page: which downloads are missing.
+    #[serde(skip)]
+    pub missing: Vec<String>,
+}
+
+/// The names of missing files that are kept: enough to look at, in a list that
+/// can hold thousands.
+const MISSING_KEPT: usize = 10;
+
+fn first_missing(seen: &[String], found: &HashSet<String>) -> Vec<String> {
+    seen.iter().filter(|hash| !found.contains(*hash)).take(MISSING_KEPT).cloned().collect()
 }
 
 fn state_of(seen: u64, missing: u64) -> &'static str {
@@ -236,6 +247,7 @@ pub async fn capture_health(state: &AppState) -> Vec<PayloadCaptureHealth> {
         truncated_24h: cowrie_truncated,
         seen_not_captured: cowrie_gap,
         state: state_of(cowrie_seen.len() as u64 + cowrie_failed, cowrie_gap).into(),
+        missing: first_missing(&cowrie_seen, &cowrie_found),
     });
 
     // dionaea: MD5 names from incident events, matched on the inventory's md5 alias.
@@ -256,6 +268,7 @@ pub async fn capture_health(state: &AppState) -> Vec<PayloadCaptureHealth> {
         truncated_24h: dionaea_truncated,
         seen_not_captured: dionaea_missing,
         state: state_of(dionaea_seen.len() as u64, dionaea_missing).into(),
+        missing: first_missing(&dionaea_seen, &dionaea_found),
     });
 
     // zeek: extracted payload-type files (not text) in the last day.
@@ -276,6 +289,7 @@ pub async fn capture_health(state: &AppState) -> Vec<PayloadCaptureHealth> {
         truncated_24h: zeek_truncated,
         seen_not_captured: zeek_missing,
         state: state_of(zeek_seen.len() as u64, zeek_missing).into(),
+        missing: first_missing(&zeek_seen, &zeek_found),
     });
 
     out

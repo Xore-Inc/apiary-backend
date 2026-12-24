@@ -198,16 +198,30 @@ fn session_summary_body(id: &str) -> Value {
 /// Payload delivery is keyed on `honeypot.canonical_shasum`, the field the
 /// IP profile's "payloads" aggregation and the payload cluster use. Plain
 /// `honeypot.shasum` also carries TTY-recording hashes (events.rs `shasum`).
-fn payload_delivery_body(hash: &str) -> Value {
+fn payload_delivery_body(names: &[String]) -> Value {
     let mut aggs = session_aggs();
     aggs["sources"] = json!({"terms": {"field": "source.ip", "size": 50}});
     json!({
         "size": 100,
         "track_total_hits": true,
         "sort": [{"@timestamp": {"order": "desc"}}],
-        "query": event_scope(vec![json!({"term": {"honeypot.canonical_shasum": hash}})]),
+        "query": event_scope(vec![json!({"terms": {"honeypot.canonical_shasum": names}})]),
         "aggs": aggs
     })
+}
+
+/// Every name the events can give one captured file: the hash itself and, from
+/// the inventory, the other of its SHA-256 and MD5. Dionaea's events name a
+/// file by its MD5 (APIARY#5328). Without an inventory entry it is the hash.
+pub async fn file_names(state: &AppState, hash: &str) -> anyhow::Result<Vec<String>> {
+    let entry = state.es.get_doc_fields("dashboard-payload-inventory-v1", hash, "sha256,md5").await?.unwrap_or_default();
+    let mut names = vec![hash.to_string()];
+    for name in [&entry["sha256"], &entry["md5"]].into_iter().filter_map(Value::as_str) {
+        if !name.is_empty() && !names.iter().any(|known| known == name) {
+            names.push(name.to_string());
+        }
+    }
+    Ok(names)
 }
 
 fn asn_number(id: &str) -> Result<i64, (StatusCode, String)> {
@@ -2341,10 +2355,11 @@ pub async fn session_summary(State(state): State<AppState>, Path(id): Path<Strin
     }))))
 }
 
-#[utoipa::path(get, path = "/api/v1/payloads/{id}/delivery", summary = "Events, sessions and sources that carried one payload hash.", params(("id" = inline(String), Path, description = "Payload SHA-256 (honeypot.canonical_shasum).")), responses((status = 200, description = "{total, events (newest 100), sessions: [{session, events, first, last}], sources: [{key, count}]}.", body = inline(serde_json::Value), content_type = "application/json"), (status = 404, description = "No event carries this payload hash.", body = inline(serde_json::Value), content_type = "application/json"), (status = 502, description = "Elasticsearch failed.", body = String)), security(("serviceToken" = [])))]
+#[utoipa::path(get, path = "/api/v1/payloads/{id}/delivery", summary = "Events, sessions and sources that carried one payload hash.", params(("id" = inline(String), Path, description = "Payload SHA-256. Events that name the file by its MD5 (Dionaea) are found through the inventory.")), responses((status = 200, description = "{total, events (newest 100), sessions: [{session, events, first, last}], sources: [{key, count}]}.", body = inline(serde_json::Value), content_type = "application/json"), (status = 404, description = "No event carries this payload hash.", body = inline(serde_json::Value), content_type = "application/json"), (status = 502, description = "Elasticsearch failed.", body = String)), security(("serviceToken" = [])))]
 pub async fn payload_delivery(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     let hash = validate_id(id)?;
-    let result = state.es.search(payload_delivery_body(&hash)).await.map_err(bad_gateway)?;
+    let names = file_names(&state, &hash).await.map_err(bad_gateway)?;
+    let result = state.es.search(payload_delivery_body(&names)).await.map_err(bad_gateway)?;
     if total(&result) == 0 {
         return Ok((StatusCode::NOT_FOUND, Json(Value::Null)));
     }
@@ -2455,8 +2470,8 @@ mod tests {
 
     #[test]
     fn payload_delivery_keys_on_the_canonical_payload_hash() {
-        let body = payload_delivery_body("4293c1d8");
-        assert!(rendered(&body["query"]).contains("\"honeypot.canonical_shasum\":\"4293c1d8\""));
+        let body = payload_delivery_body(&["4293c1d8".into(), "d41d8cd9".into()]);
+        assert!(rendered(&body["query"]).contains("\"honeypot.canonical_shasum\":[\"4293c1d8\",\"d41d8cd9\"]"));
         assert_eq!(body["aggs"]["sources"]["terms"]["field"], "source.ip");
         assert_eq!(body["aggs"]["sessions"]["terms"]["field"], "honeypot.session");
     }

@@ -22,7 +22,13 @@ struct Store {
     events_gone: std::sync::atomic::AtomicBool,
     refuses_fields: std::sync::atomic::AtomicBool,
     session_searches: std::sync::atomic::AtomicUsize,
+    /// The names of the last search for a file's deliveries.
+    delivery_names: Mutex<Value>,
+    delivery_searches: std::sync::atomic::AtomicUsize,
 }
+
+const FILE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const MD5: &str = "cccccccccccccccccccccccccccccccc";
 
 fn event(id: &str) -> Value {
     json!({"_id": id, "_index": ".ds-honeypot-v2-2026.12.24-000001", "_source": {
@@ -52,6 +58,9 @@ async fn elasticsearch(Shared(store): Shared<Arc<Store>>, request: Request) -> a
         alerts.insert(key.to_string(), (body, version));
         return Json(json!({"result": "ok"})).into_response();
     }
+    if path.starts_with("/dashboard-payload-inventory-v1/_doc/") {
+        return Json(json!({"_source": {"sha256": FILE, "md5": MD5}})).into_response();
+    }
     if !path.ends_with("/_search") {
         return Json(json!({"acknowledged": true})).into_response();
     }
@@ -63,6 +72,20 @@ async fn elasticsearch(Shared(store): Shared<Arc<Store>>, request: Request) -> a
             "@timestamp": "2026-12-24T14:56:00Z", "analysis_id": ANALYSIS, "doc_type": "session", "session_id": "0123456789ab", "src_ip": "192.0.2.7",
             "summary": "The session downloads a program and starts it.", "intent": "payload-deployment", "severity": "high", "model_severity": "high", "model": "m",
         }})])
+    } else if path.starts_with("/yara-analysis-v1/") {
+        hits(vec![json!({"_id": "y", "_source": {"yara": {"sha256": FILE, "matches": ["Rule_A"], "source": "dionaea", "scanned_at": "2026-12-24T10:00:00Z"}}})])
+    } else if body.to_string().contains("honeypot.canonical_shasum") {
+        store.delivery_searches.fetch_add(1, SeqCst);
+        *store.delivery_names.lock().unwrap() = body["query"]["bool"]["filter"][0]["terms"]["honeypot.canonical_shasum"].clone();
+        json!({"_shards": {"failed": 0}, "hits": {"total": {"value": 4}, "hits": [
+            {"_id": "d1", "_index": "honeypot-v2-x", "_source": {"@timestamp": "2026-12-24T15:20:31.654Z", "event": {"sensor": "dionaea"}}}]},
+            "aggregations": {"sensors": {"buckets": [{"key": "dionaea"}]}, "sources": {"buckets": [{"key": "192.0.2.8"}]}, "sessions": {"buckets": []}}})
+    } else if body["aggs"]["sensors"]["aggs"]["last24h"].is_object() {
+        let last = chrono::Utc::now() - chrono::Duration::minutes(61 + store.session_searches.load(SeqCst) as i64);
+        json!({"_shards": {"failed": 0}, "hits": {"total": {"value": 1}, "hits": []}, "aggregations": {"last24h": {"doc_count": 5}, "prev24h": {"doc_count": 5},
+            "sensors": {"buckets": [{"key": "endlessh", "doc_count": 5, "last": {"value": last.timestamp_millis(), "value_as_string": "2026-12-24T12:00:00.000Z"}, "last24h": {"doc_count": 1}}]}}})
+    } else if body["query"].to_string().contains(r#""event.sensor":"endlessh""#) {
+        hits(vec![json!({"_id": "last-one", "_index": "honeypot-v2-x", "_source": {"@timestamp": "2026-12-24T12:00:00.000Z", "event": {"sensor": "endlessh"}}})])
     } else if body["aggs"]["commands"].is_object() {
         store.session_searches.fetch_add(1, SeqCst);
         if gone {
@@ -139,6 +162,33 @@ async fn a_flagged_session_is_followed_from_the_alert_to_its_events() {
     let body = shown(&state, KEY).await;
     assert_eq!(body["events"]["rows"][0], json!({"id": "c1", "time": "2026-12-24T14:50:10.000Z", "sensor": "cowrie", "index": ".ds-honeypot-v2-2026.12.24-000001", "stored": false, "href": ""}));
     assert_eq!(body["missing"][0]["what"], "events");
+}
+
+/// Dionaea's events know a file by its MD5 only.
+#[tokio::test]
+async fn a_matched_file_is_followed_to_the_address_that_delivered_it() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (state, store) = setup().await;
+    crate::worker::notifier_passes(&state, 2).await;
+    assert_eq!(*store.delivery_names.lock().unwrap(), json!([FILE, MD5]));
+    assert_eq!(store.delivery_searches.load(SeqCst), 1, "looked up once, not on every pass");
+    let body = shown(&state, &format!("yara:{FILE}")).await;
+    assert_eq!(body["files"], json!([{"sha256": FILE, "md5": MD5, "href": format!("/payloads/{FILE}")}]));
+    assert_eq!(body["sources"][0]["address"], "192.0.2.8");
+    assert_eq!((&body["events"]["count"], &body["events"]["href"]), (&json!(4), &json!(format!("/payloads/{FILE}/delivered-by"))));
+}
+
+/// The age in the title goes on; the last event stays the one it was.
+#[tokio::test]
+async fn a_silent_sensor_names_its_last_event_and_its_present_age() {
+    let (state, store) = setup().await;
+    crate::worker::notifier_passes(&state, 1).await;
+    let before = shown(&state, "stale:endlessh").await;
+    store.session_searches.store(30, std::sync::atomic::Ordering::SeqCst);
+    crate::worker::notifier_passes(&state, 1).await;
+    let after = shown(&state, "stale:endlessh").await;
+    assert_ne!(before["title"], after["title"]);
+    assert_eq!((&before["events"]["rows"][0]["id"], &after["events"]["rows"][0]["id"]), (&json!("last-one"), &json!("last-one")));
 }
 
 #[tokio::test]
