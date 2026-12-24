@@ -6,7 +6,7 @@
   "properties": {
     "contract_version": {
       "type": "string",
-      "pattern": "^1\\.\\d+$",
+      "pattern": "^[12]\\.\\d+$",
       "description": "version in runs.json; a result without it is 1.0"
     },
     "version": {
@@ -395,11 +395,51 @@
             "type": "object",
             "properties": {
               "sha256": {
-                "type": "string",
-                "pattern": "^[0-9a-f]{64}$"
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "pattern": "^[0-9a-f]{64}$",
+                "description": "null: nothing is stored under this hash, so nothing can link to it"
               },
               "kind": {
                 "type": "string"
+              },
+              "occurrence": {
+                "type": "string"
+              },
+              "parent": {
+                "type": "string"
+              },
+              "storage": {
+                "enum": [
+                  "stored",
+                  "failed",
+                  "integrity_failure"
+                ]
+              },
+              "analysis": {
+                "enum": [
+                  "analysed",
+                  "reused",
+                  "failed",
+                  "node_limit",
+                  "unsupported_kind",
+                  "not_stored"
+                ]
+              },
+              "traversal": {
+                "enum": [
+                  "scanned",
+                  "reused",
+                  "failed",
+                  "depth_limit",
+                  "not_reached",
+                  "not_applicable"
+                ]
+              },
+              "skipped": {
+                "type": "object"
               }
             },
             "required": [
@@ -412,6 +452,22 @@
         },
         "max_depth": {
           "type": "integer"
+        },
+        "scan": {
+          "enum": [
+            "scanned",
+            "failed",
+            "depth_limit"
+          ]
+        },
+        "error": {
+          "type": "string"
+        },
+        "skipped": {
+          "type": "object"
+        },
+        "coverage": {
+          "type": "object"
         }
       },
       "required": [
@@ -532,6 +588,32 @@
         "null"
       ],
       "description": "file name beside the result; it is HTML despite the name"
+    },
+    "static_stages": {
+      "type": "object",
+      "description": "What each stage established; a value that is null or empty is explained here.",
+      "properties": {
+        "lief": {
+          "$ref": "#/$defs/stage"
+        },
+        "fuzzy_hashes": {
+          "$ref": "#/$defs/stage"
+        },
+        "capa": {
+          "$ref": "#/$defs/stage"
+        },
+        "floss": {
+          "$ref": "#/$defs/stage"
+        }
+      }
+    },
+    "static_coverage": {
+      "enum": [
+        "complete",
+        "partial",
+        "none",
+        "unknown"
+      ]
     }
   },
   "required": [
@@ -573,5 +655,53 @@
     "required": [
       "error"
     ]
+  },
+  "$defs": {
+    "stage": {
+      "type": "object",
+      "required": [
+        "schema",
+        "state",
+        "observed_at"
+      ],
+      "properties": {
+        "schema": {
+          "type": "integer"
+        },
+        "state": {
+          "enum": [
+            "findings",
+            "empty",
+            "unsupported",
+            "transient_failure",
+            "permanent_failure",
+            "disabled"
+          ]
+        },
+        "reason": {
+          "type": "string"
+        },
+        "observed_at": {
+          "type": "string",
+          "description": "ISO 8601, UTC"
+        },
+        "identity": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "digest of engine, rules and options"
+        },
+        "attempts": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "tool": {},
+        "refresh_failure": {
+          "type": "object",
+          "description": "a later try that failed; the earlier value stays"
+        }
+      }
+    }
   }
 }
