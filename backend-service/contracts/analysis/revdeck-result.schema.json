@@ -5,7 +5,7 @@
   "properties": {
     "contract_version": {
       "type": "string",
-      "pattern": "^1\\.\\d+$",
+      "pattern": "^[12]\\.\\d+$",
       "description": "version in runs.json; a result without it is 1.0"
     },
     "version": {

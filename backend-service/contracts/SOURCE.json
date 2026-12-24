@@ -67,28 +67,28 @@
     "repo": "Xore-Inc/apiary-analysis",
     "path": "contract/runs.json",
     "why": "where a run is asked for, what its states are called and where its result lies",
-    "commit": "254b2d2375d91d2b79e0e07eabc1c26ce844cf4a",
-    "sha256": "991457d28323bb9c46e1a7e64da62763aebd31c3fce7be284de9ef23ed78c32e"
+    "commit": "28a5885ad58fb2d24174f052cf87e680b566d381",
+    "sha256": "dbc620d7225ff8b9a134eabef4dce0d3f53ff041566f3fac34f7864629557ade"
   },
   "analysis/ghidra-result.schema.json": {
     "repo": "Xore-Inc/apiary-analysis",
     "path": "contract/ghidra-result.schema.json",
     "why": "the run and sample pages read these fields of a Ghidra result",
-    "commit": "89eb11ce8a754c067f79a0b5376cd780c6e2f619",
-    "sha256": "6d82c36ebc1573d582daf40ef42bc08d8c7389c3c6e6ba995db6757d970a334a"
+    "commit": "28a5885ad58fb2d24174f052cf87e680b566d381",
+    "sha256": "aad0c9a7cf553d23ba50736ec5fa2cb621cf9f5634d7534b34b169c9876baf82"
   },
   "analysis/revdeck-result.schema.json": {
     "repo": "Xore-Inc/apiary-analysis",
     "path": "contract/revdeck-result.schema.json",
     "why": "the run and sample pages read these fields of a Rev-Deck result",
-    "commit": "89eb11ce8a754c067f79a0b5376cd780c6e2f619",
-    "sha256": "a6ca1917c630dad735441ef1b19f82d63a229af04c210edd6197906a937d6f5b"
+    "commit": "28a5885ad58fb2d24174f052cf87e680b566d381",
+    "sha256": "834f60f0964bd13669a6249fc9678b6cf5e4d9899da2d07cfbd927fc7d05c5f2"
   },
   "analysis/statictools-result.schema.json": {
     "repo": "Xore-Inc/apiary-analysis",
     "path": "contract/statictools-result.schema.json",
     "why": "the run and sample pages read these fields of a static tools result",
-    "commit": "89eb11ce8a754c067f79a0b5376cd780c6e2f619",
-    "sha256": "cbb7b61306fe7749f6b74e3f2fe08bd50278e0f56a3364da285bba6f83173748"
+    "commit": "28a5885ad58fb2d24174f052cf87e680b566d381",
+    "sha256": "cc51a0cd389a3b91a262a796815665a1985fac0dfa36ba119f8ac7b9837c6b3c"
   }
 }

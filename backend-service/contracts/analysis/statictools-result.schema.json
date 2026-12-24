@@ -5,7 +5,7 @@
   "properties": {
     "contract_version": {
       "type": "string",
-      "pattern": "^1\\.\\d+$",
+      "pattern": "^[12]\\.\\d+$",
       "description": "version in runs.json; a result without it is 1.0"
     },
     "sha256": {
@@ -40,10 +40,18 @@
       "type": "string"
     },
     "capa_capabilities": {
-      "type": "integer"
+      "type": [
+        "integer",
+        "null"
+      ],
+      "description": "null: the stage gave no answer (before 2.0 this was 0)"
     },
     "floss_strings": {
-      "type": "integer"
+      "type": [
+        "integer",
+        "null"
+      ],
+      "description": "null: the stage gave no answer (before 2.0 this was 0)"
     },
     "statictools": {
       "type": "object",
@@ -231,6 +239,44 @@
         "capa",
         "floss"
       ]
+    },
+    "static_stages": {
+      "type": "object",
+      "description": "What each stage established; a value that is null or empty is explained here.",
+      "properties": {
+        "lief": {
+          "$ref": "#/$defs/stage"
+        },
+        "fuzzy_hashes": {
+          "$ref": "#/$defs/stage"
+        },
+        "capa": {
+          "$ref": "#/$defs/stage"
+        },
+        "floss": {
+          "$ref": "#/$defs/stage"
+        }
+      }
+    },
+    "static_coverage": {
+      "enum": [
+        "complete",
+        "partial",
+        "none",
+        "unknown"
+      ]
+    },
+    "stages_run": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "stages_reused": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
     }
   },
   "required": [
@@ -256,5 +302,53 @@
     "required": [
       "error"
     ]
+  },
+  "$defs": {
+    "stage": {
+      "type": "object",
+      "required": [
+        "schema",
+        "state",
+        "observed_at"
+      ],
+      "properties": {
+        "schema": {
+          "type": "integer"
+        },
+        "state": {
+          "enum": [
+            "findings",
+            "empty",
+            "unsupported",
+            "transient_failure",
+            "permanent_failure",
+            "disabled"
+          ]
+        },
+        "reason": {
+          "type": "string"
+        },
+        "observed_at": {
+          "type": "string",
+          "description": "ISO 8601, UTC"
+        },
+        "identity": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "digest of engine, rules and options"
+        },
+        "attempts": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "tool": {},
+        "refresh_failure": {
+          "type": "object",
+          "description": "a later try that failed; the earlier value stays"
+        }
+      }
+    }
   }
 }

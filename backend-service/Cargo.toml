@@ -18,6 +18,8 @@ tower-http = { version = "0.7", features = ["trace", "compression-gzip", "fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 regex = "1"
+# Open flags (O_NOFOLLOW) for the captured-file reads.
+libc = "0.2"
 reqwest = { version = "0.13", features = ["json", "multipart", "query", "rustls"], default-features = false }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -46,7 +48,7 @@ rand = "0.10"
 # see report_pdf.rs), so every optional feature (html/text_layout/images/
 # svg/...) is disabled to skip printpdf's azul-layout+taffy+hyphenation
 # dependency chain entirely.
-printpdf = { version = "0.13.0", default-features = false }
+printpdf = { version = "0.14.0", default-features = false }
 # agent-intrusion-worker port (#1610): bounded_decode needs real gzip/zlib
 # decompression (no equivalent in std) to verify a decoded payload actually
 # unpacks, not just that it base64-decodes.
