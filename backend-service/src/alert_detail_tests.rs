@@ -22,6 +22,17 @@ struct Store {
     events_gone: std::sync::atomic::AtomicBool,
     refuses_fields: std::sync::atomic::AtomicBool,
     session_searches: std::sync::atomic::AtomicUsize,
+    /// Look-ups of a session take longer than the worker waits.
+    slow: std::sync::atomic::AtomicBool,
+    /// The analysis was made again.
+    analysed_again: std::sync::atomic::AtomicBool,
+    /// Control commands in the last ten minutes, and in the whole store.
+    commands: Mutex<(u64, u64)>,
+}
+
+fn command(number: u64) -> Value {
+    json!({"_id": format!("o{number}"), "_index": "honeypot-v2-x", "_source": {"@timestamp": format!("2026-12-24T10:00:0{number}.000Z"), "source": {"ip": "192.0.2.9"},
+        "event": {"sensor": "conpot"}, "honeypot": {"session_id": "s1", "canonical_severity": "critical", "canonical_command": "write coil"}}})
 }
 
 fn event(id: &str) -> Value {
@@ -34,8 +45,11 @@ fn event(id: &str) -> Value {
 async fn elasticsearch(Shared(store): Shared<Arc<Store>>, request: Request) -> axum::response::Response {
     use std::sync::atomic::Ordering::SeqCst;
     let (parts, body) = request.into_parts();
-    let path = parts.uri.path().replace("%3A", ":");
+    let path = parts.uri.path().replace("%3A", ":").replace("%20", " ");
     let body: Value = serde_json::from_slice(&axum::body::to_bytes(body, 1 << 20).await.unwrap()).unwrap_or(Value::Null);
+    if body["aggs"]["commands"].is_object() && store.slow.load(SeqCst) {
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    }
     let hits = |hits: Vec<Value>| json!({"_shards": {"failed": 0}, "hits": {"total": {"value": hits.len()}, "hits": hits}});
     let mut alerts = store.alerts.lock().unwrap();
     if path.ends_with("/_mapping") && store.refuses_fields.load(SeqCst) {
@@ -60,9 +74,16 @@ async fn elasticsearch(Shared(store): Shared<Arc<Store>>, request: Request) -> a
         hits(alerts.iter().map(|(key, (doc, _))| json!({"_id": key, "_source": doc})).collect())
     } else if path.starts_with("/llm-analysis/") {
         hits(vec![json!({"_id": format!("session-{ANALYSIS}"), "_source": {
-            "@timestamp": "2026-12-24T14:56:00Z", "analysis_id": ANALYSIS, "doc_type": "session", "session_id": "0123456789ab", "src_ip": "192.0.2.7",
+            "@timestamp": if store.analysed_again.load(SeqCst) { "2026-12-25T14:56:00Z" } else { "2026-12-24T14:56:00Z" }, "analysis_id": ANALYSIS, "doc_type": "session", "session_id": "0123456789ab", "src_ip": "192.0.2.7",
             "summary": "The session downloads a program and starts it.", "intent": "payload-deployment", "severity": "high", "model_severity": "high", "model": "m",
         }})])
+    } else if body["query"].to_string().contains("T1692.001") {
+        let (window, all) = *store.commands.lock().unwrap();
+        // The check asks for ten minutes, the look-up for everything.
+        let shown = if body.to_string().contains("now-10m") { window } else { all };
+        let mut answer = hits((0..all).rev().take(shown as usize).map(command).collect());
+        answer["aggregations"] = json!({"first": {"value_as_string": "2026-12-24T10:00:00.000Z"}, "last": {"value_as_string": "2026-12-24T10:00:09.000Z"}});
+        answer
     } else if body["aggs"]["commands"].is_object() {
         store.session_searches.fetch_add(1, SeqCst);
         if gone {
@@ -99,7 +120,7 @@ async fn setup() -> (AppState, Arc<Store>) {
 }
 
 async fn shown(state: &AppState, key: &str) -> Value {
-    detail(State(state.clone()), Path(key.to_string())).await.expect("an alert").0
+    detail(State(state.clone()), None, Path(key.to_string()), Query(Zone::default())).await.expect("an alert").0
 }
 
 fn hrefs(value: &Value, into: &mut Vec<String>) {
@@ -138,7 +159,119 @@ async fn a_flagged_session_is_followed_from_the_alert_to_its_events() {
     store.events_gone.store(true, SeqCst);
     let body = shown(&state, KEY).await;
     assert_eq!(body["events"]["rows"][0], json!({"id": "c1", "time": "2026-12-24T14:50:10.000Z", "sensor": "cowrie", "index": ".ds-honeypot-v2-2026.12.24-000001", "stored": false, "href": ""}));
-    assert_eq!(body["missing"][0]["what"], "events");
+    assert_eq!(body["missing"].as_array().unwrap().iter().map(|missing| missing["what"].as_str().unwrap()).collect::<Vec<_>>(), ["events", "sessions"]);
+    assert_eq!((&body["events"]["href"], &body["sessions"][0]["href"]), (&json!(""), &json!("")), "the session's page is empty");
+}
+
+/// The summary names addresses that are not the attacker's; a page that reads
+/// addresses out of `Message` must not find them.
+#[tokio::test]
+async fn the_message_is_the_title_and_times_are_the_readers() {
+    let (state, store) = setup().await;
+    crate::worker::notifier_passes(&state, 1).await;
+    let record = store.alerts.lock().unwrap()[KEY].0.clone();
+    assert_eq!(record["Message"], "Payload deployment in a cowrie session from 192.0.2.7");
+    for (record, _) in store.alerts.lock().unwrap().values() {
+        assert_eq!(record["Message"], record["Title"]);
+    }
+    assert_eq!(record["Reason"], "The session downloads a program and starts it.");
+    let berlin = Query(Zone { tz: Some("Europe/Berlin".into()) });
+    let body = detail(State(state), None, Path(KEY.into()), berlin).await.unwrap().0;
+    assert_eq!(body["last_notified"], record["LastNotified"]);
+    let analysed = body["facts"].as_array().unwrap().iter().find(|fact| fact["label"] == "Analysed at").unwrap();
+    assert_eq!(analysed, &json!({"label": "Analysed at", "value": "24 Dec, 15:56:00 CET", "at": "2026-12-24T14:56:00Z"}));
+}
+
+/// A worker of the version before rewrites the text and the link it knows.
+#[tokio::test]
+async fn an_older_worker_does_not_leave_its_text() {
+    let (state, store) = setup().await;
+    crate::worker::notifier_passes(&state, 1).await;
+    {
+        let mut alerts = store.alerts.lock().unwrap();
+        let record = &mut alerts.get_mut(KEY).unwrap().0;
+        record["Message"] = json!("llm-analysis flagged session");
+        record["Link"] = json!("/llm-analysis");
+    }
+    crate::worker::notifier_passes(&state, 1).await;
+    let record = store.alerts.lock().unwrap()[KEY].0.clone();
+    assert_eq!((&record["Message"], &record["Link"]), (&record["Title"], &json!(format!("/llm-analysis/{ANALYSIS}"))));
+}
+
+/// The analysis is made again after the events have expired.
+#[tokio::test]
+async fn a_new_look_up_that_finds_nothing_takes_nothing_away() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (state, store) = setup().await;
+    crate::worker::notifier_passes(&state, 1).await;
+    let before = store.alerts.lock().unwrap()[KEY].0.clone();
+    store.events_gone.store(true, SeqCst);
+    store.analysed_again.store(true, SeqCst);
+    crate::worker::notifier_passes(&state, 1).await;
+    let after = store.alerts.lock().unwrap()[KEY].0.clone();
+    assert_ne!(before["LookedUpFor"], after["LookedUpFor"], "it was looked up again");
+    for part in ["events", "sensors", "sources", "sessions"] {
+        assert_eq!(before["Refs"][part], after["Refs"][part], "{part}");
+    }
+    assert_eq!((&after["EventCount"], &after["Title"]), (&json!(9), &before["Title"]));
+}
+
+/// The check sees ten minutes. What it saw before stays, and the count is of
+/// all commands.
+#[tokio::test]
+async fn control_commands_stay_after_their_ten_minutes() {
+    let (state, store) = setup().await;
+    let key = "ot-command:192.0.2.9 via conpot";
+    *store.commands.lock().unwrap() = (5, 5);
+    crate::worker::notifier_passes(&state, 1).await;
+    *store.commands.lock().unwrap() = (1, 6);
+    crate::worker::notifier_passes(&state, 1).await;
+    let body = shown(&state, key).await;
+    assert_eq!(body["events"]["count"], 6);
+    assert_eq!(body["events"]["rows"].as_array().unwrap().len(), 6);
+    // Even when no look-up can be made.
+    store.alerts.lock().unwrap().get_mut(key).unwrap().0["LookedUpFor"] = json!("other");
+    *store.commands.lock().unwrap() = (1, 0);
+    crate::worker::notifier_passes(&state, 1).await;
+    assert_eq!(shown(&state, key).await["events"]["count"], 6);
+}
+
+/// Every alert is stored before the first look-up, and a slow one ends them.
+#[tokio::test]
+async fn slow_look_ups_hold_up_no_alert() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (state, store) = setup().await;
+    store.slow.store(true, SeqCst);
+    *store.commands.lock().unwrap() = (1, 1);
+    let started = std::time::Instant::now();
+    crate::worker::notifier_passes(&state, 2).await;
+    assert!(started.elapsed() < std::time::Duration::from_millis(2500), "{:?}", started.elapsed());
+    {
+        let alerts = store.alerts.lock().unwrap();
+        assert_eq!(alerts[KEY].0["LookedUpFor"], "", "not looked up, and says so");
+        assert_ne!(alerts["ot-command:192.0.2.9 via conpot"].0["LookedUpFor"], "", "the slow one comes last the next time");
+    }
+    // A reader does not have to wait for the worker.
+    store.slow.store(false, SeqCst);
+    let body = shown(&state, KEY).await;
+    assert_eq!((&body["sensors"][0]["name"], &body["events"]["count"]), (&json!("cowrie"), &json!(9)));
+    assert_eq!(body["missing"], json!([]));
+}
+
+/// The files of these alerts are not what their events are about.
+#[test]
+fn only_a_files_alert_leads_to_the_deliveries_of_a_file() {
+    use crate::finding::AlertKind;
+    const FILE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let seen = crate::finding::EventRef { id: "c1".into(), at: "2026-12-24T14:50:10.000Z".into(), ..Default::default() };
+    let stored = || Some(HashMap::from([("c1".to_string(), json!({"_id": "c1", "_index": "honeypot-v2-x", "_source": {"@timestamp": "2026-12-24T14:50:10.000Z"}}))]));
+    let href = |kind| described(&Finding::new(kind, "x").file(FILE, "").event(seen.clone()).counted(31, "events"), stored(), &TimeDisplay::absolute_utc());
+    assert_eq!(href(AlertKind::Yara)["events"]["href"], format!("/payloads/{FILE}/delivered-by"));
+    for kind in [AlertKind::PayloadCapture, AlertKind::SandboxFailed] {
+        let body = href(kind);
+        assert_eq!(body["events"]["href"], "");
+        assert_eq!(body["missing"][0]["what"], "events", "and says why");
+    }
 }
 
 #[tokio::test]
@@ -154,7 +287,7 @@ async fn an_old_alert_is_read_again_from_its_analysis() {
     assert_eq!(body["sessions"][0]["id"], "0123456789ab");
     assert_eq!((&body["checked"], &body["acknowledged"], &body["events"]["count"]), (&json!(57), &json!(true), &json!(9)));
     assert_eq!(shown(&state, "pipeline:something-retired").await["title"], "a sentence");
-    let unknown = detail(State(state), Path("campaign:192.0.2.0/24".into())).await;
+    let unknown = detail(State(state), None, Path("campaign:192.0.2.0/24".into()), Query(Zone::default())).await;
     assert_eq!(unknown.err().map(|(status, _)| status), Some(StatusCode::NOT_FOUND));
 }
 

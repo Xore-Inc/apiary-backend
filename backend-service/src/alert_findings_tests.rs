@@ -185,6 +185,13 @@ fn a_password_in_a_command_is_not_stored() {
 }
 
 #[test]
+fn an_activity_peak_says_why_it_names_no_event() {
+    let peak = &examples(AlertKind::ActivitySpike)[0];
+    assert!(peak.refs.missing.iter().any(|missing| missing.what == "events" && !missing.why.is_empty()));
+    assert!(!peak.link.is_empty());
+}
+
+#[test]
 fn spans_are_short() {
     for (seconds, says) in [(50, "50 s"), (240, "4 min"), (8580, "2 h 23 min"), (7200, "2 h"), (90_000, "1 d 1 h"), (172_800, "2 d")] {
         assert_eq!(span(seconds), says);
