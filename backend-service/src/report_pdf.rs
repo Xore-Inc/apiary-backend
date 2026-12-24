@@ -254,13 +254,22 @@ pub struct Kv {
 
 /// One operational dashboard alert record (dashboard-alert-state-v1 shape —
 /// see src/worker.rs's Notifier::observe for the field names already in use
-/// in this crate: Key/Message/Link/FirstSeen/LastSeen/Count/Acknowledged).
+/// in this crate). `Count` there is how often a check saw the alert, which
+/// says nothing about the attack, so the events are shown instead (#5328).
 /// Only the fields `operational_alerts()` actually renders are kept here.
 #[derive(Clone, Debug, Default)]
 pub struct AlertRecord {
     pub message: String,
-    pub count: i64,
+    /// The events behind the alert, where there is something to count.
+    pub events: Option<i64>,
     pub acknowledged: bool,
+}
+
+impl AlertRecord {
+    /// The number for the report's table; a dash where nothing is counted.
+    pub fn events_text(&self) -> String {
+        self.events.map_or_else(|| "-".to_string(), |events| events.to_string())
+    }
 }
 
 /// One representative event row for the evidence appendix. A local,
@@ -821,7 +830,7 @@ impl PdfReportWriter {
         let height_of = |lines: usize| (lines as f64 * 11.0 + 9.0).max(20.0);
         self.ensure(SECTION_HEIGHT + 20.0 + height_of(lines_of(&alerts[0]).len()));
         self.section("Operational dashboard alerts");
-        let columns = [("State", MARGIN, false), ("Message", message_x, false), ("Count", PDF_PAGE_WIDTH - MARGIN, true)];
+        let columns = [("State", MARGIN, false), ("Message", message_x, false), ("Events", PDF_PAGE_WIDTH - MARGIN, true)];
         self.table_header(&columns);
         for alert in alerts.iter().take(40) {
             let lines = lines_of(alert);
@@ -833,7 +842,7 @@ impl PdfReportWriter {
             for (index, line) in lines.iter().enumerate() {
                 self.text(message_x, top - 13.0 - index as f64 * 11.0, 8.4, Face::Sans, t.ink, line);
             }
-            self.text_right(PDF_PAGE_WIDTH - MARGIN, top - 13.0, 8.2, Face::Mono, t.ink, &alert.count.to_string());
+            self.text_right(PDF_PAGE_WIDTH - MARGIN, top - 13.0, 8.2, Face::Mono, t.ink, &alert.events_text());
             self.y -= height;
             self.rule(MARGIN, self.y, CONTENT, 0.5, t.rule);
         }
@@ -2009,8 +2018,8 @@ mod tests {
             top_countries: vec![kv("Exampleland", 12_004), kv("Samplestan", 8_310), kv("Testonia", 1_207)],
             top_ports: vec![kv("22", 30_100), kv("23", 6_020), kv("3306", 1_204), kv("80", 911)],
             operational_alerts: vec![
-                AlertRecord { message: "Sensor multipot has sent nothing for 26 minutes.".into(), count: 3, acknowledged: false },
-                AlertRecord { message: "Disk of the capture host above 85 %.".into(), count: 1, acknowledged: true },
+                AlertRecord { message: "Sensor multipot has sent nothing for 26 minutes.".into(), events: None, acknowledged: false },
+                AlertRecord { message: "Disk of the capture host above 85 %.".into(), events: Some(1), acknowledged: true },
             ],
             findings: vec![
                 "48,212 matching events from 1,930 sources; 212 of high severity.".into(),
@@ -2334,12 +2343,12 @@ mod tests {
             title: "Tables".into(),
             top_sources: (0..120).map(|i| Kv { key: format!("198.51.100.{i}"), count: 500 - i, ..Default::default() }).collect(),
             operational_alerts: (0..40)
-                .map(|i| AlertRecord { message: format!("Made-up alert number {i}."), count: i, acknowledged: i % 2 == 0 })
+                .map(|i| AlertRecord { message: format!("Made-up alert number {i}."), events: Some(i), acknowledged: i % 2 == 0 })
                 .collect(),
             ..Default::default()
         };
         for (element, heads) in
-            [(ELEMENT_TOP_SOURCES, vec!["Source IP", "Events"]), (ELEMENT_OPERATIONAL_ALERTS, vec!["State", "Message", "Count"])]
+            [(ELEMENT_TOP_SOURCES, vec!["Source IP", "Events"]), (ELEMENT_OPERATIONAL_ALERTS, vec!["State", "Message", "Events"])]
         {
             let bytes = render_report_pdf(&data, pdf_theme_light(), PdfBranding::default(), &[element.to_string()], 0);
             let doc = printpdf::PdfDocument::parse(&bytes, &printpdf::PdfParseOptions::default(), &mut Vec::new())

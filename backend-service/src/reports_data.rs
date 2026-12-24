@@ -172,6 +172,25 @@ pub(crate) fn risk_level(score: i64) -> &'static str {
 /// must substring-match the alert's Key+Message, case-insensitive.
 /// `named` are the addresses, networks and sensors the alert refers to
 /// (APIARY#5328): its message does not repeat them all.
+fn operational_alerts_body() -> Value {
+    json!({
+        "size": 500,
+        "sort": [{"Acknowledged": {"order": "asc", "unmapped_type": "boolean"}}, {"LastSeen": {"order": "desc", "unmapped_type": "date"}}],
+        "_source": ["Key", "Message", "Title", "Reason", "EventCount", "Acknowledged", "Refs.sources", "Refs.networks", "Refs.sensors"],
+        "aggs": {"open": {"filter": {"term": {"Acknowledged": false}}}},
+    })
+}
+
+/// What happened and why it is an alert; an alert from before both were
+/// stored has its message.
+fn alert_text(source: &Value) -> String {
+    match (text(&source["Title"]), text(&source["Reason"])) {
+        (title, _) if title.is_empty() => text(&source["Message"]),
+        (title, reason) if reason.is_empty() => title,
+        (title, reason) => format!("{}. {reason}", title.trim_end_matches('.')),
+    }
+}
+
 fn alert_matches(key: &str, message: &str, named: &str, scope: &ReportScope) -> bool {
     let blob = format!("{key} {message} {named}").to_lowercase();
     let needles = [
@@ -187,20 +206,22 @@ fn alert_matches(key: &str, message: &str, named: &str, scope: &ReportScope) -> 
         .all(|needle| needle.is_empty() || blob.contains(&needle.to_lowercase()))
 }
 
+/// The newest alerts in the scope, open ones first, and how many are open.
+/// Without a scope that is every open alert, not only those read here.
 async fn operational_alerts(
     state: &AppState,
     scope: &ReportScope,
 ) -> anyhow::Result<(Vec<AlertRecord>, i64)> {
     let result = state
         .es
-        .search_index(&["dashboard-alert-state-v1"], json!({"size": 500}))
+        .search_index(&["dashboard-alert-state-v1"], operational_alerts_body())
         .await?;
     let mut open = 0i64;
     let mut alerts = Vec::new();
     for hit in result["hits"]["hits"].as_array().into_iter().flatten() {
         let source = &hit["_source"];
         let key = text(&source["Key"]);
-        let message = text(&source["Message"]);
+        let message = alert_text(source);
         let named: Vec<&str> = ["sources", "networks", "sensors"]
             .iter()
             .flat_map(|part| source["Refs"][part].as_array().into_iter().flatten())
@@ -215,9 +236,12 @@ async fn operational_alerts(
         }
         alerts.push(AlertRecord {
             message,
-            count: source["Count"].as_i64().unwrap_or(0),
+            events: source["EventCount"].as_i64(),
             acknowledged,
         });
+    }
+    if [&scope.ip, &scope.network, &scope.sensor, &scope.signature, &scope.country, &scope.asn].iter().all(|part| part.is_empty()) {
+        open = result["aggregations"]["open"]["doc_count"].as_i64().unwrap_or(open);
     }
     Ok((alerts, open))
 }
@@ -625,13 +649,13 @@ fn element_rows(id: &str, data: &ReportData, appendix_limit: i64) -> ([String; 2
         ELEMENT_TOP_COUNTRIES => (pair("Country", "Events"), kv_pairs(&data.top_countries)),
         ELEMENT_TOP_PORTS => (pair("Port", "Events"), kv_pairs(&data.top_ports)),
         ELEMENT_OPERATIONAL_ALERTS => (
-            pair("State / message", "Count"),
+            pair("State / message", "Events"),
             data.operational_alerts
                 .iter()
                 .take(OPERATIONAL_ALERT_ROWS)
                 .map(|alert| {
                     let state = if alert.acknowledged { "ACKNOWLEDGED" } else { "OPEN" };
-                    pair(format!("{state} - {}", alert.message), alert.count.to_string())
+                    pair(format!("{state} - {}", alert.message), alert.events_text())
                 })
                 .collect(),
         ),
@@ -839,6 +863,20 @@ mod preview_tests {
         assert_eq!(p.sections[2].rows, 0);
         assert_eq!(p.sections[2].pages, 1);
         assert_eq!(p.pages, 1);
+    }
+
+    #[test]
+    fn a_report_says_what_an_alert_is_about() {
+        let new = json!({"Message": "sent text", "Title": "Payload deployment in a cowrie session", "Reason": "It starts a program.", "Count": 57, "EventCount": 9});
+        assert_eq!(alert_text(&new), "Payload deployment in a cowrie session. It starts a program.");
+        assert_eq!(alert_text(&json!({"Message": "sent text", "Count": 57})), "sent text");
+    }
+
+    #[test]
+    fn a_report_reads_open_and_new_alerts_first() {
+        let body = operational_alerts_body();
+        assert_eq!((&body["sort"][0]["Acknowledged"]["order"], &body["sort"][1]["LastSeen"]["order"]), (&json!("asc"), &json!("desc")));
+        assert_eq!(body["aggs"]["open"]["filter"], json!({"term": {"Acknowledged": false}}));
     }
 
     #[test]
