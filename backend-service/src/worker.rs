@@ -16,6 +16,8 @@
 //! Milestone F), ported from userStore.SweepRetention: no in-memory cache to
 //! poll here, so this just re-reads the users doc on its own interval rather
 //! than the Go store's 3s poll tick.
+//! `refs-backfill` (#5328) — one walk over the alerts from before references
+//! were stored, a dry run unless ALERT_REFS_WRITE=1; see alert_refs.rs.
 //! `threat-intel` (#1659) — Tor-exit/reputation-blocklist CIDR
 //! classification, ported from geoip.go's intel matching; see
 //! threat_intel.rs's own doc comment.
@@ -353,6 +355,11 @@ pub fn spawn_enabled(state: AppState) {
                 let state = state.clone();
                 tokio::spawn(async move { alert_notifier_loop(state).await });
                 tracing::info!("worker loop enabled: alert-notifier");
+            }
+            "refs-backfill" => {
+                let state = state.clone();
+                tokio::spawn(async move { crate::alert_refs::refs_backfill(state).await });
+                tracing::info!("worker loop enabled: refs-backfill");
             }
             "user-retention-sweep" => {
                 let state = state.clone();
