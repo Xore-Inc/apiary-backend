@@ -1225,6 +1225,8 @@ pub fn api_router() -> ContractRouter {
         .routes(utoipa_axum::routes!(page_compose::ml_anomaly_page))
         .routes(utoipa_axum::routes!(page_compose::recording_page))
         .routes(utoipa_axum::routes!(page_compose::campaign_page))
+        .routes(utoipa_axum::routes!(page_compose::identity_page))
+        .routes(utoipa_axum::routes!(page_compose::asn_page))
         .routes(utoipa_axum::routes!(page_compose::payload_delivery_page))
         .routes(utoipa_axum::routes!(page_compose::ip_page))
         .routes(utoipa_axum::routes!(page_compose::sensor_page))

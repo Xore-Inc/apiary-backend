@@ -347,6 +347,31 @@ impl Walk {
     }
 }
 
+/// apiary-dashboard#644: the identity page is one read, shaped as the page
+/// draws it, for both roles.
+#[tokio::test]
+async fn the_identity_page_is_one_read_with_its_group_and_shared_signals() {
+    let walk = Walk::new().await;
+    for role in ["admin", "viewer"] {
+        let (status, text) = walk.get(role, "/api/v1/investigate/identity/identity/page").await;
+        assert_eq!(status, StatusCode::OK, "{role}: {text}");
+        let page: Value = serde_json::from_str(&text).expect("json");
+        assert_eq!(page["identity"]["ips"], json!(["192.0.2.7"]), "{role}: {text}");
+        assert_eq!(page["identity"]["indicator_counts"]["credentials"], 1, "{role}");
+        assert!(page["events"].as_array().is_some_and(|events| !events.is_empty()), "{role}: {text}");
+        for part in ["members", "countries", "networks", "ports", "credentials", "commands", "payloads", "sensors"] {
+            assert!(page["group"][part].is_array(), "{role}: group.{part} in {text}");
+        }
+        assert!(page["shared"].is_array(), "{role}: {text}");
+    }
+    let (status, text) = walk.get("viewer", "/api/v1/investigate/asn/AS64500/page").await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let page: Value = serde_json::from_str(&text).expect("json");
+    assert_eq!(page["asn"], "AS64500", "{text}");
+    assert!(page["group"]["members"].is_array() && page["events"].is_array(), "{text}");
+    assert_eq!(walk.get("viewer", "/api/v1/investigate/asn/nine/page").await.0, StatusCode::BAD_REQUEST);
+}
+
 #[tokio::test]
 async fn no_read_route_hands_a_viewer_what_a_stored_document_withholds() {
     let walk = Walk::new().await;
