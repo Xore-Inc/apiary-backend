@@ -46,8 +46,8 @@
     "repo": "Xore-Inc/APIARY",
     "path": "ops/elasticsearch/security.json",
     "why": "the backend may only use indices its Elasticsearch role may open",
-    "commit": "7da4020f24d16a0aa56649fa002e2e7ba1b14a4a",
-    "sha256": "8f286d2fe01106bdcff46f11e9673327de96c5bd528f91a882d2ae4b64499660"
+    "commit": "9530320adad585dc70da83853183e26b9a5d2d96",
+    "sha256": "eea5e864b019ed3ced5893692f247665c7e300a476947d3224e50973ed233658"
   },
   "service-identity/issue-service-identity.sh": {
     "repo": "Xore-Inc/APIARY",
