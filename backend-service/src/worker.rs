@@ -27,12 +27,16 @@ use serde_json::{json, Value};
 use std::path::Path;
 use std::time::Duration;
 
+use crate::alert_findings as findings;
 use crate::audit::AuditEvent;
 use crate::es::WriteError;
+use crate::finding::{AlertKind, Finding};
 use crate::AppState;
 
 const ALERT_INDEX: &str = "dashboard-alert-state-v1";
 const INTERVAL: Duration = Duration::from_secs(60);
+/// A sensor without an event for this long is reported.
+const STALE_MINUTES: i64 = 60;
 const GHIDRA_INDEX: &str = "ghidra-analysis-v1";
 const GITHUB_ANALYSIS_INDEX: &str = "github-analysis-v1";
 const SPOOL_STALE_AFTER: Duration = Duration::from_secs(30 * 60);
@@ -428,7 +432,14 @@ struct Notifier {
     /// #1750's ingestion check aggregates a week of documents per index, so
     /// it runs on INGEST_CHECK_EVERY rather than on every 60s pass.
     last_ingest_check: Option<std::time::Instant>,
+    /// Whether the alert store has the fields a finding is stored in. Until
+    /// it has, alerts are written without them: Elasticsearch would guess
+    /// their types from the first value.
+    fields_ready: bool,
 }
+
+/// Sessions looked up in one pass; the rest follows in the next ones.
+const LOOK_UPS_PER_PASS: usize = 25;
 
 /// Read-modify-write attempts before an alert upsert gives up (#2044).
 const OBSERVE_CAS_ATTEMPTS: usize = 3;
@@ -440,7 +451,16 @@ impl Notifier {
     /// patches Acknowledged on the same document this loop rewrites
     /// wholesale, so the old unfenced get→index could resurrect an
     /// acknowledged alert from a pre-ack read or lose a count increment.
-    async fn observe(&mut self, key: &str, message: String, link: &str, mark_only: bool) {
+    ///
+    /// The finding's title and reason are the message (APIARY#5328). `Count`
+    /// is the number of passes that saw the condition, not of events; those
+    /// are the finding's `EventCount`.
+    async fn observe(&mut self, finding: Finding, mark_only: bool) {
+        for problem in finding.problems() {
+            tracing::warn!(kind = finding.kind.spec().name, %problem, "alert is hard to follow");
+        }
+        let (key, message) = (finding.key(), finding.message());
+        let key = key.as_str();
         let now = chrono::Utc::now().to_rfc3339();
         for _ in 0..OBSERVE_CAS_ATTEMPTS {
             let current = match self.state.es.get_doc_meta(ALERT_INDEX, key).await {
@@ -470,8 +490,18 @@ impl Notifier {
                     >= self.cooldown.as_secs(),
             };
             let notify = !mark_only && !acknowledged && cooled_down;
-            record["Message"] = json!(message.clone());
-            record["Link"] = json!(link);
+            // A look-up made for this version of the source stays: this pass
+            // did not repeat it.
+            let stays = !finding.looked_up && !finding.looked_up_for.is_empty() && record["LookedUpFor"] == json!(finding.looked_up_for);
+            if !stays {
+                record["Message"] = json!(message);
+                record["Link"] = json!(finding.link);
+                if self.fields_ready {
+                    if let (Some(record), Value::Object(fields)) = (record.as_object_mut(), finding.stored()) {
+                        record.extend(fields);
+                    }
+                }
+            }
             record["LastSeen"] = json!(now);
             record["Count"] = json!(record["Count"].as_u64().unwrap_or(0) + 1);
             if notify || (mark_only && last_notified.is_none()) {
@@ -491,7 +521,7 @@ impl Notifier {
             match result {
                 Ok(()) => {
                     if notify {
-                        self.messages.push(message);
+                        self.messages.push(message.clone());
                     }
                     return;
                 }
@@ -534,18 +564,22 @@ impl Notifier {
         else {
             return;
         };
-        let mut seen = std::collections::HashSet::new();
-        for hit in result["hits"]["hits"].as_array().cloned().unwrap_or_default() {
+        // One alert per address and sensor, with every command of the window.
+        let mut pairs: Vec<((&str, &str), Vec<&Value>)> = Vec::new();
+        for hit in result["hits"]["hits"].as_array().into_iter().flatten() {
             let source = &hit["_source"];
-            let src_ip = source["source"]["ip"].as_str().unwrap_or("").to_string();
-            let sensor = source["event"]["sensor"].as_str().unwrap_or("").to_string();
-            if src_ip.is_empty() || !seen.insert((src_ip.clone(), sensor.clone())) {
+            let ip = source["source"]["ip"].as_str().unwrap_or("");
+            if ip.is_empty() {
                 continue;
             }
-            let label = format!("{src_ip} via {sensor}");
-            let message = format!("industrial control command/write attempt: {label}");
-            self.observe(&format!("ot-command:{label}"), message, &format!("/events?ip={src_ip}"), mark_only)
-                .await;
+            let pair = (ip, source["event"]["sensor"].as_str().unwrap_or(""));
+            match pairs.iter_mut().find(|(known, _)| *known == pair) {
+                Some((_, hits)) => hits.push(hit),
+                None => pairs.push((pair, vec![hit])),
+            }
+        }
+        for ((ip, sensor), hits) in pairs {
+            self.observe(findings::ot_command(ip, sensor, &hits), mark_only).await;
         }
     }
 
@@ -583,13 +617,8 @@ impl Notifier {
                 continue;
             }
             let age = meta.modified().ok().and_then(|m| m.elapsed().ok()).unwrap_or_default();
-            let message = format!(
-                "honeypot JSON stream approaching rotation limit: {name} size={} limit={} age={}",
-                human_bytes(meta.len()),
-                human_bytes(max_bytes as u64),
-                format_go_duration(age)
-            );
-            self.observe(&format!("log-stream-size:{name}"), message, "", mark_only).await;
+            let finding = findings::log_stream(&name, &human_bytes(meta.len()), &human_bytes(max_bytes as u64), alert_percent, age);
+            self.observe(finding, mark_only).await;
         }
     }
 
@@ -600,8 +629,7 @@ impl Notifier {
         let windows = env_or("WINDOWS_SANDBOX_RESULTS_DIR", "/windows-sandbox-results");
         let failure = Path::new(&windows).join(".web-requests-failed");
         if recent_validator_failure(&failure).await {
-            let message = "Windows request validation failed in the last 30 minutes. Check honeypot-windows-sandbox-web-requests.service";
-            self.observe("sandbox:windows-validator", message.into(), "", mark_only).await;
+            self.observe(findings::sandbox_validator(), mark_only).await;
         }
         let mut results_dirs = vec![env_or("SANDBOX_RESULTS_DIR", "/sandbox-results")];
         for var in ["WINDOWS_SANDBOX_RESULTS_DIR", "GHOSTS_SANDBOX_RESULTS_DIR"] {
@@ -644,17 +672,14 @@ impl Notifier {
         }
 
         if oldest > HANDOFF_STALE_AFTER {
-            let message = format!("sandbox handoff stalled: {handoff} dashboard request(s) waiting, oldest {}s", oldest.as_secs());
-            self.observe("sandbox:handoff", message, "", mark_only).await;
+            self.observe(findings::handoff(AlertKind::SandboxHandoff, "the sandbox", handoff, oldest), mark_only).await;
         }
         if merged_state == "stale" || merged_state == "error" {
-            let message =
-                format!("sandbox worker unhealthy: state={merged_state} queued={} running={}", counts.0, counts.1);
-            self.observe("sandbox:worker", message, "", mark_only).await;
+            let why = if merged_state == "stale" { "It has not reported for more than 10 minutes." } else { "It reports an error." };
+            self.observe(findings::worker_stopped(AlertKind::SandboxWorker, "The sandbox", why, counts.0, counts.1), mark_only).await;
         }
         if counts.3 > 0 {
-            self.observe("sandbox:failed", format!("sandbox queue has {} failed job(s)", counts.3), "", mark_only)
-                .await;
+            self.observe(findings::queue_failed(AlertKind::SandboxFailed, "the sandbox", counts.3), mark_only).await;
         }
     }
 
@@ -663,11 +688,7 @@ impl Notifier {
     async fn payload_capture_alerts(&mut self, mark_only: bool) {
         for row in crate::payload_seen::capture_health(&self.state).await {
             if row.seen_not_captured > 0 {
-                let message = format!(
-                    "{} downloads seen but not captured on {} in the last 24h (failed URLs or missing payloads)",
-                    row.seen_not_captured, row.sensor
-                );
-                self.observe(&format!("payload-capture:{}", row.sensor), message, "", mark_only).await;
+                self.observe(findings::payload_capture(&row), mark_only).await;
             }
         }
     }
@@ -682,15 +703,11 @@ impl Notifier {
             return;
         }
         if status.stale {
-            let message = format!(
-                "ghidra worker not draining: queue file is stale, {} queued, {} running (check honeypot-ghidra-worker.path)",
-                status.queued, status.running
-            );
-            self.observe("ghidra:worker", message, "", mark_only).await;
+            let why = "Requests are waiting and its status file has not changed for 30 minutes. Look at honeypot-ghidra-worker.path.";
+            self.observe(findings::worker_stopped(AlertKind::GhidraWorker, "Ghidra", why, status.queued, status.running), mark_only).await;
         }
         if status.failed > 0 {
-            self.observe("ghidra:failed", format!("ghidra queue has {} failed request(s)", status.failed), "", mark_only)
-                .await;
+            self.observe(findings::queue_failed(AlertKind::GhidraFailed, "Ghidra", status.failed), mark_only).await;
         }
 
         let alert_levels: std::collections::HashSet<String> = env_or("GHIDRA_ALERT_RISK_LEVELS", "high,critical")
@@ -727,9 +744,7 @@ impl Notifier {
                     continue;
                 }
                 if g["exit_status"].as_str() == Some("error") {
-                    let message =
-                        format!("ghidra analysis failed: sha256={sha} reason={}", g["error"].as_str().unwrap_or(""));
-                    self.observe(&format!("ghidra:error:{sha}"), message, "", mark_only).await;
+                    self.observe(findings::ghidra_error(g), mark_only).await;
                     continue;
                 }
                 let risk_level = g["ai_triage"]["risk_level"].as_str().unwrap_or("").to_lowercase();
@@ -739,19 +754,7 @@ impl Notifier {
                 if !risky && !crypto {
                     continue;
                 }
-                let imports_len = g["imports"].as_array().map(|a| a.len()).unwrap_or(0);
-                let detail = if risky {
-                    format!(
-                        "AI-guessed risk={} (UNVERIFIED, {})",
-                        g["ai_triage"]["risk_level"].as_str().unwrap_or(""),
-                        g["ai_triage"]["model"].as_str().unwrap_or("")
-                    )
-                } else {
-                    "crypto constants only".to_string()
-                };
-                let message =
-                    format!("ghidra flagged sample: sha256={sha} crypto_hits={findcrypt_len} imports={imports_len} {detail}");
-                self.observe(&format!("ghidra:flagged:{sha}"), message, "", mark_only).await;
+                self.observe(findings::ghidra_flagged(g, risky), mark_only).await;
             }
         }
     }
@@ -767,15 +770,11 @@ impl Notifier {
             return;
         }
         if status.stale {
-            let message = format!(
-                "cape worker not draining: queue file is stale, {} queued, {} running (check honeypot-cape-worker.path)",
-                status.queued, status.running
-            );
-            self.observe("cape:worker", message, "", mark_only).await;
+            let why = "Requests are waiting and its status file has not changed for 30 minutes. Look at honeypot-cape-worker.path.";
+            self.observe(findings::worker_stopped(AlertKind::CapeWorker, "CAPE", why, status.queued, status.running), mark_only).await;
         }
         if status.failed > 0 {
-            self.observe("cape:failed", format!("cape queue has {} failed request(s)", status.failed), "", mark_only)
-                .await;
+            self.observe(findings::queue_failed(AlertKind::CapeFailed, "CAPE", status.failed), mark_only).await;
         }
     }
 
@@ -808,21 +807,14 @@ impl Notifier {
         let (handoff, oldest) = scan_request_dir(&request_dir).await;
 
         if oldest > HANDOFF_STALE_AFTER {
-            let message = format!("github-analysis handoff stalled: {handoff} request(s) waiting for the host publisher");
-            self.observe("github-analysis:handoff", message, "", mark_only).await;
+            self.observe(findings::handoff(AlertKind::GithubHandoff, "the GitHub analysis", handoff, oldest), mark_only).await;
         }
         if stale {
-            let message = format!("github-analysis worker unhealthy: status.json stale, queued={queued} running={running}");
-            self.observe("github-analysis:worker", message, "", mark_only).await;
+            let why = "Its status file is missing or has not changed for 30 minutes.";
+            self.observe(findings::worker_stopped(AlertKind::GithubWorker, "The GitHub analysis", why, queued, running), mark_only).await;
         }
         if failed > 0 {
-            self.observe(
-                "github-analysis:failed",
-                format!("github-analysis queue has {failed} failed request(s)"),
-                "",
-                mark_only,
-            )
-            .await;
+            self.observe(findings::queue_failed(AlertKind::GithubFailed, "the GitHub analysis", failed), mark_only).await;
         }
 
         let threshold: i64 = env_or("GITHUB_ANALYSIS_ALERT_POSITIVES", "10").parse().unwrap_or(10).max(1);
@@ -852,12 +844,7 @@ impl Notifier {
                 if sha.is_empty() || malicious < threshold {
                     continue;
                 }
-                let total = g["verdict"]["total"].as_i64().unwrap_or(0);
-                let family = g["family"].as_str().unwrap_or("");
-                let message =
-                    format!("github-analysis high-verdict sample: sha256={sha} malicious={malicious}/{total} family={family}");
-                self.observe(&format!("github-analysis:verdict:{sha}"), message, &format!("/github-analysis/{sha}"), mark_only)
-                    .await;
+                self.observe(findings::github_verdict(g, threshold), mark_only).await;
             }
         }
     }
@@ -893,12 +880,10 @@ impl Notifier {
             },
         };
         if state != "healthy" {
-            self.observe("pipeline:ingestion", format!("honeypot ingestion unhealthy: filebeat={state}"), "", mark_only)
-                .await;
+            self.observe(findings::ingestion(&state), mark_only).await;
         }
         if failed > 0 || dropped > 0 {
-            let message = format!("Filebeat reports failed={failed} dropped={dropped} active={active}");
-            self.observe("pipeline:filebeat-loss", message, "", mark_only).await;
+            self.observe(findings::filebeat_loss(failed, dropped, active), mark_only).await;
         }
     }
 
@@ -1007,24 +992,7 @@ impl Notifier {
             if stalls.is_empty() {
                 continue;
             }
-            let scope = if checked > 1 {
-                format!(" ({} of {} indices)", stalls.len(), checked)
-            } else {
-                String::new()
-            };
-            let message = format!(
-                "{} ingestion stalled: {}{}",
-                feed.name,
-                stalls.join("; "),
-                scope
-            );
-            self.observe(
-                &format!("pipeline:ingest-lag:{}", feed.name),
-                message,
-                "/source-health",
-                mark_only,
-            )
-            .await;
+            self.observe(findings::ingest_lag(feed.name, &stalls, checked), mark_only).await;
         }
 
         // Delivery lag: is what arrives still current? Freshness cannot answer
@@ -1034,19 +1002,7 @@ impl Notifier {
         if let Some(pairs) = self.delivery_lag_sample().await {
             if let Some(lag) = delivery_lag_seconds(&pairs) {
                 if lag >= DELIVERY_LAG_LIMIT.as_secs() as i64 {
-                    let message = format!(
-                        "sensor events are reaching Elasticsearch {} after they were recorded \
-                         (median over the newest {} documents)",
-                        format_go_duration(Duration::from_secs(lag as u64)),
-                        pairs.len()
-                    );
-                    self.observe(
-                        "pipeline:delivery-lag",
-                        message,
-                        "/source-health",
-                        mark_only,
-                    )
-                    .await;
+                    self.observe(findings::delivery_lag(lag as u64, pairs.len(), DELIVERY_LAG_LIMIT), mark_only).await;
                 }
             }
         }
@@ -1086,12 +1042,7 @@ impl Notifier {
                 if cidr.is_empty() {
                     continue;
                 }
-                let message = format!(
-                    "honeypot campaign {cidr} score={} events={} sensors={:?} ports={:?}",
-                    source["score"], source["events"], source["sensors"], source["ports"]
-                );
-                self.observe(&format!("campaign:{cidr}"), message, &format!("/events?cidr={cidr}"), mark_only)
-                    .await;
+                self.observe(findings::campaign(source, threshold), mark_only).await;
             }
         }
     }
@@ -1110,31 +1061,37 @@ impl Notifier {
                        }},
                        "aggs": {
                            "sensors": {"terms": {"field": "event.sensor", "size": 50},
-                                        "aggs": {"last": {"max": {"field": "@timestamp"}}}},
+                                        "aggs": {"last": {"max": {"field": "@timestamp"}},
+                                                 "last24h": {"filter": {"range": {"@timestamp": {"gte": "now-24h"}}}}}},
                            "last24h": {"filter": {"range": {"@timestamp": {"gte": "now-24h"}}}},
                            "prev24h": {"filter": {"range": {"@timestamp": {"gte": "now-48h", "lt": "now-24h"}}}}
                        }}),
             )
             .await
         {
-            let now_ms = chrono::Utc::now().timestamp_millis();
+            let now = chrono::Utc::now();
+            let now_ms = now.timestamp_millis();
+            let mut days = Vec::new();
             for bucket in result["aggregations"]["sensors"]["buckets"].as_array().cloned().unwrap_or_default() {
                 let name = bucket["key"].as_str().unwrap_or("").to_string();
                 let last_ms = bucket["last"]["value"].as_f64().unwrap_or(0.0) as i64;
                 let age_min = ((now_ms - last_ms) / 60000).max(0);
-                if age_min >= 60 {
-                    let message = format!("honeypot feed stale: {name} (last event {age_min}m ago)");
-                    self.observe(&format!("stale:{name}"), message, "", mark_only).await;
+                if age_min >= STALE_MINUTES {
+                    let last = bucket["last"]["value_as_string"].as_str().unwrap_or("");
+                    self.observe(findings::sensor_stale(&name, last, age_min as u64, STALE_MINUTES as u64), mark_only).await;
                 }
+                let recent = bucket["last24h"]["doc_count"].as_u64().unwrap_or(0);
+                let before = bucket["doc_count"].as_u64().unwrap_or(0).saturating_sub(recent);
+                days.push(findings::SensorDays { sensor: name, last: recent, before });
             }
             let last = result["aggregations"]["last24h"]["doc_count"].as_i64().unwrap_or(0);
             let prev = result["aggregations"]["prev24h"]["doc_count"].as_i64().unwrap_or(0);
             if prev > 0 {
                 let pct = (last - prev) * 100 / prev;
                 if pct >= 100 {
-                    let message =
-                        format!("honeypot activity spike: {last} events in 24h ({pct:+}% vs previous 24h)");
-                    self.observe("activity:spike", message, "", mark_only).await;
+                    let from = (now - chrono::Duration::hours(24)).to_rfc3339();
+                    let finding = findings::activity_spike(last as u64, prev as u64, pct, days, from, now.to_rfc3339());
+                    self.observe(finding, mark_only).await;
                 }
             }
         }
@@ -1152,8 +1109,7 @@ impl Notifier {
         {
             let count = result["hits"]["total"]["value"].as_u64().unwrap_or(0);
             if count > 0 {
-                let message = format!("honeypot ingest rejected {count} documents in the last 24h");
-                self.observe("pipeline:dead-letters", message, "", mark_only).await;
+                self.observe(findings::dead_letters(count), mark_only).await;
             }
         }
     }
@@ -1181,23 +1137,11 @@ impl Notifier {
             }
             for hit in hits {
                 let yara = &hit["_source"]["yara"];
-                let matches: Vec<&str> = yara["matches"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|value| value.as_str())
-                    .collect();
-                let hash = yara["sha256"].as_str().unwrap_or("");
-                if matches.is_empty() || hash.is_empty() {
+                let matched = yara["matches"].as_array().is_some_and(|rules| rules.iter().any(Value::is_string));
+                if !matched || yara["sha256"].as_str().unwrap_or("").is_empty() {
                     continue;
                 }
-                let message = format!(
-                    "YARA payload match: {hash} rules={} source={}",
-                    matches.join(","),
-                    yara["source"].as_str().unwrap_or("")
-                );
-                self.observe(&format!("yara:{hash}"), message, &format!("/payload-analysis/{hash}"), mark_only)
-                    .await;
+                self.observe(findings::yara(yara), mark_only).await;
             }
         }
     }
@@ -1227,18 +1171,10 @@ impl Notifier {
             for hit in hits {
                 let source = &hit["_source"];
                 let job = source["sandbox"]["job"].as_str().or(source["job"].as_str()).unwrap_or("");
-                let sha = source["file"]["hash"]["sha256"].as_str().unwrap_or("");
                 if job.is_empty() {
                     continue;
                 }
-                let message = format!(
-                    "sandbox high-risk behavior: sha256={sha} score={} level={}",
-                    source["risk_score"], source["risk_level"].as_str().unwrap_or("")
-                );
-                // The dashboard's run page lives on the payload (#4041).
-                let link = if sha.is_empty() { format!("/sandbox/{job}") } else { format!("/payloads/{sha}/sandbox") };
-                self.observe(&format!("sandbox:risk:{job}"), message, &link, mark_only)
-                    .await;
+                self.observe(findings::sandbox_risk(source, risk_threshold), mark_only).await;
             }
         }
     }
@@ -1258,27 +1194,56 @@ impl Notifier {
             )
             .await
         {
-            for hit in result["hits"]["hits"].as_array().cloned().unwrap_or_default() {
-                let source = &hit["_source"];
-                let id = source["analysis_id"].as_str().unwrap_or("");
-                if id.is_empty() {
-                    continue;
-                }
-                let message = format!(
-                    "llm-analysis flagged {}: analysis_id={id} AI-guessed severity={} (UNVERIFIED, model={}) intent={}",
-                    source["doc_type"].as_str().unwrap_or(""),
-                    source["severity"].as_str().unwrap_or(""),
-                    source["model"].as_str().unwrap_or(""),
-                    source["intent"].as_str().unwrap_or("")
-                );
-                self.observe(&format!("llm-analysis:flagged:{id}"), message, "/llm-analysis", mark_only)
-                    .await;
+            let mut found: Vec<Finding> = result["hits"]["hits"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|hit| &hit["_source"])
+                .filter(|source| source["analysis_id"].as_str().is_some_and(|id| !id.is_empty()))
+                .map(findings::llm_flagged)
+                .collect();
+            self.look_up_sessions(&mut found).await;
+            for finding in found {
+                self.observe(finding, mark_only).await;
+            }
+        }
+    }
+
+    /// Looks up the sessions of the findings whose stored alert has not been
+    /// looked up for this version of the analysis, a bounded number a pass.
+    async fn look_up_sessions(&self, found: &mut [Finding]) {
+        if !self.fields_ready || found.is_empty() {
+            return;
+        }
+        let keys: Vec<String> = found.iter().map(Finding::key).collect();
+        let body = json!({"size": keys.len(), "_source": ["LookedUpFor"], "query": {"ids": {"values": keys}}});
+        let Some(result) = self.search(&[ALERT_INDEX], body).await else { return };
+        let done: std::collections::HashMap<&str, &str> = result["hits"]["hits"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|hit| Some((hit["_id"].as_str()?, hit["_source"]["LookedUpFor"].as_str()?)))
+            .collect();
+        let open = found
+            .iter_mut()
+            .filter(|finding| !finding.looked_up_for.is_empty() && done.get(finding.key().as_str()) != Some(&finding.looked_up_for.as_str()))
+            .take(LOOK_UPS_PER_PASS);
+        for finding in open {
+            match findings::look_up_session(&self.state, finding.clone()).await {
+                Ok(complete) => *finding = complete,
+                Err(error) => tracing::warn!(%error, "the events of a flagged session could not be looked up; tried again next pass"),
             }
         }
     }
 
     async fn pass(&mut self, mark_only: bool) {
         self.messages.clear();
+        if !self.fields_ready {
+            match self.state.es.add_fields(ALERT_INDEX, &crate::finding::alert_mapping()).await {
+                Ok(()) => self.fields_ready = true,
+                Err(error) => tracing::warn!(%error, "the alert store cannot hold references yet; alerts are written without them"),
+            }
+        }
 
         // #2181: every check runs behind its own panic boundary. The checks
         // share only this struct (messages vec, ES client config), never an
@@ -1645,6 +1610,7 @@ async fn alert_notifier_loop(state: AppState) {
             .expect("reqwest client"),
         messages: Vec::new(),
         last_ingest_check: None,
+        fields_ready: false,
     };
     // Baseline pass: mark existing conditions without paging about
     // history at boot (same posture as the Go loop's current(true)).
@@ -1656,6 +1622,23 @@ async fn alert_notifier_loop(state: AppState) {
     loop {
         ticker.tick().await;
         crate::isolate::cycle("alert-notifier", notifier.pass(false)).await;
+    }
+}
+
+/// Runs the notifier's checks against a test's Elasticsearch.
+#[cfg(test)]
+pub(crate) async fn notifier_passes(state: &AppState, passes: usize) {
+    let mut notifier = Notifier {
+        state: state.clone(),
+        cooldown: Duration::from_secs(60),
+        webhook: String::new(),
+        client: reqwest::Client::new(),
+        messages: Vec::new(),
+        last_ingest_check: Some(std::time::Instant::now()),
+        fields_ready: false,
+    };
+    for _ in 0..passes {
+        notifier.pass(false).await;
     }
 }
 
