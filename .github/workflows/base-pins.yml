@@ -9,6 +9,6 @@ permissions: {}
 
 jobs:
   pins:
-    uses: Xore-Inc/apiary-build/.github/workflows/reuse-base-pins.yml@ef5d316e3a6ede428c35fe3ee53617cc5a2bac7c
+    uses: Xore-Inc/apiary-build/.github/workflows/reuse-base-pins.yml@2a3d39174b9f532cbaa6957397d6312be8480edd
     permissions:
       contents: write
