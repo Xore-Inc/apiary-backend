@@ -39,8 +39,8 @@
     "repo": "Xore-Inc/APIARY",
     "path": "arcane/home/honeypot-dashboard/backend-service/src/generated/sensor-catalog.json",
     "why": "what each sensor is and which fields its events have; compiled into the backend",
-    "commit": "7da4020f24d16a0aa56649fa002e2e7ba1b14a4a",
-    "sha256": "c48ef6bdf64b8cc48a9f2b7e9519d630d0411d19deae6a0ad7c887aaa85060e6"
+    "commit": "312c83cdd4250fdeeefe0bdc63842864b1c2aa56",
+    "sha256": "dcfa0d7244a8f82f09de6a7be55809cffa1890d01ffdd94f0eb86d5e10369113"
   },
   "elasticsearch/security.json": {
     "repo": "Xore-Inc/APIARY",
