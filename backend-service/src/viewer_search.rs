@@ -1580,7 +1580,7 @@ mod tests {
         ] {
             let mut clause = viewer_clause(text, EVENTS, fields).unwrap_or_else(|refusal| panic!("{text}: {refusal:?}"));
             assert_eq!(settled(&mut clause, true), Ok(()), "{text}");
-            assert!(!clause.to_string().contains(DECIDES_NOTHING), "{clause}");
+            assert!(!clause.to_string().contains(DECIDES_NOTHING), "{text}");
         }
     }
 
@@ -1589,8 +1589,8 @@ mod tests {
         for (text, narrowed) in [("honeypot.memo", true), ("honeypot.token_type", true), ("url.path", true), ("honeypot.src_ip", false), ("source.ip", false), ("honeypot", false)] {
             let clause = viewer_clause(&format!("_exists_:{text}"), EVENTS, &events()).unwrap();
             let of_firings = json!({"bool": {"filter": [firing(), nothing()]}});
-            assert_eq!(clause["bool"]["should"][1] == of_firings, narrowed, "{text}: {clause}");
-            assert_eq!(clause["query_string"].is_object(), !narrowed, "{text}: {clause}");
+            assert_eq!(clause["bool"]["should"][1] == of_firings, narrowed, "{text}");
+            assert_eq!(clause["query_string"].is_object(), !narrowed, "{text}");
         }
     }
 
@@ -1663,7 +1663,7 @@ mod tests {
                     _ => 0,
                 }
             }
-            assert_eq!(kinds.iter().map(unchecked).collect::<Vec<_>>(), [1, 0, 0], "{text}: {clause}");
+            assert_eq!(kinds.iter().map(unchecked).collect::<Vec<_>>(), [1, 0, 0], "{text}");
         }
         assert_eq!(viewer_clause("*", EVENTS, &events()).unwrap(), json!({"match_all": {}}));
         assert_eq!(viewer_clause("*:*", EVENTS, &events()).unwrap(), json!({"match_all": {}}));
