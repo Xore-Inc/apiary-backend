@@ -111,7 +111,7 @@
 //! is `text/plain` when `Query<T>` refuses the query string and
 //! `application/json` when the handler rejects the value.
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use crate::{api_router, public_router};
 
@@ -138,6 +138,15 @@ fn contract_router() -> utoipa_axum::router::OpenApiRouter<crate::AppState> {
     utoipa_axum::router::OpenApiRouter::default()
         .merge(api_router())
         .merge(public_router())
+}
+
+/// Adds to what `utoipa` collected instead of replacing it: the schemas the
+/// operations refer to are in `components` too (#5078).
+fn add_components(root: &mut Map<String, Value>, more: Value) {
+    let components = root.entry("components").or_insert_with(|| json!({}));
+    if let (Some(there), Value::Object(more)) = (components.as_object_mut(), more) {
+        there.extend(more);
+    }
 }
 
 /// The documented transform. See the module doc for why each step is here.
@@ -169,8 +178,8 @@ fn render(document: &mut Value) {
                  only over the internal honeynet, and only by the dashboard BFF."
         }]),
     );
-    root.insert(
-        "components".to_string(),
+    add_components(
+        root,
         json!({
             "securitySchemes": {
                 "serviceToken": {
@@ -668,6 +677,37 @@ mod tests {
         assert_eq!(document()["info"]["x-api-version"], json!(crate::API_VERSION));
         let live = serde_json::to_value(crate::livez().await.1 .0).expect("liveness serializes");
         assert_eq!(live["api_version"], json!(crate::API_VERSION));
+    }
+
+    /// Every `$ref` in the document leads to something in it. A dangling one
+    /// stops a client generator or a docs page builder (#5078).
+    #[test]
+    fn every_reference_resolves() {
+        fn collect(value: &Value, found: &mut Vec<String>) {
+            match value {
+                Value::Object(map) => {
+                    if let Some(target) = map.get("$ref").and_then(Value::as_str) {
+                        found.push(target.to_string());
+                    }
+                    map.values().for_each(|inner| collect(inner, found));
+                }
+                Value::Array(list) => list.iter().for_each(|inner| collect(inner, found)),
+                _ => {}
+            }
+        }
+        let document = document();
+        let mut found = Vec::new();
+        collect(&document, &mut found);
+        assert!(!found.is_empty(), "the document has references to check");
+        let dangling: Vec<_> = found
+            .iter()
+            .filter(|target| {
+                target
+                    .strip_prefix('#')
+                    .is_none_or(|pointer| document.pointer(pointer).is_none())
+            })
+            .collect();
+        assert!(dangling.is_empty(), "nothing in the document at: {dangling:#?}");
     }
 
     #[test]

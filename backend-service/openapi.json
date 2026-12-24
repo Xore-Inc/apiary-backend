@@ -1,5 +1,87 @@
 {
   "components": {
+    "schemas": {
+      "ArchiveRunsBody": {
+        "properties": {
+          "archived": {
+            "description": "True archives them, false restores them.",
+            "type": "boolean"
+          },
+          "ids": {
+            "description": "The runs to change: one, or a selection of at most 100.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "ids",
+          "archived"
+        ],
+        "type": "object"
+      },
+      "CredentialPair": {
+        "description": "One pair. The password is the captured value, shown only to an administrator.",
+        "properties": {
+          "count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "password": {
+            "type": "string"
+          },
+          "username": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "username",
+          "password",
+          "count"
+        ],
+        "type": "object"
+      },
+      "CredentialPairs": {
+        "properties": {
+          "pairs": {
+            "items": {
+              "$ref": "#/components/schemas/CredentialPair"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "pairs"
+        ],
+        "type": "object"
+      },
+      "OpenShareLinkBody": {
+        "description": "An attempt to open a share link: the token from the link, the code if the\nlink needs one, and who opens it.",
+        "properties": {
+          "client": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          },
+          "token": {
+            "type": "string"
+          },
+          "user_agent": {
+            "type": "string"
+          },
+          "viewer": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "token"
+        ],
+        "type": "object"
+      }
+    },
     "securitySchemes": {
       "actorAssertion": {
         "description": "The operator behind a BFF request (#3577): a compact JWS, alg EdDSA, signed with an Ed25519 key that is not the service token. Claims sub, username, role (admin or viewer), aud=apiary-backend, iat and exp (at most 300 s apart, 30 s clock skew), htm/htu, the method and path it was minted for, and htq, the base64url SHA-256 of the query string as sent (accepted without it for now, refused when it names another query). Never sufficient on its own: it rides alongside serviceToken. Whether it is required depends on ACTOR_ASSERTION_MODE: off ignores it; log verifies it and only logs; enforce (the default) requires a valid one on every mutation and on any request that names an actor (X-Actor-Username, X-Actor-Role, or an actor field in the query or body), answers 401 without one and 403 to a verified viewer on any mutation (viewers are read-only), and replaces every client-named actor field with the asserted identity. A request on the dev token (#3866) is verified against the dev public key only, never the production one, and the verified subject and username are recorded with a dev: prefix. Since #4422 it also carries iss=apiary-dashboard, nbf and a jti accepted once; an admin-only read needs a verified admin assertion (401 without one, 403 to a viewer). IDENTITY_MODE observe logs these checks, enforce and strict (the default) refuse them. See docs/BACKEND-TRUST-BOUNDARY.md.",
