@@ -34,7 +34,7 @@ fn bad_gateway(error: anyhow::Error) -> (StatusCode, String) {
     (StatusCode::BAD_GATEWAY, "analysis store unavailable".into())
 }
 
-async fn one_doc(
+pub(crate) async fn one_doc(
     state: &AppState,
     index: &str,
     query: Value,
