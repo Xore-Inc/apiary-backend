@@ -474,6 +474,7 @@ fn searches(kind: RecordKind, names: &[String]) -> Vec<Search> {
         RecordKind::Event => vec![
             alerts(field("Refs.events.id")),
             detections(field("event.id")),
+            analyses(field("event_ids")),
             anomalies(field("source_event_id")),
             agent_campaigns(exact("events.event_id", names)),
         ],

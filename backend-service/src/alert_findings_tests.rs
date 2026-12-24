@@ -209,6 +209,16 @@ fn a_file_is_followed_to_who_delivered_it() {
     assert_eq!(refs.missing.iter().map(|missing| missing.what.as_str()).collect::<Vec<_>>(), ["sessions"]);
 }
 
+/// The analysis outlives its events and still knows the sensor.
+#[test]
+fn a_session_without_events_keeps_the_sensor_of_its_analysis() {
+    let analysis = |sensor: &str| llm_flagged(&json!({"analysis_id": ANALYSIS, "session_id": "0123456789ab", "src_ip": "192.0.2.7", "severity": "high", "sensor": sensor}));
+    let known = with_session_events(analysis("cowrie"), &Value::Null);
+    assert_eq!(known.refs.sensors, ["cowrie"]);
+    assert_eq!(known.refs.missing.iter().map(|missing| missing.what.as_str()).collect::<Vec<_>>(), ["events"]);
+    assert!(with_session_events(analysis(""), &Value::Null).refs.missing.iter().any(|missing| missing.what == "sensors"));
+}
+
 #[test]
 fn a_record_without_a_file_asks_for_no_look_up() {
     assert!(sandbox_risk(&json!({"sandbox": {"job": "linux-1"}, "risk_score": 65}), 50).looked_up_for.is_empty());

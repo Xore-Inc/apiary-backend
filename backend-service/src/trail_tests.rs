@@ -119,7 +119,7 @@ fn ways_back(kind: RecordKind) -> &'static [&'static str] {
     match kind {
         RecordKind::File => &["alerts", "analyses", "attackers"],
         RecordKind::Session => &["agent_campaigns", "alerts", "analyses", "detections"],
-        RecordKind::Event => &["agent_campaigns", "alerts", "anomalies", "detections"],
+        RecordKind::Event => &["agent_campaigns", "alerts", "analyses", "anomalies", "detections"],
         RecordKind::Source => &["agent_campaigns", "alerts", "analyses", "anomalies", "attackers", "campaigns", "detections"],
         RecordKind::LlmAnalysis | RecordKind::MlAnomaly | RecordKind::Detection | RecordKind::AgentCampaign | RecordKind::Campaign | RecordKind::Attacker => &["alerts"],
     }
