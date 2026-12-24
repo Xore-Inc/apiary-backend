@@ -1,14 +1,10 @@
-curl -fsS -X PUT "$es_url/_index_template/suricata-events" \
+curl -fsS -X PUT "$es_url/_component_template/suricata-mappings" \
   -H 'Content-Type: application/json' \
   --data-binary @- <<'JSON'
 {
-  "index_patterns": ["suricata-*"],
-  "composed_of": ["apiary-correlation-v1"],
-  "priority": 400,
   "template": {
     "settings": {
       "index.default_pipeline": "geoip-honeypot",
-      "index.lifecycle.name": "suricata-7d",
       "index.number_of_replicas": 0,
       "index.mapping.total_fields.limit": 5000,
       "index.mapping.ignore_malformed": true,

@@ -111,7 +111,7 @@
 //! is `text/plain` when `Query<T>` refuses the query string and
 //! `application/json` when the handler rejects the value.
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use crate::{api_router, public_router};
 
@@ -138,6 +138,15 @@ fn contract_router() -> utoipa_axum::router::OpenApiRouter<crate::AppState> {
     utoipa_axum::router::OpenApiRouter::default()
         .merge(api_router())
         .merge(public_router())
+}
+
+/// Adds to what `utoipa` collected instead of replacing it: the schemas the
+/// operations refer to are in `components` too (#5078).
+fn add_components(root: &mut Map<String, Value>, more: Value) {
+    let components = root.entry("components").or_insert_with(|| json!({}));
+    if let (Some(there), Value::Object(more)) = (components.as_object_mut(), more) {
+        there.extend(more);
+    }
 }
 
 /// The documented transform. See the module doc for why each step is here.
@@ -169,93 +178,92 @@ fn render(document: &mut Value) {
                  only over the internal honeynet, and only by the dashboard BFF."
         }]),
     );
-    // Added to what `utoipa` collected, not put in its place: the schemas
-    // the operations refer to are in here too (#5078).
-    let components = root
-        .entry("components")
-        .or_insert_with(|| json!({}))
-        .as_object_mut()
-        .expect("components is an object");
-    components.insert(
-        "securitySchemes".to_string(),
+    add_components(
+        root,
         json!({
-            "serviceToken": {
-                "type": "apiKey",
-                "in": "header",
-                "name": "X-Service-Token",
-                "description":
-                    "The BFF credential: the secret the dashboard BFF \
-                     presents on every /api/v1 call (SERVICE_TOKEN, or \
-                     SERVICE_TOKEN_PREVIOUS inside its rotation window; \
-                     lib.rs's require_service_token, #2183, #3577). \
-                     Compared in constant time, and a wrong or missing \
-                     value is a 401 before the route is even resolved. \
-                     Browsers never reach this service directly. An \
-                     instance may also trust a separate dev token \
-                     (DEV_SERVICE_TOKEN, #3866) in this same header; it \
-                     is a bound pair with a dev assertion key: an \
-                     actorAssertion that goes with it must be signed by \
-                     that key, and without one it is treated exactly as \
-                     the production token without one. What it does is \
-                     recorded with a dev marker. A scoped machine caller \
-                     (#4235: DIAGNOSTICS_TOKEN, the diagnostics workflow) \
-                     presents its own token in this header too; it \
-                     reaches only its own reads (GET /api/v1/source-health), \
-                     carries no actor, and its answers are redacted as a \
-                     viewer's. Anything else is a 403."
-            },
-            "actorAssertion": {
-                "type": "apiKey",
-                "in": "header",
-                "name": "X-Actor-Assertion",
-                "description":
-                    "The operator behind a BFF request (#3577): a compact \
-                     JWS, alg EdDSA, signed with an Ed25519 key that is \
-                     not the service token. Claims sub, username, role \
-                     (admin or viewer), aud=apiary-backend, iat and exp \
-                     (at most 300 s apart, 30 s clock skew), and htm/htu, \
-                     the method and path it was minted for. Never \
-                     sufficient on its own: it rides alongside \
-                     serviceToken. Whether it is required depends on \
-                     ACTOR_ASSERTION_MODE: off (the default) ignores it; \
-                     log verifies it and only logs; enforce requires a \
-                     valid one on every mutation and on any request that \
-                     names an actor (X-Actor-Username, X-Actor-Role, or \
-                     an actor field in the query or body), answers 401 \
-                     without one and 403 to a verified viewer on any \
-                     mutation (viewers are read-only), and replaces every client-named \
-                     actor field with the asserted identity. A \
-                     request on the dev token (#3866) is verified \
-                     against the dev public key only, never the \
-                     production one, and the verified subject and \
-                     username are recorded with a dev: prefix. Since \
-                     #4422 it also carries iss=apiary-dashboard, nbf and \
-                     a jti accepted once; an admin-only read needs a \
-                     verified admin assertion (401 without one, 403 to a \
-                     viewer). IDENTITY_MODE observe logs these checks, \
-                     enforce refuses them. See \
-                     docs/BACKEND-TRUST-BOUNDARY.md."
-            },
-            "serviceAssertion": {
-                "type": "apiKey",
-                "in": "header",
-                "name": "X-Service-Assertion",
-                "description":
-                    "A machine caller's own signed identity (#4422, \
-                     #4424): a compact JWS, alg EdDSA, header kid naming \
-                     a key in the backend's SERVICE_IDENTITIES_FILE. \
-                     Claims iss (the caller), sub=service:<caller>, aud \
-                     (this instance's IDENTITY_AUDIENCE; the generic \
-                     apiary-backend is refused under IDENTITY_MODE=strict), \
-                     iat, nbf, exp (at most 300 s), a jti accepted once, \
-                     and htm/htu, the one request it was minted for; \
-                     nothing else. Sent alone, never with a token or an \
-                     actor header. It reaches only the method and route \
-                     pairs its caller's allow-list names (here: the \
-                     operations that list it), never an admin-only read, \
-                     and its answers are redacted as a viewer's. A key \
-                     id or key fingerprint on IDENTITY_DENYLIST_FILE \
-                     verifies nothing."
+            "securitySchemes": {
+                "serviceToken": {
+                    "type": "apiKey",
+                    "in": "header",
+                    "name": "X-Service-Token",
+                    "description":
+                        "The BFF credential: the secret the dashboard BFF \
+                         presents on every /api/v1 call (SERVICE_TOKEN, or \
+                         SERVICE_TOKEN_PREVIOUS inside its rotation window; \
+                         lib.rs's require_service_token, #2183, #3577). \
+                         Compared in constant time, and a wrong or missing \
+                         value is a 401 before the route is even resolved. \
+                         Browsers never reach this service directly. An \
+                         instance may also trust a separate dev token \
+                         (DEV_SERVICE_TOKEN, #3866) in this same header; it \
+                         is a bound pair with a dev assertion key: an \
+                         actorAssertion that goes with it must be signed by \
+                         that key, and without one it is treated exactly as \
+                         the production token without one. What it does is \
+                         recorded with a dev marker. A scoped machine caller \
+                         (#4235: DIAGNOSTICS_TOKEN, the diagnostics workflow) \
+                         presents its own token in this header too; it \
+                         reaches only its own reads (GET /api/v1/source-health), \
+                         carries no actor, and its answers are redacted as a \
+                         viewer's. Anything else is a 403."
+                },
+                "actorAssertion": {
+                    "type": "apiKey",
+                    "in": "header",
+                    "name": "X-Actor-Assertion",
+                    "description":
+                        "The operator behind a BFF request (#3577): a compact \
+                         JWS, alg EdDSA, signed with an Ed25519 key that is \
+                         not the service token. Claims sub, username, role \
+                         (admin or viewer), aud=apiary-backend, iat and exp \
+                         (at most 300 s apart, 30 s clock skew), htm/htu, the \
+                         method and path it was minted for, and htq, the \
+                         base64url SHA-256 of the query string as sent \
+                         (accepted without it for now, refused when it names \
+                         another query). Never \
+                         sufficient on its own: it rides alongside \
+                         serviceToken. Whether it is required depends on \
+                         ACTOR_ASSERTION_MODE: off ignores it; \
+                         log verifies it and only logs; enforce (the default) requires a \
+                         valid one on every mutation and on any request that \
+                         names an actor (X-Actor-Username, X-Actor-Role, or \
+                         an actor field in the query or body), answers 401 \
+                         without one and 403 to a verified viewer on any \
+                         mutation (viewers are read-only), and replaces every client-named \
+                         actor field with the asserted identity. A \
+                         request on the dev token (#3866) is verified \
+                         against the dev public key only, never the \
+                         production one, and the verified subject and \
+                         username are recorded with a dev: prefix. Since \
+                         #4422 it also carries iss=apiary-dashboard, nbf and \
+                         a jti accepted once; an admin-only read needs a \
+                         verified admin assertion (401 without one, 403 to a \
+                         viewer). IDENTITY_MODE observe logs these checks, \
+                         enforce and strict (the default) refuse them. See \
+                         docs/BACKEND-TRUST-BOUNDARY.md."
+                },
+                "serviceAssertion": {
+                    "type": "apiKey",
+                    "in": "header",
+                    "name": "X-Service-Assertion",
+                    "description":
+                        "A machine caller's own signed identity (#4422, \
+                         #4424): a compact JWS, alg EdDSA, header kid naming \
+                         a key in the backend's SERVICE_IDENTITIES_FILE. \
+                         Claims iss (the caller), sub=service:<caller>, aud \
+                         (this instance's IDENTITY_AUDIENCE; the generic \
+                         apiary-backend is refused under IDENTITY_MODE=strict), \
+                         iat, nbf, exp (at most 300 s), a jti accepted once, \
+                         and htm/htu/htq, the one request it was minted for \
+                         (htq may be missing for now); \
+                         nothing else. Sent alone, never with a token or an \
+                         actor header. It reaches only the method and route \
+                         pairs its caller's allow-list names (here: the \
+                         operations that list it), never an admin-only read, \
+                         and its answers are redacted as a viewer's. A key \
+                         id or key fingerprint on IDENTITY_DENYLIST_FILE \
+                         verifies nothing."
+                }
             }
         }),
     );

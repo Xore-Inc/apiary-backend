@@ -19,14 +19,14 @@ concurrency:
 
 jobs:
   gates:
-    uses: Xore-Inc/apiary-build/.github/workflows/reuse-gates.yml@ef5d316e3a6ede428c35fe3ee53617cc5a2bac7c
+    uses: Xore-Inc/apiary-build/.github/workflows/reuse-gates.yml@2a3d39174b9f532cbaa6957397d6312be8480edd
     permissions:
       contents: read
       pull-requests: read
 
   main-green:
     if: github.event_name == 'pull_request'
-    uses: Xore-Inc/apiary-build/.github/workflows/reuse-main-green.yml@ef5d316e3a6ede428c35fe3ee53617cc5a2bac7c
+    uses: Xore-Inc/apiary-build/.github/workflows/reuse-main-green.yml@2a3d39174b9f532cbaa6957397d6312be8480edd
     permissions:
       actions: read
       contents: read
@@ -89,7 +89,7 @@ jobs:
       - run: python corpus/agent-intrusion/validate_corpus.py
 
   images:
-    uses: Xore-Inc/apiary-build/.github/workflows/reuse-images.yml@ef5d316e3a6ede428c35fe3ee53617cc5a2bac7c
+    uses: Xore-Inc/apiary-build/.github/workflows/reuse-images.yml@2a3d39174b9f532cbaa6957397d6312be8480edd
     permissions:
       contents: write
       packages: write

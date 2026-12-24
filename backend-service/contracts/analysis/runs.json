@@ -1,0 +1,101 @@
+{
+  "format": 1,
+  "version": "1.1",
+  "runs": [
+    {
+      "route": "ghidra",
+      "request": {
+        "dir": "GHIDRA_REQUEST_DIR",
+        "name": "{sha256}.request",
+        "options": {}
+      },
+      "states": {
+        ".request": "queued",
+        ".request.running": "running",
+        ".request.failed": "failed",
+        ".request.invalid": "failed",
+        ".request.missing-sample": "failed"
+      },
+      "result": {
+        "dir": "GHIDRA_RESULTS_DIR",
+        "name": "{sha256}_ghidra.json",
+        "schema": "ghidra-result.schema.json"
+      },
+      "artifacts": [
+        {
+          "name": "{sha256}_ghidra_report.html",
+          "content_type": "text/html",
+          "what": "the report"
+        },
+        {
+          "name": "{sha256}_callgraph.svg",
+          "content_type": "image/svg+xml",
+          "what": "the call graph"
+        },
+        {
+          "name": "{sha256}_ghidra_revdeck_transcript.json",
+          "content_type": "application/json",
+          "what": "long tool outputs of the Rev-Deck part"
+        }
+      ]
+    },
+    {
+      "route": "statictools",
+      "request": {
+        "dir": "GHIDRA_REQUEST_DIR",
+        "name": "{sha256}.statictools",
+        "options": {}
+      },
+      "states": {
+        ".statictools": "queued",
+        ".statictools.running": "running",
+        ".statictools.failed": "failed",
+        ".statictools.invalid": "failed",
+        ".statictools.missing-sample": "failed"
+      },
+      "result": {
+        "dir": "GHIDRA_RESULTS_DIR",
+        "name": "{sha256}_statictools.json",
+        "schema": "statictools-result.schema.json"
+      },
+      "artifacts": []
+    },
+    {
+      "route": "revdeck",
+      "request": {
+        "dir": "REVDECK_REQUEST_DIR",
+        "name": "{sha256}.request",
+        "options": {}
+      },
+      "states": {
+        ".request": "queued",
+        ".request.running": "running",
+        ".request.failed": "failed",
+        ".request.invalid": "failed",
+        ".request.missing-sample": "failed"
+      },
+      "result": {
+        "dir": "REVDECK_RESULTS_DIR",
+        "name": "{sha256}_revdeck.json",
+        "schema": "revdeck-result.schema.json"
+      },
+      "artifacts": [
+        {
+          "name": "{sha256}_revdeck_transcript.json",
+          "content_type": "application/json",
+          "what": "long tool outputs"
+        }
+      ]
+    }
+  ],
+  "status": [
+    {
+      "dir": "GHIDRA_RESULTS_DIR",
+      "name": "status.json",
+      "schema": "status.schema.json",
+      "routes": [
+        "ghidra"
+      ]
+    }
+  ]
+}

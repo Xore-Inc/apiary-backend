@@ -1,12 +1,21 @@
 {
-  "elasticsearch/suricata-events.template.txt": {
+  "elasticsearch/suricata-mappings.template.txt": {
+    "repo": "Xore-Inc/APIARY",
+    "path": "arcane/home/honeypot-init/analysis/elasticsearch-setup.sh",
+    "from": "_component_template/suricata-mappings",
+    "to": "\nJSON\n",
+    "why": "the fields the attacker profile counts on have to stay countable",
+    "commit": "23d727a4ed26df5070b46fa6c90e47f7822a5901",
+    "sha256": "219d4f17a2fa1699ba39b595b1bc0c9c39525de1a9ac04bd66a80f614aeca493"
+  },
+  "elasticsearch/suricata-index-templates.txt": {
     "repo": "Xore-Inc/APIARY",
     "path": "arcane/home/honeypot-init/analysis/elasticsearch-setup.sh",
     "from": "_index_template/suricata-events",
-    "to": "\nJSON\n",
-    "why": "the fields the attacker profile counts on have to stay countable",
-    "commit": "7da4020f24d16a0aa56649fa002e2e7ba1b14a4a",
-    "sha256": "94a2d74638ad87e3a8d826038c8708f97e943c658de39c2f07bbca55901f7ffa"
+    "to": "\n\n# ",
+    "why": "every Suricata index uses those shared mappings",
+    "commit": "23d727a4ed26df5070b46fa6c90e47f7822a5901",
+    "sha256": "951991bf6dadd84da305c3d4b1c654b91920eac15091ef9191f1be5f63b6752c"
   },
   "edge/portbridge-rules.txt": {
     "repo": "Xore-Inc/APIARY",
@@ -30,8 +39,8 @@
     "repo": "Xore-Inc/APIARY",
     "path": "arcane/home/honeypot-dashboard/backend-service/src/generated/sensor-catalog.json",
     "why": "what each sensor is and which fields its events have; compiled into the backend",
-    "commit": "7da4020f24d16a0aa56649fa002e2e7ba1b14a4a",
-    "sha256": "c48ef6bdf64b8cc48a9f2b7e9519d630d0411d19deae6a0ad7c887aaa85060e6"
+    "commit": "312c83cdd4250fdeeefe0bdc63842864b1c2aa56",
+    "sha256": "dcfa0d7244a8f82f09de6a7be55809cffa1890d01ffdd94f0eb86d5e10369113"
   },
   "elasticsearch/security.json": {
     "repo": "Xore-Inc/APIARY",
@@ -53,5 +62,33 @@
     "why": "what these scripts sign, the backend has to accept",
     "commit": "7da4020f24d16a0aa56649fa002e2e7ba1b14a4a",
     "sha256": "0bf6d627467bab61fa486f4060dd5a93c0895fddf376abd29b80cfe89575e98b"
+  },
+  "analysis/runs.json": {
+    "repo": "Xore-Inc/apiary-analysis",
+    "path": "contract/runs.json",
+    "why": "where a run is asked for, what its states are called and where its result lies",
+    "commit": "254b2d2375d91d2b79e0e07eabc1c26ce844cf4a",
+    "sha256": "991457d28323bb9c46e1a7e64da62763aebd31c3fce7be284de9ef23ed78c32e"
+  },
+  "analysis/ghidra-result.schema.json": {
+    "repo": "Xore-Inc/apiary-analysis",
+    "path": "contract/ghidra-result.schema.json",
+    "why": "the run and sample pages read these fields of a Ghidra result",
+    "commit": "89eb11ce8a754c067f79a0b5376cd780c6e2f619",
+    "sha256": "6d82c36ebc1573d582daf40ef42bc08d8c7389c3c6e6ba995db6757d970a334a"
+  },
+  "analysis/revdeck-result.schema.json": {
+    "repo": "Xore-Inc/apiary-analysis",
+    "path": "contract/revdeck-result.schema.json",
+    "why": "the run and sample pages read these fields of a Rev-Deck result",
+    "commit": "89eb11ce8a754c067f79a0b5376cd780c6e2f619",
+    "sha256": "a6ca1917c630dad735441ef1b19f82d63a229af04c210edd6197906a937d6f5b"
+  },
+  "analysis/statictools-result.schema.json": {
+    "repo": "Xore-Inc/apiary-analysis",
+    "path": "contract/statictools-result.schema.json",
+    "why": "the run and sample pages read these fields of a static tools result",
+    "commit": "89eb11ce8a754c067f79a0b5376cd780c6e2f619",
+    "sha256": "cbb7b61306fe7749f6b74e3f2fe08bd50278e0f56a3364da285bba6f83173748"
   }
 }
