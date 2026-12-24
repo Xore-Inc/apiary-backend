@@ -112,7 +112,7 @@ fn is_routable_network(network_addr: &str) -> bool {
 /// flat per-IP result back into whichever CIDR group each alerting IP
 /// belongs to (the aggregation-based campaign fetch no longer carries a
 /// per-group member-IP list to look alert counts up against directly).
-fn campaign_cidr(ip: &str) -> Option<String> {
+pub(crate) fn campaign_cidr(ip: &str) -> Option<String> {
     let addr: IpAddr = ip.parse().ok()?;
     if !is_routable(&addr) {
         return None;

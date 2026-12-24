@@ -10,7 +10,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use crate::events::{any_of, suricata_noise_exclusion, SESSION_FIELDS};
-use crate::finding::{is_sha256, page, AlertKind, EventFilter, EventRef, Finding, Part};
+use crate::finding::{is_sha256, page, AlertKind, EventFilter, EventRef, Finding, Kind, Part};
 use crate::payload_seen::PayloadCaptureHealth;
 use crate::AppState;
 
@@ -253,7 +253,7 @@ pub fn llm_flagged(source: &Value) -> Finding {
 
 /// The events of one session: the commands first of all, for they are what is
 /// analysed.
-fn session_events_body(session: &str) -> Value {
+pub fn session_events_body(session: &str) -> Value {
     let hits = |size: u64| json!({"top_hits": {"size": size, "sort": [{"@timestamp": {"order": "asc"}}], "_source": ["@timestamp", "event.sensor"]}});
     json!({
         "size": 0,
@@ -264,6 +264,7 @@ fn session_events_body(session: &str) -> Value {
             "last": {"max": {"field": "@timestamp"}},
             "sensors": {"terms": {"field": "event.sensor", "size": 10}},
             "sources": {"terms": {"field": "source.ip", "size": 10}},
+            "flows": {"terms": {"field": "session.id", "size": 10}},
             "commands": {"filter": {"term": {"honeypot.eventid": "cowrie.command.input"}}, "aggs": {"events": hits(20)}},
             "events": hits(5)
         }
@@ -303,7 +304,7 @@ fn with_last_event(mut finding: Finding, answer: &Value) -> Finding {
 }
 
 /// The newest events that delivered a file, by any of its names.
-fn delivery_body(names: &[String]) -> Value {
+pub fn delivery_body(names: &[String]) -> Value {
     let top = |field: &str, size: u64| json!({"terms": {"field": field, "size": size}});
     json!({
         "size": 10,
@@ -316,16 +317,31 @@ fn delivery_body(names: &[String]) -> Value {
             "last": {"max": {"field": "@timestamp"}},
             "sensors": top("event.sensor", 10),
             "sources": top("source.ip", 20),
-            "sessions": top("honeypot.session", 10)
+            "sessions": top("honeypot.session", 10),
+            "flow_sessions": flow_sessions()
         }
     })
 }
 
-fn bucket_keys(answer: &Value, name: &str) -> Vec<String> {
+/// The sessions of the sensors that write no `honeypot.session` and name them
+/// in `session.id` only (Conpot). Where a sensor writes both, as Cowrie does,
+/// the second is another id of the same session.
+pub fn flow_sessions() -> Value {
+    json!({"filter": {"bool": {"must_not": [{"exists": {"field": "honeypot.session"}}]}}, "aggs": {"ids": {"terms": {"field": "session.id", "size": 10}}}})
+}
+
+/// The sessions of an answer to `sessions` and [`flow_sessions`].
+pub fn session_keys(answer: &Value) -> Vec<String> {
+    let flows = answer["aggregations"]["flow_sessions"]["ids"]["buckets"].as_array();
+    let flows = flows.into_iter().flatten().filter_map(|bucket| bucket["key"].as_str().map(String::from));
+    bucket_keys(answer, "sessions").into_iter().chain(flows).take(10).collect()
+}
+
+pub fn bucket_keys(answer: &Value, name: &str) -> Vec<String> {
     answer["aggregations"][name]["buckets"].as_array().into_iter().flatten().filter_map(|bucket| bucket["key"].as_str().map(String::from)).collect()
 }
 
-fn with_delivery(mut finding: Finding, names: &[String], answer: &Value) -> Finding {
+pub fn with_delivery<K: Kind>(mut finding: Finding<K>, names: &[String], answer: &Value) -> Finding<K> {
     finding.looked_up = true;
     if let (Some(file), Some(md5)) = (finding.refs.files.first_mut(), names.iter().find(|name| name.len() == 32)) {
         file.md5 = md5.clone();
@@ -348,7 +364,7 @@ fn with_delivery(mut finding: Finding, names: &[String], answer: &Value) -> Find
     for ip in bucket_keys(answer, "sources") {
         finding = finding.source(&ip);
     }
-    for session in bucket_keys(answer, "sessions") {
+    for session in session_keys(answer) {
         finding = finding.session(&session);
     }
     let aggs = &answer["aggregations"];
@@ -359,7 +375,7 @@ fn with_delivery(mut finding: Finding, names: &[String], answer: &Value) -> Find
         .missing_unless_set(Part::Sources, "The events name no public address.")
 }
 
-fn with_session_events(mut finding: Finding, answer: &Value) -> Finding {
+pub fn with_session_events<K: Kind>(mut finding: Finding<K>, answer: &Value) -> Finding<K> {
     finding.looked_up = true;
     let total = answer["hits"]["total"]["value"].as_u64().unwrap_or(0);
     if total == 0 {

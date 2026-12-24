@@ -174,6 +174,7 @@ pub mod ioc_correlation;
 pub mod reputation;
 pub mod threat_intel;
 pub mod topology;
+pub mod trail;
 pub mod trust;
 mod viewer_search;
 #[cfg(test)]
@@ -1287,6 +1288,8 @@ pub fn api_router() -> ContractRouter {
         .routes(utoipa_axum::routes!(stores::alerts))
         // APIARY#5328: one alert with everything it is about.
         .routes(utoipa_axum::routes!(alert_detail::detail))
+        // The same for every other finding, and from an event, session, address or file back to them.
+        .routes(utoipa_axum::routes!(trail::trail))
         .routes(utoipa_axum::routes!(stores::acknowledge))
         .routes(utoipa_axum::routes!(stores::acknowledge_all))
         .routes(utoipa_axum::routes!(canarytokens::types))

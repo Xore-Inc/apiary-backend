@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use crate::alert_findings::{events_page, of_old_alert};
 use crate::es::EVENT_INDICES;
 use crate::events::row_from_hit;
-use crate::finding::{page, Finding, Part};
+use crate::finding::{page, Finding, Kind, Part};
 use crate::AppState;
 
 const ALERT_INDEX: &str = "dashboard-alert-state-v1";
@@ -70,7 +70,7 @@ pub async fn detail(State(state): State<AppState>, Path(key): Path<String>) -> R
 
 /// The finding's events as they are stored now, by id. None when they could
 /// not be read, which is not the same as gone.
-async fn stored_events(state: &AppState, finding: &Finding) -> Option<HashMap<String, Value>> {
+pub async fn stored_events<K: Kind>(state: &AppState, finding: &Finding<K>) -> Option<HashMap<String, Value>> {
     let ids: Vec<&str> = finding.refs.events.iter().map(|event| event.id.as_str()).collect();
     if ids.is_empty() {
         return Some(HashMap::new());
@@ -89,7 +89,7 @@ async fn stored_events(state: &AppState, finding: &Finding) -> Option<HashMap<St
     }
 }
 
-fn described(finding: &Finding, stored: Option<HashMap<String, Value>>) -> Value {
+pub fn described<K: Kind>(finding: &Finding<K>, stored: Option<HashMap<String, Value>>) -> Value {
     let refs = &finding.refs;
     let mut missing = refs.missing.clone();
     let mut say = |why: &str| missing.push(crate::finding::Missing { what: Part::Events.name().into(), why: why.into() });
@@ -110,13 +110,13 @@ fn described(finding: &Finding, stored: Option<HashMap<String, Value>>) -> Value
         .collect();
     let gone = rows.iter().filter(|row| row["stored"] == json!(false)).count();
     if stored.is_none() {
-        say("The events could not be read just now. The rows show what the alert kept.");
+        say("The events could not be read just now. The rows show what was kept of them.");
     } else if gone > 0 {
-        say(if gone == rows.len() { "These events are no longer stored. The rows show what the alert kept." } else { "Some of these events are no longer stored." });
+        say(if gone == rows.len() { "These events are no longer stored. The rows show what was kept of them." } else { "Some of these events are no longer stored." });
     }
     json!({
-        "kind": finding.kind.spec().name,
-        "label": finding.kind.spec().label,
+        "kind": finding.kind.name(),
+        "label": finding.kind.label(),
         "title": finding.title,
         "reason": finding.reason,
         "severity": finding.severity,
@@ -140,7 +140,7 @@ fn described(finding: &Finding, stored: Option<HashMap<String, Value>>) -> Value
 }
 
 /// The page that shows every event behind the finding; empty when none does.
-fn all_events(finding: &Finding) -> String {
+fn all_events<K: Kind>(finding: &Finding<K>) -> String {
     let (refs, filter) = (&finding.refs, &finding.refs.query);
     if !filter.session.is_empty() {
         page::session(&filter.session)

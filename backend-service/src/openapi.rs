@@ -491,7 +491,7 @@ fn tag_for(path: &str) -> &'static str {
         | "reporter-stats" | "ml-health" | "gpu-queue" | "overview" | "webhook-delivery" | "shell" => "platform",
         "events" | "live" | "event" => "events",
         "mail" | "sessions" | "search" | "topology" | "attackers-graph" | "attack-vectors"
-        | "cred-reuse" | "connections" | "investigate" | "sensors" => "investigate",
+        | "cred-reuse" | "connections" | "investigate" | "sensors" | "trail" => "investigate",
         "llm-search" | "vault-rag" => "ai",
         "ip-block" | "ip-block-export" | "services" | "problem-reports" | "canarytokens"
         | "credentials" => "operations",
