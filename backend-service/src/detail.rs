@@ -424,9 +424,9 @@ pub async fn cape_raw(
 /// github_analysis.go's githubAnalysisData. Adds one field the producer
 /// scripts never write: `requested_by` (looked up from the audit log — this
 /// tier has no session of its own, so "who submitted this" only exists as an
-/// audit trail). There is no link to the report: the reports of these old
-/// publications are in a private archive, so `report_pdf` only records that
-/// one existed.
+/// audit trail). There is no link to the report or to the run: both are in a
+/// private archive for these old publications, so `report_pdf` only records
+/// that one existed and the stored run links are left out.
 pub async fn github_analysis_run(
     State(state): State<AppState>,
     Path(sha): Path<String>,
@@ -439,8 +439,31 @@ pub async fn github_analysis_run(
         .map_err(bad_gateway)?
         .ok_or((StatusCode::NOT_FOUND, "not found".to_string()))?;
     let mut result = doc["github_analysis"].clone();
+    drop_archived_run_links(&mut result);
     result["requested_by"] = json!(requester_for(&state, &sha));
     Ok(Json(result))
+}
+
+/// The repository the old publications ran in was replaced, so a stored link to
+/// one of its Actions runs leads nowhere. Other links, such as a scanner's own
+/// report page, stay.
+fn drop_archived_run_links(result: &mut Value) {
+    fn drop_dead(object: &mut Value, field: &str) {
+        let Some(map) = object.as_object_mut() else { return };
+        let dead = map
+            .get(field)
+            .and_then(Value::as_str)
+            .is_some_and(|url| url.to_ascii_lowercase().starts_with("https://github.com/xore/honeypot/actions/"));
+        if dead {
+            map.remove(field);
+        }
+    }
+    drop_dead(result, "run_url");
+    if let Some(scanners) = result.get_mut("scanners").and_then(Value::as_array_mut) {
+        for scanner in scanners {
+            drop_dead(scanner, "permalink");
+        }
+    }
 }
 
 /// Mirrors githubAnalysisRequester: the newest queued github_analysis.submit
@@ -1167,6 +1190,36 @@ mod attack_vector_tests {
         ]));
         assert_eq!(rows[1]["by_sensor"].as_array().unwrap().len(), 1);
         assert!(vector_rows(&json!({}), "protocols", "proto", &sensors).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod archived_run_link_tests {
+    use super::*;
+
+    #[test]
+    fn only_links_to_runs_of_the_replaced_repository_are_dropped() {
+        let mut result = json!({
+            "run_id": 7,
+            "run_url": "https://github.com/Xore/honeypot/actions/runs/7",
+            "scanners": [
+                {"source": "clamav", "permalink": "https://github.com/Xore/Honeypot/actions/runs/7"},
+                {"source": "virustotal", "permalink": "https://www.virustotal.com/gui/file/00"}
+            ]
+        });
+        drop_archived_run_links(&mut result);
+        assert_eq!(result, json!({
+            "run_id": 7,
+            "scanners": [
+                {"source": "clamav"},
+                {"source": "virustotal", "permalink": "https://www.virustotal.com/gui/file/00"}
+            ]
+        }));
+
+        // A record without scanners or links stays as it is.
+        let mut bare = json!({"status": "queued"});
+        drop_archived_run_links(&mut bare);
+        assert_eq!(bare, json!({"status": "queued"}));
     }
 }
 
