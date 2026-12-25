@@ -197,7 +197,8 @@ async fn forward(state: &AppState, kind: RecordKind, id: &str) -> anyhow::Result
             let reused = record.refs.sensors.iter().any(|sensor| findings::REUSED_IDS.contains(&sensor.as_str())) && flows.len() > 1;
             if reused || record.refs.sources.len() > 1 {
                 let why = "The sensor used this id for several connections, so these events do not belong together. Each event names its own connection.";
-                return Ok((Some(record.says("Several sessions with one id", why)), own));
+                let count = record.event_count.unwrap_or(0);
+                return Ok((Some(record.says("Several sessions with one id", why).counted(count, "events with this id")), own));
             }
             let at = |name: &str| text(&answer["aggregations"][name]["value_as_string"]).to_string();
             // The network sensors see a connection a little before the sensor
