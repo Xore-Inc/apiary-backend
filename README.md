@@ -10,7 +10,7 @@ The backend of [APIARY](https://github.com/Xore-Inc/APIARY), a honeypot platform
 | `backend-service/contracts/` | Pinned copies of files from other repositories that the backend depends on |
 | `corpus/` | Invented attack sessions that the detection rules are tested with |
 | `port-tests/` | Checks against a real Elasticsearch, run by hand |
-| `docs/` | Deploying, certificates, who may call what |
+| `docs/` | Deploying, certificates, who may call what, the [API contract](docs/API-CONTRACT.md) |
 
 ## Work on it
 

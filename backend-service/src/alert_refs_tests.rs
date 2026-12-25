@@ -56,9 +56,9 @@ async fn elasticsearch(Shared(store): Shared<Arc<Store>>, request: Request) -> a
     let analysis = |id: &str, at: &str| json!({"_id": id, "_source": {"@timestamp": at, "analysis_id": id, "doc_type": "session", "session_id": "0123456789ab", "src_ip": "192.0.2.7",
         "summary": "The session downloads a program.", "intent": "payload-deployment", "severity": "high", "model_severity": "high", "model": "m"}});
     Json(if path.starts_with("/dashboard-alert-state-v1/") {
-        assert_eq!(body["query"]["bool"]["must_not"][0]["exists"]["field"], "RefsVersion");
+        assert!(body["query"].to_string().contains(r#""must_not":[{"exists":{"field":"RefsVersion"}}]"#) && body["query"].to_string().contains(r#"{"term":{"LookedUpFor":""}}"#));
         let after = body["search_after"][1].as_str().unwrap_or("").to_string();
-        let rows = alerts.iter().filter(|(key, (doc, _))| doc["RefsVersion"].is_null() && **key > after);
+        let rows = alerts.iter().filter(|(key, (doc, _))| (doc["RefsVersion"].is_null() || doc["LookedUpFor"] == "") && **key > after);
         // Two a page, so that the walk has to turn it.
         hits(rows.take(2).map(|(key, (doc, _))| json!({"_id": key, "_source": doc, "sort": [doc["FirstSeen"], key]})).collect())
     } else if path.starts_with("/llm-analysis/") {
@@ -130,6 +130,7 @@ async fn a_write_adds_the_references_and_nothing_else() {
         }
         let fresh = &alerts[&key(FRESH)].0;
         assert_eq!((&fresh["Refs"]["sessions"], &fresh["Refs"]["sensors"], &fresh["EventCount"]), (&json!(["0123456789ab"]), &json!(["cowrie"]), &json!(3)));
+        assert_eq!(fresh["LinkBefore"], "/llm-analysis", "the way back");
         assert_eq!((&fresh["Message"], &fresh["Link"]), (&json!("llm"), &json!(format!("/llm-analysis/{FRESH}"))));
         let old = &alerts[&key(OLD)].0;
         assert_eq!(old["Refs"]["sources"], json!(["192.0.2.7"]), "the analysis still knows the address");
@@ -140,6 +141,34 @@ async fn a_write_adds_the_references_and_nothing_else() {
     store.writes.lock().unwrap().clear();
     assert_eq!(walked(&state, true).await, json!({"unknown": {"left as it is": 1}}), "a second walk finds nothing left");
     assert!(store.writes.lock().unwrap().is_empty());
+}
+
+/// Its look-ups failed until the worker no longer saw its condition.
+#[tokio::test]
+async fn an_alert_never_looked_up_is_not_left_behind() {
+    let (state, store) = setup().await;
+    let open = llm_flagged(&json!({"@timestamp": "2026-12-24T10:00:00Z", "analysis_id": FRESH, "doc_type": "session", "session_id": "0123456789ab", "src_ip": "192.0.2.7",
+        "summary": "The session downloads a program.", "intent": "payload-deployment", "severity": "high", "model_severity": "high", "model": "m"}));
+    let mut doc = open.stored();
+    doc.as_object_mut().unwrap().extend(json!({"Key": key(FRESH), "Link": open.link, "Acknowledged": true, "FirstSeen": "2026-12-24T10:00:00Z"}).as_object().unwrap().clone());
+    assert_eq!(doc["LookedUpFor"], "");
+    *store.alerts.lock().unwrap() = BTreeMap::from([(key(FRESH), (doc, 4))]);
+    assert_eq!(walked(&state, true).await, json!({"llm-analysis.flagged": {"events looked up": 1}}));
+    let after = store.alerts.lock().unwrap()[&key(FRESH)].0.clone();
+    assert_eq!((&after["Refs"]["sensors"], &after["Acknowledged"]), (&json!(["cowrie"]), &json!(true)));
+    assert_ne!(after["LookedUpFor"], "");
+    assert!(after["LinkBefore"].is_null(), "its link was right already");
+    assert_eq!(walked(&state, true).await, json!({}), "and is not walked again");
+}
+
+#[test]
+fn the_way_back_takes_out_every_field_the_walk_wrote() {
+    let back: Value = serde_json::from_str(WAY_BACK).unwrap();
+    let mut removed: Vec<&str> = back["script"]["params"]["fields"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    let stored = llm_flagged(&json!({"analysis_id": FRESH})).stored();
+    let mut written: Vec<&str> = stored.as_object().unwrap().keys().map(String::as_str).collect();
+    (removed.sort_unstable(), written.sort_unstable());
+    assert_eq!(removed, written);
 }
 
 #[tokio::test]

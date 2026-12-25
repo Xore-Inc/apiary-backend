@@ -7,6 +7,12 @@
 //! on the version that was read, and touches neither `Acknowledged`, `Count`,
 //! `FirstSeen`, `LastSeen` nor `LastNotified`, nor the message that was sent.
 //! `RefsVersion` is the bookmark: a second walk finds only what the first left.
+//! It also takes the alerts whose events the worker never came to look up
+//! (`LookedUpFor` is empty): their condition may be over by now.
+//!
+//! The way back: the only old value that is replaced is `Link`, and the walk
+//! keeps it in `LinkBefore`. `WAY_BACK` as an `_update_by_query` of
+//! `dashboard-alert-state-v1` puts it back and takes the references out again.
 
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
@@ -18,6 +24,11 @@ use crate::audit::AuditEvent;
 use crate::es::WriteError;
 use crate::finding::{alert_mapping, AlertKind, Finding, Part};
 use crate::AppState;
+
+/// Undoes the walk for every alert it changed. The alerts of the worker's own
+/// making have no `LinkBefore` and stay.
+#[cfg(test)]
+const WAY_BACK: &str = r#"{"query": {"exists": {"field": "LinkBefore"}}, "script": {"lang": "painless", "source": "ctx._source.Link = ctx._source.remove('LinkBefore'); for (f in params.fields) ctx._source.remove(f)", "params": {"fields": ["Kind", "Title", "Reason", "Severity", "SeverityFrom", "EventCount", "EventCountOf", "Refs", "RefsVersion", "LookedUpFor"]}}}"#;
 
 const ALERT_INDEX: &str = "dashboard-alert-state-v1";
 const BATCH: usize = 200;
@@ -51,14 +62,13 @@ pub async fn refs_backfill(state: AppState) {
     }
 }
 
-/// The alerts without references, newest first. Neither sort field ever
+/// The alerts without references or not looked up yet, newest first. Neither sort field ever
 /// changes, so the walk passes each alert once.
 fn page_body(after: Option<&Value>) -> Value {
     let mut body = json!({
         "size": BATCH,
-        "query": {"bool": {"must_not": [{"exists": {"field": "RefsVersion"}}]}},
+        "query": {"bool": {"should": [{"bool": {"must_not": [{"exists": {"field": "RefsVersion"}}]}}, {"term": {"LookedUpFor": ""}}], "minimum_should_match": 1}},
         "sort": [{"FirstSeen": {"order": "desc", "unmapped_type": "date"}}, {"Key": {"order": "asc", "unmapped_type": "keyword"}}],
-        "_source": ["Key", "Message", "Link"],
     });
     if let Some(after) = after {
         body["search_after"] = after.clone();
@@ -130,7 +140,9 @@ async fn batches(state: &AppState, write: bool, pause: Duration, counts: &mut Co
             };
             let name = kind.spec().name;
             let text = |field: &str| record[field].as_str().unwrap_or("");
-            let (finding, end) = if kind == AlertKind::LlmFlagged {
+            let (finding, end) = if let Some(finding) = Finding::from_stored(record) {
+                (finding, TO_LOOK_UP)
+            } else if kind == AlertKind::LlmFlagged {
                 match analyses.get(subject) {
                     None => (analysis_gone(kind, subject, text("Message"), text("Link")), "analysis gone"),
                     Some(source) => of_analysis(source, oldest),
@@ -146,7 +158,11 @@ async fn batches(state: &AppState, write: bool, pause: Duration, counts: &mut Co
             }
             let finding = if end == TO_LOOK_UP {
                 match look_up(state, finding).await {
-                    Ok(finding) => finding,
+                    Ok(mut finding) => {
+                        // Nobody asks again after this.
+                        finding.looked_up = true;
+                        finding
+                    }
                     Err(error) => {
                         // Not stored: the next walk tries it again.
                         tracing::warn!(%error, key, "the events of an old alert could not be read");
@@ -181,10 +197,15 @@ fn of_analysis(source: &Value, oldest: Option<chrono::DateTime<chrono::Utc>>) ->
 async fn store(state: &AppState, key: &str, finding: &Finding) -> anyhow::Result<Option<&'static str>> {
     const CHANGED: &str = "changed meanwhile";
     let Some((mut record, seq_no, primary_term)) = state.es.get_doc_meta(ALERT_INDEX, key).await? else { return Ok(Some("gone meanwhile")) };
-    if !record["RefsVersion"].is_null() {
-        return Ok(Some(CHANGED));
+    let mut finding = finding.clone();
+    match Finding::from_stored(&record) {
+        Some(known) if record["LookedUpFor"] == "" => finding = finding.keeping(&known),
+        Some(_) => return Ok(Some(CHANGED)),
+        None => {
+            record["LinkBefore"] = record["Link"].take();
+            record["Link"] = json!(finding.link);
+        }
     }
-    record["Link"] = json!(finding.link);
     if let (Some(record), Value::Object(fields)) = (record.as_object_mut(), finding.stored()) {
         record.extend(fields);
     }

@@ -25,6 +25,8 @@ struct Store {
     /// The index whose searches fail.
     broken: Mutex<String>,
     empty: std::sync::atomic::AtomicBool,
+    /// The addresses of the events; one if empty.
+    addresses: Mutex<Vec<&'static str>>,
 }
 
 /// One id per kind that the stand-in knows.
@@ -86,8 +88,10 @@ async fn elasticsearch(Shared(store): Shared<Arc<Store>>, request: Request) -> a
         None => json!({"_id": "e1", "_index": "honeypot-v2-x", "_source": {"@timestamp": "2026-12-24T14:50:00Z", "event": {"sensor": "cowrie"}, "source": {"ip": IP}, "session": {"id": FLOW},
             "honeypot": {"session": SESSION, "canonical_shasum": FILE, "eventid": "cowrie.command.input", "input": "uname -a"}}}),
     };
+    let addresses = store.addresses.lock().unwrap().clone();
+    let addresses: Vec<Value> = if addresses.is_empty() { vec![json!({"key": IP})] } else { addresses.iter().map(|ip| json!({"key": ip})).collect() };
     Json(json!({"_shards": {"failed": 0}, "hits": {"total": {"value": 1, "relation": "eq"}, "hits": [hit]}, "aggregations": {
-        "sensors": {"buckets": [{"key": "cowrie"}]}, "sources": {"buckets": [{"key": IP}]}, "sessions": {"buckets": [{"key": SESSION}]}, "flows": {"buckets": [{"key": FLOW}]},
+        "sensors": {"buckets": [{"key": "cowrie"}]}, "sources": {"buckets": addresses}, "sessions": {"ids": {"buckets": [{"key": SESSION}]}}, "flows": {"buckets": [{"key": FLOW}]},
         "commands": {"doc_count": 1, "events": {"hits": {"hits": [hit]}}},
         "first": {"value_as_string": "2026-12-20T00:00:00.000Z"}, "last": {"value_as_string": "2026-12-24T14:50:00.000Z"}}}))
     .into_response()
@@ -110,8 +114,12 @@ async fn setup() -> (AppState, Arc<Store>) {
     (state, store)
 }
 
+async fn asked(state: &AppState, kind: &str, id: &str) -> Result<Value, Failed> {
+    trail(State(state.clone()), None, Path((kind.to_string(), id.to_string())), Query(Zone::default())).await.map(|answer| answer.0)
+}
+
 async fn followed(state: &AppState, kind: RecordKind) -> Result<Value, Failed> {
-    trail(State(state.clone()), Path((kind.name().to_string(), id_of(kind).to_string()))).await.map(|answer| answer.0)
+    asked(state, kind.name(), id_of(kind)).await
 }
 
 /// The parts of `found_by` a kind has.
@@ -119,7 +127,7 @@ fn ways_back(kind: RecordKind) -> &'static [&'static str] {
     match kind {
         RecordKind::File => &["alerts", "analyses", "attackers"],
         RecordKind::Session => &["agent_campaigns", "alerts", "analyses", "detections"],
-        RecordKind::Event => &["agent_campaigns", "alerts", "anomalies", "detections"],
+        RecordKind::Event => &["agent_campaigns", "alerts", "analyses", "anomalies", "detections"],
         RecordKind::Source => &["agent_campaigns", "alerts", "analyses", "anomalies", "attackers", "campaigns", "detections"],
         RecordKind::LlmAnalysis | RecordKind::MlAnomaly | RecordKind::Detection | RecordKind::AgentCampaign | RecordKind::Campaign | RecordKind::Attacker => &["alerts"],
     }
@@ -142,8 +150,12 @@ async fn every_kind_leads_to_what_it_rests_on_and_back() {
     for &kind in RecordKind::ALL {
         let name = kind.name();
         let body = followed(&state, kind).await.unwrap_or_else(|error| panic!("{name}: {error:?}"));
-        for text in ["title", "reason", "severity", "label"] {
+        for text in ["title", "reason", "label"] {
             assert!(!body[text].as_str().unwrap().is_empty(), "{name} has no {text}");
+        }
+        let level = matches!(kind, RecordKind::LlmAnalysis | RecordKind::MlAnomaly | RecordKind::Detection | RecordKind::AgentCampaign);
+        for text in ["severity", "severity_from"] {
+            assert_eq!(!body[text].as_str().unwrap().is_empty(), level, "{name}: a record without a level is not a harmless one: {}", body[text]);
         }
         for part in kind.needs() {
             let filled = match part {
@@ -176,7 +188,7 @@ async fn a_detection_names_its_session_once() {
 /// Conpot writes no session id of its own.
 #[test]
 fn a_session_known_by_its_flow_only_is_kept() {
-    let answer = json!({"aggregations": {"sessions": {"buckets": []}, "flow_sessions": {"ids": {"buckets": [{"key": FLOW}]}}}});
+    let answer = json!({"aggregations": {"sessions": {"ids": {"buckets": []}}, "flow_sessions": {"ids": {"buckets": [{"key": FLOW}]}}}});
     assert_eq!(source(IP, &answer).refs.sessions, [FLOW]);
 }
 
@@ -199,6 +211,98 @@ async fn a_file_is_found_by_both_its_names() {
     let (_, alerts) = searches.iter().find(|(index, _)| index == "dashboard-alert-state-v1").unwrap();
     assert!(alerts.to_string().contains(&format!("yara:{FILE}")), "alerts from before references are found by their key");
     assert!(alerts.to_string().contains(&json!([FILE, MD5]).to_string()));
+}
+
+/// The search of one index that contains a text.
+fn search_with(store: &Store, index: &str, text: &str) -> Value {
+    let searches = store.searches.lock().unwrap();
+    let found = searches.iter().find(|(name, body)| name.contains(index) && body.to_string().contains(text));
+    found.unwrap_or_else(|| panic!("no search of {index} with {text}: {searches:?}")).1.clone()
+}
+
+#[tokio::test]
+async fn a_checksum_is_the_same_in_capitals() {
+    let (state, store) = setup().await;
+    let body = asked(&state, "file", &FILE.to_ascii_uppercase()).await.unwrap();
+    assert_eq!((&body["id"], &body["files"][0]["sha256"]), (&json!(FILE), &json!(FILE)));
+    search_with(&store, "dashboard-alert-state-v1", &format!("yara:{FILE}"));
+}
+
+/// The network of a campaign goes on attacking after it, and did before.
+#[tokio::test]
+async fn a_campaign_shows_the_events_of_its_own_time() {
+    let (state, store) = setup().await;
+    followed(&state, RecordKind::Campaign).await.unwrap();
+    let body = search_with(&store, "honeypot-v2-", "192.0.2.0/24");
+    let filter = body["query"]["bool"]["filter"].as_array().unwrap();
+    assert!(filter.contains(&json!({"range": {"@timestamp": {"gte": "2026-12-20T00:00:00Z", "lte": "2026-12-24T14:50:00Z"}}})), "{filter:?}");
+    followed(&state, RecordKind::Source).await.unwrap();
+    assert_eq!(search_with(&store, "honeypot-v2-", &json!({"source.ip": IP}).to_string())["query"]["bool"]["filter"], json!([{"term": {"source.ip": IP}}]), "an address has no end");
+}
+
+/// A file's YARA record and its analysis can have the same id, the checksum.
+#[tokio::test]
+async fn an_alert_of_another_store_with_the_same_id_is_not_named() {
+    let (state, store) = setup().await;
+    followed(&state, RecordKind::LlmAnalysis).await.unwrap();
+    let body = search_with(&store, "dashboard-alert-state-v1", "Refs.records.id");
+    let by_record = &body["query"]["bool"]["should"][0]["bool"]["filter"];
+    assert_eq!(by_record, &json!([{"terms": {"Refs.records.id": [ANALYSIS]}}, {"term": {"Refs.records.store": "llm-analysis"}}]));
+}
+
+/// An alert keeps 20 events of a session. The others lead to it as well, and
+/// say how.
+#[tokio::test]
+async fn an_event_is_led_back_through_its_session() {
+    let (state, store) = setup().await;
+    let body = followed(&state, RecordKind::Event).await.unwrap();
+    for (index, field) in [("dashboard-alert-state-v1", "Refs.sessions"), ("llm-analysis", "session_id")] {
+        let marked = json!({"bool": {"filter": [{"terms": {field: [SESSION]}}], "_name": THROUGH_SESSION}}).to_string();
+        search_with(&store, index, &marked);
+    }
+    assert_eq!(body["found_by"]["alerts"]["rows"][0]["through"], "", "the stand-in names no query");
+    assert_eq!(through(&json!({"matched_queries": [THROUGH_SESSION]})), THROUGH_SESSION);
+    assert_eq!(through(&json!({"matched_queries": ["event", THROUGH_SESSION]})), "", "it names the event itself");
+}
+
+/// The same two ports meet again on the same day: two sessions, one flow.
+#[tokio::test]
+async fn a_session_has_the_rule_matches_of_its_own_time() {
+    let (state, store) = setup().await;
+    followed(&state, RecordKind::Session).await.unwrap();
+    let body = search_with(&store, "apiary-detections-v1", FLOW);
+    assert!(body.to_string().contains(r#""gte":"2026-12-20T00:00:00.000Z||-1m","lte":"2026-12-24T14:50:00.000Z||+1m""#), "{body}");
+}
+
+/// Mailoney starts counting again after a restart.
+#[tokio::test]
+async fn a_number_used_again_is_not_taken_for_one_session() {
+    let mail = json!({"event": {"sensor": "mailoney"}, "source": {"ip": IP}, "session": {"id": FLOW}, "honeypot": {"session": "4722"}});
+    assert_eq!(findings::session_of(&mail), FLOW);
+    let record = with_event_details(Finding::new(RecordKind::Event, "e1").session("4722"), [json!({"_id": "e1", "_source": mail})].iter());
+    assert_eq!(record.refs.sessions, [FLOW], "an event leads to its own connection");
+
+    let (state, store) = setup().await;
+    *store.addresses.lock().unwrap() = vec![IP, "192.0.2.8"];
+    let body = followed(&state, RecordKind::Session).await.unwrap();
+    assert_eq!(body["title"], "Several sessions with one id");
+    assert!(body["reason"].as_str().unwrap().contains("several connections"));
+    let detections = search_with(&store, "apiary-detections-v1", SESSION);
+    assert!(!detections.to_string().contains(FLOW), "the flows are of different attackers: {detections}");
+}
+
+/// The files of an attacker are not what its events are about.
+#[tokio::test]
+async fn only_a_file_leads_to_its_deliveries() {
+    let (state, _) = setup().await;
+    for &kind in RecordKind::ALL {
+        let body = followed(&state, kind).await.unwrap();
+        let href = body["events"]["href"].as_str().unwrap();
+        assert_eq!(href.ends_with("/delivered-by"), kind == RecordKind::File, "{}: {href}", kind.name());
+    }
+    let attacker = followed(&state, RecordKind::Attacker).await.unwrap();
+    assert_eq!((&attacker["events"]["count"], &attacker["events"]["href"]), (&json!(90), &json!("")));
+    assert!(attacker["missing"].as_array().unwrap().iter().any(|missing| missing["what"] == "events"), "and says why");
 }
 
 #[tokio::test]
@@ -235,8 +339,7 @@ async fn an_unknown_record_is_not_an_empty_trail() {
             _ => assert_eq!(answer.unwrap_err().0, StatusCode::NOT_FOUND, "{}", kind.name()),
         }
     }
-    let bad = |kind: &str, id: &str| trail(State(state.clone()), Path((kind.to_string(), id.to_string())));
-    assert_eq!(bad("nothing", "x").await.unwrap_err().0, StatusCode::NOT_FOUND);
-    assert_eq!(bad("source", "not-an-address").await.unwrap_err().0, StatusCode::BAD_REQUEST);
-    assert_eq!(bad("file", "../x").await.unwrap_err().0, StatusCode::BAD_REQUEST);
+    assert_eq!(asked(&state, "nothing", "x").await.unwrap_err().0, StatusCode::NOT_FOUND);
+    assert_eq!(asked(&state, "source", "not-an-address").await.unwrap_err().0, StatusCode::BAD_REQUEST);
+    assert_eq!(asked(&state, "file", "../x").await.unwrap_err().0, StatusCode::BAD_REQUEST);
 }
