@@ -203,7 +203,9 @@ def test_is_fleet_address_still_delegates_to_self_addresses():
     text = _text(EVENTS_RS)
     body = _extract_fn_body(text, "pub fn is_fleet_address(ip: &str) -> bool {", "events.rs")
     assert "crate::dashboard::is_self_address(ip)" in body
-    matcher = _extract_fn_body(_text(DASHBOARD_RS), "fn is_self_address(ip: &str) -> bool {", "dashboard.rs")
+    matcher = _extract_fn_body(
+        _text(DASHBOARD_RS), "fn is_self_address(ip: &str) -> bool {", "dashboard.rs"
+    )
     assert "self_addresses()" in matcher
 
 
