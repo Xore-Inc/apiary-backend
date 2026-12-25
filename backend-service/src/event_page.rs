@@ -249,14 +249,7 @@ pub async fn get(
         );
         if crate::events::is_fleet_address(&observed) { String::new() } else { observed }
     };
-    let session = first(
-        &source,
-        &[
-            &["honeypot", "session"],
-            &["honeypot", "session_id"],
-            &["session", "id"],
-        ],
-    );
+    let session = crate::session_scope::session_of(&source).to_string();
     let community_id = first(&source, &[&["network", "community_id"]]);
     // #3975 (947900814): the hashes are read from the scrubbed document. A
     // redacted password that happens to be hash-shaped used to be listed here.
@@ -264,19 +257,20 @@ pub async fn get(
     let mut hashes = Vec::new();
     collect_hashes(scrubbed.as_ref().unwrap_or(&source), &mut hashes);
 
+    let at = text(&source["@timestamp"]).to_string();
     // The materialized link is a point lookup, so it rides the same join
     // as the three live relations instead of serializing behind them.
     let (session_events, flow_events, source_events, flow_link) = tokio::join!(
-        relation(
-            &state,
-            &session,
-            json!({"bool": {"should": [
-                {"term": {"honeypot.session": session.clone()}},
-                {"term": {"honeypot.session_id": session.clone()}},
-                {"term": {"session.id": session.clone()}}
-            ], "minimum_should_match": 1}}),
-            &id,
-        ),
+        async {
+            if session.is_empty() {
+                return Relation::default();
+            }
+            // The session that was going on at the event's time (#41).
+            match crate::session_scope::resolve_at(&state, &session, &at).await {
+                Ok(scope) => relation(&state, scope.name(), scope.clause(), &id).await,
+                Err(_) => Relation { key: session.clone(), ..Default::default() },
+            }
+        },
         relation(&state, &community_id, json!({"term": {"network.community_id": community_id.clone()}}), &id),
         // The source relation is windowed: a busy scanner has millions of
         // events and "everything it ever did" is the attacker profile's
@@ -306,6 +300,9 @@ pub async fn get(
                 .unwrap_or_default()
         },
     );
+
+    // The page of the session itself, where the event only names its flow.
+    let session = session_events.key.clone();
 
     // #3213: `record` is the document AS STORED, which is the whole reason
     // it is the field most likely to hand an analyst a captured password --

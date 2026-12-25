@@ -16,7 +16,7 @@ use crate::alert_findings::{events_page, look_up, of_old_alert, LOOK_UP_LIMIT};
 use crate::display::TimeDisplay;
 use crate::es::EVENT_INDICES;
 use crate::events::row_from_hit;
-use crate::finding::{page, Finding, Kind, Part};
+use crate::finding::{link_for_reader, page, Finding, Kind, Part};
 use crate::trust::VerifiedActor;
 use crate::AppState;
 
@@ -32,7 +32,7 @@ fn bad_gateway(error: anyhow::Error) -> Failed {
     get,
     path = "/api/v1/alerts/{key}",
     summary = "One alert with the events, sensor, session, addresses and files behind it.",
-    description = "`{key, kind, label, title, reason, severity, severity_from, first_seen, last_seen, last_notified, checked, acknowledged, href, events: {count, count_of, rows, href}, sensors: [{name, href}], sessions: [{id, href}], sources: [{address, href}], networks: [{cidr, href}], files: [{sha256, md5, href}], records: [{store, id, href}], rules: [name], facts: [{label, value, at?}], missing: [{what, why}]}`. `events.count` counts events and is null when nothing was counted; `checked` is how often the worker has seen the condition. A fact with `at` is a time: `value` is written in the reader's zone, `at` is RFC 3339. A row of `events.rows` is a row of the events list with `index`, `href` and `stored`; a row that is no longer stored has only what the alert kept. `missing` says why a reference is empty. An `href` names one page and is empty when there is none.",
+    description = "`{key, kind, label, title, reason, severity, severity_from, first_seen, last_seen, last_notified, checked, acknowledged, href, events: {count, count_of, more, rows, href}, counts: {sensors, sessions, sources, networks, files, records, rules, facts}, sensors: [{name, href}], sessions: [{id, href}], sources: [{address, href}], networks: [{cidr, href}], files: [{sha256, md5, href}], records: [{store, id, href}], rules: [name], facts: [{label, value, at?}], missing: [{what, why}]}`. `events.count` counts events and is null when nothing was counted; `events.more` says that `rows` names fewer. The lists hold at most 10 to 20 entries: each part of `counts` is `{count, more}`, and `count` is null when there are more than the list names but nobody counted them. `checked` is how often the worker has seen the condition. A fact with `at` is a time: `value` is written in the reader's zone, `at` is RFC 3339. A row of `events.rows` is a row of the events list with `index`, `href`, `stored` and `note` (`after this run`, `first delivery` or empty); a row that is no longer stored has only what the alert kept. `missing` says why a reference is empty. An `href` names one page and is empty when there is none, or when the caller may not open it.",
     params(
         ("key" = inline(String), Path, description = "The alert's key, percent-encoded."),
         ("tz" = inline(Option<String>), Query, description = "The IANA time zone the browser reports, used when the caller's time-zone preference is `browser`."),
@@ -60,7 +60,7 @@ pub async fn detail(
         // The worker has not come to it yet.
         Some(finding) if record["LookedUpFor"] == "" => Some(looked_up_now(&state, finding).await),
         Some(finding) => Some(finding),
-        None => of_old_alert(&state, &key, text("Message"), text("Link")).await,
+        None => of_old_alert(&state, &key, text("Message"), text("Link"), text("FirstSeen")).await,
     };
     let mut body = match finding {
         Some(finding) => {
@@ -70,7 +70,7 @@ pub async fn detail(
         // A kind this program no longer raises.
         None => json!({
             "kind": "other", "label": "Alert", "title": text("Message"), "reason": "", "severity": "info",
-            "severity_from": "This kind of alert is no longer raised", "href": "", "events": {"count": null, "count_of": "", "rows": [], "href": ""},
+            "severity_from": "This kind of alert is no longer raised", "href": "", "events": {"count": null, "count_of": "", "more": false, "rows": [], "href": ""}, "counts": {},
             "sensors": [], "sessions": [], "sources": [], "networks": [], "files": [], "records": [], "rules": [], "facts": [],
             "missing": [{"what": "events", "why": "This alert was written before alerts stored what they are about."}],
         }),
@@ -122,7 +122,11 @@ pub fn described<K: Kind>(finding: &Finding<K>, stored: Option<HashMap<String, V
     let mut missing = refs.missing.clone();
     let mut say = |why: &str| missing.push(crate::finding::Missing { what: Part::Events.name().into(), why: why.into() });
     let mut events: Vec<&crate::finding::EventRef> = refs.events.iter().collect();
-    events.sort_by_key(|event| &event.at);
+    let time_of = |event: &crate::finding::EventRef| {
+        let hit = stored.as_ref().and_then(|stored| stored.get(&event.id));
+        hit.and_then(|hit| hit["_source"]["@timestamp"].as_str()).unwrap_or(&event.at).to_string()
+    };
+    events.sort_by_key(|event| time_of(event));
     let rows: Vec<Value> = events
         .into_iter()
         .map(|event| {
@@ -133,6 +137,7 @@ pub fn described<K: Kind>(finding: &Finding<K>, stored: Option<HashMap<String, V
             };
             row["index"] = json!(hit.and_then(|hit| hit["_index"].as_str()).unwrap_or(&event.index));
             row["stored"] = json!(hit.is_some());
+            row["note"] = json!(finding.event_note(event));
             row["href"] = json!(if hit.is_some() { page::event(&event.id) } else { String::new() });
             row
         })
@@ -164,8 +169,9 @@ pub fn described<K: Kind>(finding: &Finding<K>, stored: Option<HashMap<String, V
         "reason": finding.reason,
         "severity": finding.severity,
         "severity_from": finding.severity_from,
-        "href": finding.link,
-        "events": {"count": finding.event_count, "count_of": finding.event_count_of, "rows": rows, "href": all},
+        "href": link_for_reader(&finding.link),
+        "events": {"count": finding.event_count, "count_of": finding.event_count_of, "more": finding.event_count.is_some_and(|count| count > rows.len() as u64), "rows": rows, "href": all},
+        "counts": finding.list_counts(),
         "sensors": refs.sensors.iter().map(|name| json!({"name": name, "href": page::sensor(name)})).collect::<Vec<_>>(),
         "sessions": refs.sessions.iter().map(|id| json!({"id": id, "href": session_page(id)})).collect::<Vec<_>>(),
         "sources": refs.sources.iter().map(|ip| json!({"address": ip, "href": page::source(ip)})).collect::<Vec<_>>(),

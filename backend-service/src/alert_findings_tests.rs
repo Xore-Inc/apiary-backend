@@ -37,9 +37,10 @@ fn names(all: &[&str]) -> FileNames {
 
 /// Dionaea's deliveries: an address, and no session.
 fn deliveries() -> Value {
+    let events = json!({"hits": {"hits": [{"_id": "d1", "_index": "honeypot-v2-x", "_source": {"@timestamp": "2026-12-24T15:20:31.654Z", "event": {"sensor": "dionaea"}}}]}});
     json!({
-        "hits": {"total": {"value": 40}, "hits": [{"_id": "d1", "_index": "honeypot-v2-x", "_source": {"@timestamp": "2026-12-24T15:20:31.654Z", "event": {"sensor": "dionaea"}}}]},
-        "aggregations": {"sensors": {"buckets": [{"key": "dionaea"}]}, "sources": {"buckets": [{"key": "192.0.2.7"}, {"key": "10.8.0.1"}]}, "sessions": {"ids": {"buckets": []}},
+        "hits": {"total": {"value": 40}},
+        "aggregations": {"before": {"events": events, "sensors": {"buckets": [{"key": "dionaea"}]}, "sources": {"buckets": [{"key": "192.0.2.7"}, {"key": "10.8.0.1"}]}, "sessions": {"ids": {"buckets": []}}},
                          "first": {"value_as_string": "2026-12-04T00:00:00.000Z"}, "last": {"value_as_string": "2026-12-24T15:20:31.654Z"}}
     })
 }
@@ -160,7 +161,7 @@ fn a_flagged_session_names_its_session_and_not_a_file() {
     assert_eq!(finding.severity, "high");
     assert_eq!(finding.severity_from, "Language model example/model:1, not verified");
     assert_eq!(finding.link, format!("/llm-analysis/{ANALYSIS}"));
-    assert_eq!((finding.event_count, finding.event_count_of.as_str()), (Some(9), "events of this session"));
+    assert_eq!((finding.event_count, finding.event_count_of.as_str()), (Some(9), "events the sensor recorded in this session"));
     let refs = &finding.refs;
     assert!(refs.files.is_empty(), "an analysis id is no file");
     assert_eq!(refs.records, [RecordRef { store: "llm-analysis".into(), id: ANALYSIS.into() }]);
@@ -209,7 +210,7 @@ fn a_file_is_followed_to_who_delivered_it() {
     let refs = &finding.refs;
     assert_eq!((refs.files[0].sha256.as_str(), refs.files[0].md5.as_str()), (SHA, "c".repeat(32).as_str()));
     assert_eq!((refs.sensors.clone(), refs.sources.clone(), refs.events[0].id.as_str()), (vec!["dionaea".to_string()], vec!["192.0.2.7".to_string()], "d1"));
-    assert_eq!((finding.event_count, finding.event_count_of.as_str()), (Some(40), "events that delivered this file"));
+    assert_eq!((finding.event_count, finding.event_count_of.as_str()), (Some(40), "events about deliveries of this file"));
     assert_eq!(refs.missing.iter().map(|missing| missing.what.as_str()).collect::<Vec<_>>(), ["sessions"]);
 }
 
@@ -219,6 +220,14 @@ fn a_session_without_events_keeps_the_sensor_of_its_analysis() {
     let analysis = |sensor: &str| llm_flagged(&json!({"analysis_id": ANALYSIS, "session_id": "0123456789ab", "src_ip": "192.0.2.7", "severity": "high", "sensor": sensor}));
     let known = with_session_events(analysis("cowrie"), &Value::Null);
     assert_eq!(known.refs.sensors, ["cowrie"]);
+    let mut source = json!({"analysis_id": ANALYSIS, "session_id": "0123456789ab", "severity": "high", "sensor": "cowrie", "event_ids": ["e7", "e8"]});
+    let kept = with_session_events(llm_flagged(&source), &Value::Null);
+    assert_eq!(kept.stored()["Refs"]["events"], json!([{"id": "e7", "index": "", "sensor": "cowrie"}, {"id": "e8", "index": "", "sensor": "cowrie"}]), "no empty time, which the store would refuse");
+    assert_eq!(kept.problems(), Vec::<String>::new());
+    // While they are stored, those of the look-up come first, and once.
+    source["event_ids"] = json!(["c2", "e7"]);
+    let stored = with_session_events(llm_flagged(&source), &session_events());
+    assert_eq!(stored.refs.events.iter().map(|event| event.id.as_str()).collect::<Vec<_>>(), ["c1", "c2", "e7"]);
     assert_eq!(known.refs.missing.iter().map(|missing| missing.what.as_str()).collect::<Vec<_>>(), ["events"]);
     assert!(with_session_events(analysis(""), &Value::Null).refs.missing.iter().any(|missing| missing.what == "sensors"));
 }
@@ -227,10 +236,62 @@ fn a_session_without_events_keeps_the_sensor_of_its_analysis() {
 #[test]
 fn a_file_with_a_session_is_not_said_to_have_none() {
     let mut answer = deliveries();
-    answer["aggregations"]["sessions"]["ids"]["buckets"] = json!([{"key": "aaaaaaaaaaaa"}]);
+    answer["aggregations"]["before"]["sessions"]["ids"]["buckets"] = json!([{"key": "aaaaaaaaaaaa"}]);
     let finding = with_delivery(llm_flagged(&json!({"analysis_id": ANALYSIS, "payload_sha256": SHA})), &names(&[SHA]), &answer);
     assert_eq!(finding.refs.sessions, ["aaaaaaaaaaaa"]);
     assert!(!finding.refs.missing.iter().any(|missing| missing.what == "sessions"), "{:?}", finding.refs.missing);
+}
+
+/// A file that came again and again, before the sandbox ran it and after.
+#[tokio::test]
+async fn a_run_leads_to_the_deliveries_before_it() {
+    let md5 = "b".repeat(32);
+    let delivery = |id: &'static str, day: u32, ip: String, name: &str| {
+        ("honeypot-v2-2026.12.05", id, json!({"@timestamp": format!("2026-12-{day:02}T11:14:00.000Z"), "event": {"sensor": "dionaea"}, "source": {"ip": ip}, "honeypot": {"canonical_shasum": name}}))
+    };
+    let mut docs = vec![("dashboard-payload-inventory-v1", SHA, json!({"sha256": SHA, "md5": md5}))];
+    for (n, id) in ["b01", "b02", "b03", "b04", "b05", "b06", "b07", "b08", "b09", "b10", "b11", "b12"].into_iter().enumerate() {
+        docs.push(delivery(id, n as u32 + 1, "192.0.2.1".into(), &md5));
+    }
+    for (n, id) in ["a1", "a2", "a3", "a4", "a5", "a6", "a7"].into_iter().enumerate() {
+        docs.push(delivery(id, n as u32 + 14, format!("198.51.100.{n}"), &md5));
+    }
+    let state = crate::caller_limits_router_tests::state(&crate::test_store::serve(docs).await);
+    let run = json!({"sandbox": {"job": "linux-1"}, "risk_score": 65, "file": {"hash": {"sha256": SHA}}, "@timestamp": "2026-12-12T15:56:00+00:00"});
+    let finding = look_up(&state, sandbox_risk(&run, 50)).await.unwrap();
+    let events: Vec<(&str, String)> = finding.refs.events.iter().map(|event| (event.id.as_str(), finding.event_note(event))).collect();
+    let (before, rest) = events.split_at(10);
+    assert_eq!(before.iter().map(|(id, _)| *id).collect::<Vec<_>>(), ["b12", "b11", "b10", "b09", "b08", "b07", "b06", "b05", "b04", "b03"], "the newest before the run come first");
+    assert!(before.iter().all(|(_, note)| note.is_empty()));
+    assert_eq!(rest[..5].iter().map(|(id, note)| (*id, note.as_str())).collect::<Vec<_>>(), ["a7", "a6", "a5", "a4", "a3"].map(|id| (id, "after this run")));
+    assert_eq!(rest[5..].iter().map(|(id, note)| (*id, note.as_str())).collect::<Vec<_>>(), [("b01", "first delivery")]);
+    assert_eq!(finding.refs.sources[..2], ["192.0.2.1", "198.51.100.6"], "who delivered it before the run is named first");
+    assert_eq!((finding.event_count, &finding.list_counts()["sources"]), (Some(19), &json!({"count": 8, "more": false})));
+    // An old alert has only its own time.
+    let old = of_old_alert(&state, &format!("yara:{SHA}"), "m", "", "2026-12-03T12:00:00Z").await.unwrap();
+    assert_eq!((old.refs.events[0].id.as_str(), old.event_note(&old.refs.events[3])), ("b03", "after this alert".into()));
+}
+
+#[tokio::test]
+async fn a_file_that_came_from_many_sessions_says_how_many() {
+    let ids: Vec<&'static str> = (0..13).map(|n| &*Box::leak(format!("e{n:02}").into_boxed_str())).collect();
+    let docs = ids.iter().map(|id| ("honeypot-v2-2026.12.05", *id, json!({"@timestamp": "2026-12-05T11:14:00.000Z", "event": {"sensor": "cowrie"}, "source": {"ip": "192.0.2.1"}, "honeypot": {"canonical_shasum": SHA, "session": format!("s-{id}")}}))).collect();
+    let state = crate::caller_limits_router_tests::state(&crate::test_store::serve(docs).await);
+    let finding = look_up(&state, yara(&json!({"sha256": SHA, "matches": ["Rule_A"], "scanned_at": "2026-12-06T00:00:00.123456+00:00"}))).await.unwrap();
+    assert_eq!(finding.refs.sessions.len(), 10);
+    assert_eq!(finding.list_counts()["sessions"], json!({"count": 13, "more": true}));
+}
+
+/// Dionaea's events name a file by its MD5, the inventory by its SHA-256.
+#[tokio::test]
+async fn an_md5_finds_the_file_it_names() {
+    let md5 = "b".repeat(32);
+    let docs = vec![("dashboard-payload-inventory-v1", SHA, json!({"sha256": SHA, "md5": md5})), ("dashboard-payload-inventory-v1", "other", json!({"sha256": "other"}))];
+    let state = crate::caller_limits_router_tests::state(&crate::test_store::serve(docs).await);
+    let found = crate::entity_details::file_names(&state, &md5).await.unwrap();
+    assert_eq!((found.all, found.known), (vec![md5.clone(), SHA.to_string()], true));
+    let unknown = crate::entity_details::file_names(&state, &"d".repeat(32)).await.unwrap();
+    assert_eq!((unknown.all.len(), unknown.known), (1, false));
 }
 
 #[test]

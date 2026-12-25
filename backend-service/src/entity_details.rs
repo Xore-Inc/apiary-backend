@@ -180,11 +180,11 @@ fn asn_body(asn: i64) -> Value {
     })
 }
 
-fn session_summary_body(id: &str) -> Value {
+fn session_summary_body(session: Value) -> Value {
     json!({
         "size": 0,
         "track_total_hits": true,
-        "query": event_scope(vec![any_of(SESSION_FIELDS, id)]),
+        "query": event_scope(vec![session]),
         "aggs": {
             "first": {"min": {"field": "@timestamp"}},
             "last": {"max": {"field": "@timestamp"}},
@@ -221,8 +221,18 @@ pub struct FileNames {
 
 pub async fn file_names(state: &AppState, hash: &str) -> anyhow::Result<FileNames> {
     let entry = state.es.get_doc_fields("dashboard-payload-inventory-v1", hash, "sha256,md5").await?;
-    let known = entry.is_some();
-    let entry = entry.unwrap_or_default();
+    let mut known = entry.is_some();
+    let mut entry = entry.unwrap_or_default();
+    if hash.len() == 32 && entry["sha256"].as_str().is_none_or(str::is_empty) {
+        // The inventory names a file by its SHA-256 and keeps the MD5 beside it.
+        let body = json!({"size": 1, "_source": ["sha256", "md5"], "query": {"bool": {
+            "should": [{"term": {"md5.keyword": hash}}, {"term": {"md5": hash}}], "minimum_should_match": 1, "must_not": [{"ids": {"values": [hash]}}]
+        }}});
+        let mut answer = state.es.search_index(&["dashboard-payload-inventory-v1"], body).await?;
+        if let Some(found) = answer["hits"]["hits"].get_mut(0) {
+            (entry, known) = (found["_source"].take(), true);
+        }
+    }
     let mut names = vec![hash.to_string()];
     for name in [&entry["sha256"], &entry["md5"]].into_iter().filter_map(Value::as_str) {
         if !name.is_empty() && !names.iter().any(|known| known == name) {
@@ -1345,7 +1355,9 @@ enum Entity {
     Ip(String),
     Cidr(String),
     Asn(i64),
-    Session(String),
+    /// `events`: the query for the session's events (session_scope.rs), once
+    /// resolved.
+    Session { id: String, events: Option<Value> },
     Payload(String),
     /// `attackers-v1` document id, with the addresses it holds once resolved.
     Identity { id: String, ips: Vec<String> },
@@ -1364,7 +1376,7 @@ impl Entity {
             Entity::Ip(_) => "ip",
             Entity::Cidr(_) => "cidr",
             Entity::Asn(_) => "asn",
-            Entity::Session(_) => "session",
+            Entity::Session { .. } => "session",
             Entity::Payload(_) => "payload",
             Entity::Identity { .. } => "identity",
             Entity::Campaign(_) => "campaign",
@@ -1375,7 +1387,7 @@ impl Entity {
 
     fn value(&self) -> String {
         match self {
-            Entity::Ip(v) | Entity::Cidr(v) | Entity::Session(v) | Entity::Payload(v) | Entity::Campaign(v) => v.clone(),
+            Entity::Ip(v) | Entity::Cidr(v) | Entity::Session { id: v, .. } | Entity::Payload(v) | Entity::Campaign(v) => v.clone(),
             Entity::Asn(n) => n.to_string(),
             Entity::Identity { id, .. } => id.clone(),
             Entity::Cluster { kind, value } | Entity::Ioc { kind, value, .. } => format!("{kind}:{value}"),
@@ -1459,7 +1471,7 @@ fn parse_entity(raw: &str) -> Result<Entity, (StatusCode, String)> {
                 "ip" | "source" => rest.parse::<IpAddr>().map(|ip| Entity::Ip(ip.to_string())).map_err(|_| bad_entity("invalid ip")),
                 "cidr" | "network" | "net" => valid_cidr(rest).map(Entity::Cidr).ok_or_else(|| bad_entity("invalid cidr")),
                 "asn" => asn_number(rest).map(Entity::Asn),
-                "session" => Ok(Entity::Session(rest.to_string())),
+                "session" => Ok(Entity::Session { id: rest.to_string(), events: None }),
                 "payload" | "hash" | "sha256" => Ok(Entity::Payload(rest.to_ascii_lowercase())),
                 "identity" => Ok(Entity::Identity { id: rest.to_string(), ips: vec![] }),
                 "campaign" => valid_cidr(rest).map(Entity::Campaign).ok_or_else(|| bad_entity("campaign ids are CIDRs")),
@@ -1484,7 +1496,7 @@ fn parse_entity(raw: &str) -> Result<Entity, (StatusCode, String)> {
     if raw.contains(':') {
         return Err(bad_entity("unknown entity kind; use ip:, cidr:, asn:, session:, payload:, identity:, campaign:, cluster: or ioc:"));
     }
-    Ok(Entity::Session(raw.to_string()))
+    Ok(Entity::Session { id: raw.to_string(), events: None })
 }
 
 /// `source.ip` matches the address, or the sensor's own `honeypot.src_ip` when
@@ -1505,7 +1517,8 @@ fn entity_clause(entity: &Entity) -> Value {
         Entity::Ip(ip) => ip_match(ip),
         Entity::Cidr(cidr) | Entity::Campaign(cidr) => json!({"term": {"source.ip": cidr}}),
         Entity::Asn(asn) => json!({"term": {"source.as.asn": asn}}),
-        Entity::Session(id) => any_of(SESSION_FIELDS, id),
+        Entity::Session { events: Some(events), .. } => events.clone(),
+        Entity::Session { id, .. } => any_of(SESSION_FIELDS, id),
         Entity::Payload(hash) => json!({"term": {"honeypot.canonical_shasum": hash}}),
         Entity::Identity { ips, .. } if ips.is_empty() => json!({"match_none": {}}),
         Entity::Identity { ips, .. } => json!({"terms": {"source.ip": ips}}),
@@ -1557,6 +1570,10 @@ async fn resolve_entity(state: &AppState, entity: Entity) -> Result<Entity, (Sta
         Entity::Campaign(cidr) => {
             state.es.get_doc("campaigns-v1", &cidr).await.map_err(bad_gateway)?.ok_or_else(missing)?;
             Ok(Entity::Campaign(cidr))
+        }
+        Entity::Session { id, .. } => {
+            let events = Some(crate::session_scope::resolve(state, &id).await.map_err(bad_gateway)?.clause());
+            Ok(Entity::Session { id, events })
         }
         Entity::Ioc { kind, value, .. } => {
             let detected = match ioc_kind(&kind) {
@@ -1784,7 +1801,7 @@ pub async fn entity_timeline(State(state): State<AppState>, Path(id): Path<Strin
     let hits = hits_of(&events);
     let (ids, sessions) = (hit_ids(&hits), {
         let mut sessions = hit_sessions(&hits);
-        if let Entity::Session(own) = &entity {
+        if let Entity::Session { id: own, .. } = &entity {
             sessions.push(own.clone());
         }
         sessions
@@ -2138,7 +2155,7 @@ fn scope_groups(entity: &Entity, scope: &Value) -> Vec<Value> {
     let own = |kind: &str| -> Option<String> {
         match (entity, kind) {
             (Entity::Ip(ip), "source") => Some(ip.clone()),
-            (Entity::Session(session), "session") => Some(session.clone()),
+            (Entity::Session { id, .. }, "session") => Some(id.clone()),
             (Entity::Payload(hash), "payload") => Some(hash.clone()),
             (Entity::Asn(asn), "asn") => Some(asn.to_string()),
             _ => None,
@@ -2348,7 +2365,8 @@ pub async fn asn(State(state): State<AppState>, Path(id): Path<String>) -> Respo
 #[utoipa::path(get, path = "/api/v1/investigate/session/{id}/summary", summary = "One session summary, aggregated from its events.", params(("id" = inline(String), Path, description = "Session id.")), responses((status = 200, description = "{id, events, first, last, sensors, commands, sources} over EVENT_INDICES.", body = inline(serde_json::Value), content_type = "application/json"), (status = 404, description = "No such session.", body = inline(serde_json::Value), content_type = "application/json"), (status = 502, description = "Elasticsearch failed.", body = String)), security(("serviceToken" = [])))]
 pub async fn session_summary(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     let id = validate_id(id)?;
-    let result = state.es.search(session_summary_body(&id)).await.map_err(bad_gateway)?;
+    let scope = crate::session_scope::resolve(&state, &id).await.map_err(bad_gateway)?;
+    let result = state.es.search(session_summary_body(scope.clause())).await.map_err(bad_gateway)?;
     if total(&result) == 0 {
         return Ok((StatusCode::NOT_FOUND, Json(Value::Null)));
     }
@@ -2470,7 +2488,7 @@ mod tests {
 
     #[test]
     fn session_summary_matches_every_session_id_field() {
-        let rendered = rendered(&session_summary_body("abd1cc2740ad")["query"]);
+        let rendered = rendered(&session_summary_body(any_of(SESSION_FIELDS, "abd1cc2740ad"))["query"]);
         for field in SESSION_FIELDS {
             assert!(rendered.contains(field), "{field} missing: {rendered}");
         }
@@ -2819,7 +2837,7 @@ mod tests {
         assert_eq!(parse_entity("cidr:203.0.113.0/24").unwrap(), Entity::Cidr("203.0.113.0/24".into()));
         assert_eq!(parse_entity("network:203.0.113.0/24").unwrap(), Entity::Cidr("203.0.113.0/24".into()));
         assert_eq!(parse_entity("asn:AS13335").unwrap(), Entity::Asn(13335));
-        assert_eq!(parse_entity("session:abd1cc2740ad").unwrap(), Entity::Session("abd1cc2740ad".into()));
+        assert_eq!(parse_entity("session:abd1cc2740ad").unwrap(), Entity::Session { id: "abd1cc2740ad".into(), events: None });
         assert_eq!(parse_entity("payload:ABCDEF").unwrap(), Entity::Payload("abcdef".into()));
         assert_eq!(parse_entity("hash:ab").unwrap(), Entity::Payload("ab".into()));
         assert_eq!(parse_entity("identity:e69").unwrap(), Entity::Identity { id: "e69".into(), ips: vec![] });
@@ -2838,7 +2856,7 @@ mod tests {
         assert_eq!(parse_entity("as13335").unwrap(), Entity::Asn(13335));
         let sha = "4293c1d8574dc87c58360d6bac3daa182f64f7785c9d41da5e0741d2b1817fc7";
         assert_eq!(parse_entity(sha).unwrap(), Entity::Payload(sha.into()));
-        assert_eq!(parse_entity("abd1cc2740ad").unwrap(), Entity::Session("abd1cc2740ad".into()));
+        assert_eq!(parse_entity("abd1cc2740ad").unwrap(), Entity::Session { id: "abd1cc2740ad".into(), events: None });
     }
 
     #[test]
@@ -2874,7 +2892,7 @@ mod tests {
         assert!(rendered(&entity_clause(&Entity::Cidr("203.0.113.0/24".into()))).contains("\"source.ip\":\"203.0.113.0/24\""));
         assert!(rendered(&entity_clause(&Entity::Campaign("203.0.113.0/24".into()))).contains("\"source.ip\":\"203.0.113.0/24\""));
         assert!(rendered(&entity_clause(&Entity::Asn(13335))).contains("\"source.as.asn\":13335"));
-        let session = rendered(&entity_clause(&Entity::Session("abc".into())));
+        let session = rendered(&entity_clause(&Entity::Session { id: "abc".into(), events: None }));
         for field in SESSION_FIELDS {
             assert!(session.contains(field), "{field}");
         }
@@ -2899,7 +2917,7 @@ mod tests {
         assert!(entity_ip_clause(&Entity::Cidr("203.0.113.0/24".into()), "src_ip").is_some());
         assert!(entity_ip_clause(&Entity::Identity { id: "i".into(), ips: vec!["203.0.113.7".into()] }, "src_ip").is_some());
         assert!(entity_ip_clause(&Entity::Identity { id: "i".into(), ips: vec![] }, "src_ip").is_none());
-        assert!(entity_ip_clause(&Entity::Session("s".into()), "src_ip").is_none());
+        assert!(entity_ip_clause(&Entity::Session { id: "s".into(), events: None }, "src_ip").is_none());
         assert!(entity_ip_clause(&Entity::Asn(1), "src_ip").is_none());
     }
 
@@ -3129,7 +3147,7 @@ mod tests {
 
     #[test]
     fn related_stage_one_aggregates_every_pivot_on_the_entity_events() {
-        let body = related_scope_body(&Entity::Session("abc".into()), "now-7d");
+        let body = related_scope_body(&Entity::Session { id: "abc".into(), events: None }, "now-7d");
         assert_eq!(body["size"], 0);
         let aggs = &body["aggs"];
         assert_eq!(aggs["payloads"]["terms"]["field"], "honeypot.canonical_shasum");
@@ -3234,7 +3252,7 @@ mod tests {
         assert_eq!(find("cve").iter().map(|i| i["id"].as_str().unwrap()).collect::<Vec<_>>(), vec!["CVE-2026-24061", "CVE-2025-29927"]);
         // A session does not list itself, a payload does not list itself, an ASN does not list itself.
         let own = |entity: Entity, kind: &str| scope_groups(&entity, &scope_result()).iter().find(|g| g["kind"] == kind).unwrap()["items"].as_array().unwrap().iter().map(|i| i["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
-        assert_eq!(own(Entity::Session("s1".into()), "session"), vec!["s2"]);
+        assert_eq!(own(Entity::Session { id: "s1".into(), events: None }, "session"), vec!["s2"]);
         assert_eq!(own(Entity::Payload("aaaa".into()), "payload"), vec!["bbbb"]);
         assert!(own(Entity::Asn(13335), "asn").is_empty());
         assert!(own(Entity::Cidr("203.0.113.0/24".into()), "network").is_empty());

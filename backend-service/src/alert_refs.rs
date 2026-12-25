@@ -152,7 +152,8 @@ async fn batches(state: &AppState, write: bool, pause: Duration, counts: &mut Co
                     Some(source) => of_analysis(source, oldest),
                 }
             } else {
-                let finding = from_key(kind, subject, text("Message"), text("Link"));
+                // Its own time is close to that of the record behind it.
+                let finding = from_key(kind, subject, text("Message"), text("Link")).made_by("alert", text("FirstSeen"));
                 let end = if finding.has(Part::Files) { TO_LOOK_UP } else { "from its key" };
                 (finding, end)
             };
