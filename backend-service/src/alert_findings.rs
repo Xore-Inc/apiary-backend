@@ -10,9 +10,10 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use crate::events::{any_of, suricata_noise_exclusion, SESSION_FIELDS};
+use crate::entity_details::FileNames;
 use crate::finding::{is_sha256, page, AlertKind, EventFilter, EventRef, Finding, Part};
 use crate::payload_seen::PayloadCaptureHealth;
-use crate::entity_details::FileNames;
+use crate::session_scope::session_of;
 use crate::AppState;
 
 const NO_EVENT: &str = "This is about the platform itself. No attacker's event is behind it.";
@@ -151,9 +152,10 @@ fn file(kind: AlertKind, subject: &str, sha256: &str) -> Finding {
 }
 
 /// Asks for the events that delivered the finding's file, again when the
-/// record it is built on was written anew.
-fn with_deliveries(finding: Finding, version: &Value) -> Finding {
-    if finding.has(Part::Files) { finding.to_look_up(text(version)) } else { finding }
+/// record it is built on was written anew. `what` that record is, in a word:
+/// the deliveries before it are those it can be about.
+fn with_deliveries(finding: Finding, what: &str, version: &Value) -> Finding {
+    if finding.has(Part::Files) { finding.to_look_up(text(version)).made_by(what, text(version)) } else { finding }
 }
 
 pub fn yara(yara: &Value) -> Finding {
@@ -180,7 +182,7 @@ pub fn yara(yara: &Value) -> Finding {
     for rule in rules {
         finding = finding.rule(rule);
     }
-    with_deliveries(finding, &yara["scanned_at"])
+    with_deliveries(finding, "scan", &yara["scanned_at"])
 }
 
 pub fn sandbox_risk(source: &Value, threshold: u64) -> Finding {
@@ -201,7 +203,7 @@ pub fn sandbox_risk(source: &Value, threshold: u64) -> Finding {
         .fact("Family", text(&source["family"]))
         .fact("Platform", text(&source["platform"]))
         .fact_at("Run finished", text(&source["@timestamp"]));
-    with_deliveries(finding, &source["@timestamp"])
+    with_deliveries(finding, "run", &source["@timestamp"])
 }
 
 /// An analysis of the language model. A session's events are looked up
@@ -241,7 +243,7 @@ pub fn llm_flagged(source: &Value) -> Finding {
             .missing(Part::Sensors, on_file)
             .missing(Part::Events, on_file)
             .missing_unless_set(Part::Sources, on_file);
-        return with_deliveries(finding, &source["@timestamp"]);
+        return with_deliveries(finding, "analysis", &source["@timestamp"]);
     }
     let from = finding.refs.sources.first().map(|ip| format!(" from {ip}")).unwrap_or_default();
     finding = finding
@@ -265,8 +267,8 @@ fn session_events_body(session: &str) -> Value {
         "aggs": {
             "first": {"min": {"field": "@timestamp"}},
             "last": {"max": {"field": "@timestamp"}},
-            "sensors": {"terms": {"field": "event.sensor", "size": 10}},
-            "sources": {"terms": {"field": "source.ip", "size": 10}},
+            "sensors": {"terms": {"field": "event.sensor", "size": 10}}, "sensors_count": count_of("event.sensor"),
+            "sources": {"terms": {"field": "source.ip", "size": 10}}, "sources_count": count_of("source.ip"),
             "commands": {"filter": {"term": {"honeypot.eventid": "cowrie.command.input"}}, "aggs": {"events": hits(20)}},
             "events": hits(5)
         }
@@ -310,7 +312,7 @@ pub async fn look_up(state: &AppState, finding: Finding) -> anyhow::Result<Findi
     }
     let Some(file) = finding.refs.files.first().cloned() else { return Ok(finding) };
     let names = crate::entity_details::file_names(state, &file.sha256).await?;
-    let answer = whole(state.es.search_index(&["honeypot-v2-*"], delivery_body(&names.all)).await?)?;
+    let answer = whole(state.es.search_index(&["honeypot-v2-*"], delivery_body(&names.all, finding.refs.made_by.as_ref().map(|made| made.at.as_str()))).await?)?;
     let settled = is_older(&finding.looked_up_for, FILE_SETTLES);
     let mut finding = with_delivery(finding, &names, &answer);
     finding.looked_up = settled || (names.known && finding.event_count.is_some());
@@ -332,28 +334,45 @@ fn with_last_event(mut finding: Finding, answer: &Value) -> Finding {
     }
 }
 
-/// The newest events that delivered a file, by any of its names.
-fn delivery_body(names: &[String]) -> Value {
-    let top = |field: &str, size: u64| json!({"terms": {"field": field, "size": size}});
-    json!({
-        "size": 10,
+/// The events that delivered a file, by any of its names: the newest up to the
+/// time of the finding's record, for one of those led to it, some later ones,
+/// and the first of all.
+fn delivery_body(names: &[String], until: Option<&str>) -> Value {
+    let events = |size: u64, order: &str| json!({"top_hits": {"size": size, "sort": [{"@timestamp": {"order": order}}], "_source": ["@timestamp", "event.sensor"]}});
+    // The one whose event is the newest comes first.
+    let newest = |field: &str, size: u64| json!({"terms": {"field": field, "size": size, "order": {"last": "desc"}}, "aggs": {"last": {"max": {"field": "@timestamp"}}}});
+    let part = |range: Value, size: u64| {
+        json!({"filter": range, "aggs": {
+            "events": events(size, "desc"), "sensors": newest("event.sensor", 10), "sources": newest("source.ip", 20), "sessions": newest("honeypot.session", 10)
+        }})
+    };
+    let mut body = json!({
+        "size": 0,
         "timeout": SEARCH_TIMEOUT,
         "track_total_hits": true,
-        "sort": [{"@timestamp": {"order": "desc"}}],
-        "_source": ["@timestamp", "event.sensor"],
         "query": {"bool": {"filter": [{"terms": {"honeypot.canonical_shasum": names}}], "must_not": suricata_noise_exclusion()}},
         "aggs": {
             "first": {"min": {"field": "@timestamp"}},
             "last": {"max": {"field": "@timestamp"}},
-            "sensors": top("event.sensor", 10),
-            "sources": top("source.ip", 20),
-            "sessions": top("honeypot.session", 10)
+            "earliest": events(1, "asc"),
+            "sensors_count": count_of("event.sensor"),
+            "sources_count": count_of("source.ip"),
+            "sessions_count": count_of("honeypot.session"),
+            "before": part(until.map_or(json!({"match_all": {}}), |until| json!({"range": {"@timestamp": {"lte": until}}})), 10)
         }
-    })
+    });
+    if let Some(until) = until {
+        body["aggs"]["after"] = part(json!({"range": {"@timestamp": {"gt": until}}}), 5);
+    }
+    body
 }
 
 fn bucket_keys(answer: &Value, name: &str) -> Vec<String> {
-    answer["aggregations"][name]["buckets"].as_array().into_iter().flatten().filter_map(|bucket| bucket["key"].as_str().map(String::from)).collect()
+    keys_of(&answer["aggregations"], name)
+}
+
+fn keys_of(aggs: &Value, name: &str) -> Vec<String> {
+    aggs[name]["buckets"].as_array().into_iter().flatten().filter_map(|bucket| bucket["key"].as_str().map(String::from)).collect()
 }
 
 fn with_delivery(mut finding: Finding, names: &FileNames, answer: &Value) -> Finding {
@@ -372,22 +391,33 @@ fn with_delivery(mut finding: Finding, names: &FileNames, answer: &Value) -> Fin
         }
         return finding;
     }
-    finding = finding.found(Part::Events).found(Part::Sensors).found(Part::Sources).found(Part::Sessions).counted(total, "events that delivered this file");
-    for hit in answer["hits"]["hits"].as_array().into_iter().flatten() {
-        finding = finding.event(EventRef::from_hit(hit));
-    }
-    for sensor in bucket_keys(answer, "sensors") {
-        finding = finding.sensor(&sensor);
-    }
-    for ip in bucket_keys(answer, "sources") {
-        finding = finding.source(&ip);
-    }
-    for session in bucket_keys(answer, "sessions") {
-        finding = finding.session(&session);
-    }
+    finding = finding.found(Part::Events).found(Part::Sensors).found(Part::Sources).found(Part::Sessions).counted(total, "events about deliveries of this file");
     let aggs = &answer["aggregations"];
+    let hits = |list: &Value| list["hits"]["hits"].as_array().cloned().unwrap_or_default();
+    for part in [&aggs["before"], &aggs["after"]] {
+        for hit in hits(&part["events"]) {
+            finding = finding.event(EventRef::from_hit(&hit));
+        }
+        for sensor in keys_of(part, "sensors") {
+            finding = finding.sensor(&sensor);
+        }
+        for ip in keys_of(part, "sources") {
+            finding = finding.source(&ip);
+        }
+        for session in keys_of(part, "sessions") {
+            finding = finding.session(&session);
+        }
+    }
+    for hit in hits(&aggs["earliest"]) {
+        finding = finding.event(EventRef::from_hit(&hit));
+    }
+    for (part, listed) in [(Part::Sensors, finding.refs.sensors.len()), (Part::Sources, finding.refs.sources.len()), (Part::Sessions, finding.refs.sessions.len())] {
+        if let Some(all) = aggs[format!("{}_count", part.name())]["value"].as_u64().filter(|all| *all > listed as u64) {
+            finding = finding.in_all(part, all);
+        }
+    }
     finding
-        .fact_at("First delivery", text(&aggs["first"]["value_as_string"]))
+        .fact_at(crate::finding::FIRST_DELIVERY, text(&aggs["first"]["value_as_string"]))
         .fact_at("Last delivery", text(&aggs["last"]["value_as_string"]))
         .missing_unless_set(Part::Sessions, "The sensors that received this file record no session.")
         .missing_unless_set(Part::Sources, "The events name no public address.")
@@ -419,17 +449,31 @@ fn with_ot_events(mut finding: Finding, answer: &Value) -> Finding {
     for hit in answer["hits"]["hits"].as_array().into_iter().flatten() {
         finding = finding.event(EventRef::from_hit(hit)).session(session_of(&hit["_source"]));
     }
+    if total > finding.refs.events.len() as u64 && finding.has(Part::Sessions) {
+        // Only the named events were asked for their session.
+        finding = finding.and_more(Part::Sessions);
+    }
     let at = |name: &str| text(&answer["aggregations"][name]["value_as_string"]);
     finding.counted(total, OT_COUNTED).fact_at("First command", at("first")).fact_at("Last command", at("last"))
 }
 
-/// The session an event names, by the sensor's own id where it has one.
-pub fn session_of(source: &Value) -> &str {
-    [&source["honeypot"]["session"], &source["honeypot"]["session_id"], &source["session"]["id"]].into_iter().map(text).find(|id| !id.is_empty()).unwrap_or("")
-}
-
 pub const OT_TECHNIQUE: &str = "T1692.001";
 const OT_COUNTED: &str = "control commands from this address to this sensor";
+
+/// How many different values a field has; exact up to 40,000.
+fn count_of(field: &str) -> Value {
+    json!({"cardinality": {"field": field, "precision_threshold": 40_000}})
+}
+
+/// Adds how many there are in all, where the answer lists only some.
+fn with_total(finding: Finding, part: Part, answer: &Value) -> Finding {
+    let aggs = &answer["aggregations"];
+    let listed = aggs[part.name()]["buckets"].as_array().map_or(0, Vec::len) as u64;
+    match aggs[format!("{}_count", part.name())]["value"].as_u64() {
+        Some(all) if all > listed => finding.in_all(part, all),
+        _ => finding,
+    }
+}
 
 fn with_session_events(mut finding: Finding, answer: &Value) -> Finding {
     finding.looked_up = true;
@@ -442,7 +486,7 @@ fn with_session_events(mut finding: Finding, answer: &Value) -> Finding {
     let aggs = &answer["aggregations"];
     let commands = aggs["commands"]["doc_count"].as_u64().unwrap_or(0);
     let hits = if commands > 0 { &aggs["commands"]["events"] } else { &aggs["events"] };
-    finding = finding.counted(total, "events of this session").fact("Commands", commands);
+    finding = finding.counted(total, "events the sensor recorded in this session").fact("Commands", commands);
     for hit in hits["hits"]["hits"].as_array().into_iter().flatten() {
         finding = finding.event(EventRef::from_hit(hit));
     }
@@ -452,6 +496,9 @@ fn with_session_events(mut finding: Finding, answer: &Value) -> Finding {
     }
     for ip in bucket_keys(answer, "sources") {
         finding = finding.source(&ip);
+    }
+    for part in [Part::Sensors, Part::Sources] {
+        finding = with_total(finding, part, answer);
     }
     let at = |name: &str| text(&aggs[name]["value_as_string"]).to_string();
     finding = finding.fact_at("First event", &at("first")).fact_at("Last event", &at("last"));
@@ -591,7 +638,7 @@ pub fn ghidra_error(ghidra: &Value) -> Finding {
         .says("Ghidra could not analyse a file", error)
         .link(page::record("ghidra", sha).unwrap_or_default())
         .record("ghidra", sha);
-    with_deliveries(finding, &ghidra["completed_at"])
+    with_deliveries(finding, "analysis", &ghidra["completed_at"])
 }
 
 /// `risky` is the triage's own rating; otherwise only crypto constants spoke.
@@ -605,7 +652,7 @@ pub fn ghidra_flagged(ghidra: &Value, risky: bool) -> Finding {
         .fact("Family (guess)", text(&triage["family_guess"]))
         .fact("Crypto constants", count("findcrypt"))
         .fact("Imports", count("imports"));
-    let finding = with_deliveries(finding, &ghidra["completed_at"]);
+    let finding = with_deliveries(finding, "analysis", &ghidra["completed_at"]);
     if risky {
         let level = text(&triage["risk_level"]).to_lowercase();
         finding
@@ -628,7 +675,7 @@ pub fn github_verdict(github: &Value, threshold: i64) -> Finding {
         .record("github-analysis", sha)
         .fact("Family", text(&github["family"]))
         .fact("Scanners", format!("{malicious} of {total}"));
-    with_deliveries(finding, &github["completed_at"])
+    with_deliveries(finding, "analysis", &github["completed_at"])
 }
 
 pub fn ingestion(state: &str) -> Finding {
@@ -719,11 +766,12 @@ fn from_key(kind: AlertKind, subject: &str, message: &str, link: &str) -> Findin
 }
 
 /// The finding of an old alert: read again from its analysis where the key
-/// names one that is still stored, otherwise from the key alone.
-pub async fn of_old_alert(state: &AppState, key: &str, message: &str, link: &str) -> Option<Finding> {
+/// names one that is still stored, otherwise from the key alone. `raised` is
+/// when the alert was first seen, soon after its record was written.
+pub async fn of_old_alert(state: &AppState, key: &str, message: &str, link: &str, raised: &str) -> Option<Finding> {
     let (kind, subject) = AlertKind::of_key(key)?;
     if kind != AlertKind::LlmFlagged {
-        let finding = from_key(kind, subject, message, link);
+        let finding = from_key(kind, subject, message, link).made_by("alert", raised);
         if !finding.has(Part::Files) {
             return Some(finding);
         }
