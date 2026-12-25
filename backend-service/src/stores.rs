@@ -684,7 +684,7 @@ fn alert_counts(aggs: &Value) -> Value {
     get,
     path = "/api/v1/alerts",
     summary = "Alert-state store.",
-    description = "Newest first by `LastSeen`. `text` and `state` narrow the list before it is paged, so an alert older than the first page is found; `total` counts what they leave. `aggs=counts` adds `counts` ({all, new, acknowledged} over the whole window, whatever the filters) and `matching` (the same over the alerts `text` finds; equal to `counts` without a text).",
+    description = "Newest first by `LastSeen`. `text` and `state` narrow the list before it is paged, so an alert older than the first page is found; `total` counts what they leave. `aggs=counts` adds `counts` ({all, new, acknowledged} over the whole window, whatever the filters) and `matching` (the same over the alerts `text` finds; equal to `counts` without a text). `KindLabel` is the kind of the alert in words. `Link` is empty when the caller may not open the page.",
     params(
         ("offset" = inline(Option<contract::NonNegativeInt>), Query, description = "Result window start."),
         ("size" = inline(Option<contract::PositiveInt>), Query, description = "Page size."),
@@ -731,7 +731,7 @@ pub async fn alerts(
     if text.is_some() {
         body["runtime_mappings"] = alert_runtime();
     }
-    let page = store_answer(&state, &[ALERT_INDEX], body, &q);
+    let page = async { store_answer(&state, &[ALERT_INDEX], body, &q).await.map(with_kind_labels) };
     if q.aggs.as_deref() != Some("counts") {
         return page.await.map(Json).map_err(store_error);
     }
@@ -742,6 +742,19 @@ pub async fn alerts(
     page["counts"] = alert_counts(aggs);
     page["matching"] = if aggs["matching"].is_object() { alert_counts(&aggs["matching"]) } else { page["counts"].clone() };
     Ok(Json(page))
+}
+
+/// Adds `KindLabel`, the kind of each alert in words. The key names the kind,
+/// so alerts from before kinds were stored have one too.
+fn with_kind_labels(mut page: Value) -> Value {
+    for row in page["rows"].as_array_mut().into_iter().flatten() {
+        let label = row["Key"].as_str().and_then(crate::finding::AlertKind::of_key).map_or("Alert", |(kind, _)| kind.spec().label);
+        row["KindLabel"] = json!(label);
+        if row["Link"].as_str().is_some_and(|link| crate::finding::link_for_reader(link).is_empty()) {
+            row["Link"] = json!("");
+        }
+    }
+    page
 }
 
 /// The payload inventory's free-text search (`?q=` on /api/v1/payloads).
@@ -1396,6 +1409,12 @@ mod alert_list_tests {
         // A close event without them reads as the zero it always sent.
         let bare = recording_row(&json!({}));
         assert_eq!((bare["size_display"].as_str(), bare["duration_display"].as_str()), (Some("0 B"), Some("0 ms")));
+    }
+
+    #[test]
+    fn a_row_says_its_kind_in_words() {
+        let page = with_kind_labels(json!({"rows": [{"Key": "yara:x"}, {"Key": "pipeline:something-retired"}], "total": 2}));
+        assert_eq!((&page["rows"][0]["KindLabel"], &page["rows"][1]["KindLabel"]), (&json!("YARA match"), &json!("Alert")));
     }
 
     #[test]

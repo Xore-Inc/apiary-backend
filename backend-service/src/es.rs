@@ -677,6 +677,26 @@ impl Es {
         Ok(())
     }
 
+    /// Adds fields to an index's mapping, creating the index when it is not
+    /// there yet (its template then applies). Adding a field that exists with
+    /// the same type changes nothing; a different type is an error.
+    pub async fn add_fields(&self, index: &str, mapping: &Value) -> anyhow::Result<()> {
+        if !self.indices_exist(&[index]).await? {
+            // Another worker may create it first; the mapping below decides.
+            let created = self.send(Method::PUT, &[index], &[], None).await?;
+            if !created.status().is_success() {
+                tracing::debug!(index, status = %created.status(), "index not created");
+            }
+        }
+        let response = self.send(Method::PUT, &[index, "_mapping"], &[], Some(mapping)).await?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.json::<Value>().await.unwrap_or_default();
+            anyhow::bail!("elasticsearch mapping {index}: {status}: {body}");
+        }
+        Ok(())
+    }
+
     /// Index (upsert) one document by id.
     pub async fn index_doc(&self, index: &str, id: &str, doc: Value) -> anyhow::Result<()> {
         self.put(index, id, doc, &[]).await

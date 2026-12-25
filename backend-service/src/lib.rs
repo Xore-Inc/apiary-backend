@@ -33,6 +33,8 @@ use serde::Serialize;
 use std::sync::Arc;
 
 pub mod aggregates;
+pub mod alert_detail;
+pub mod alert_findings;
 pub mod analysis_runs;
 pub mod attackers_page;
 pub mod artifacts;
@@ -71,6 +73,7 @@ pub mod display;
 pub mod display_regions;
 pub mod events;
 pub mod facets;
+pub mod finding;
 pub mod fleet;
 pub mod exports;
 pub mod fusion;
@@ -1285,6 +1288,8 @@ pub fn api_router() -> ContractRouter {
         .routes(utoipa_axum::routes!(replay::replay_cast))
         .routes(utoipa_axum::routes!(replay::replay_raw))
         .routes(utoipa_axum::routes!(stores::alerts))
+        // APIARY#5328: one alert with everything it is about.
+        .routes(utoipa_axum::routes!(alert_detail::detail))
         .routes(utoipa_axum::routes!(stores::acknowledge))
         .routes(utoipa_axum::routes!(stores::acknowledge_all))
         .routes(utoipa_axum::routes!(canarytokens::types))

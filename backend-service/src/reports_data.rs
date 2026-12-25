@@ -174,8 +174,10 @@ pub(crate) fn risk_level(score: i64) -> &'static str {
 /// sensor/signature/country/asn — the only fields reportScope.filter()
 /// actually populates on the shared `filter` type Go's version checks)
 /// must substring-match the alert's Key+Message, case-insensitive.
-fn alert_matches(key: &str, message: &str, scope: &ReportScope) -> bool {
-    let blob = format!("{key} {message}").to_lowercase();
+/// `named` are the addresses, networks and sensors the alert refers to
+/// (APIARY#5328): its message does not repeat them all.
+fn alert_matches(key: &str, message: &str, named: &str, scope: &ReportScope) -> bool {
+    let blob = format!("{key} {message} {named}").to_lowercase();
     let needles = [
         &scope.ip,
         &scope.network,
@@ -203,7 +205,12 @@ async fn operational_alerts(
         let source = &hit["_source"];
         let key = text(&source["Key"]);
         let message = text(&source["Message"]);
-        if !alert_matches(&key, &message, scope) {
+        let named: Vec<&str> = ["sources", "networks", "sensors"]
+            .iter()
+            .flat_map(|part| source["Refs"][part].as_array().into_iter().flatten())
+            .filter_map(Value::as_str)
+            .collect();
+        if !alert_matches(&key, &message, &named.join(" "), scope) {
             continue;
         }
         let acknowledged = source["Acknowledged"].as_bool().unwrap_or(false);
