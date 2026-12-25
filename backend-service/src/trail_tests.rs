@@ -285,7 +285,7 @@ async fn a_number_used_again_is_not_taken_for_one_session() {
     let (state, store) = setup().await;
     *store.addresses.lock().unwrap() = vec![IP, "192.0.2.8"];
     let body = followed(&state, RecordKind::Session).await.unwrap();
-    assert_eq!(body["title"], "Several sessions with one id");
+    assert_eq!((&body["title"], &body["events"]["count_of"]), (&json!("Several sessions with one id"), &json!("events with this id")));
     assert!(body["reason"].as_str().unwrap().contains("several connections"));
     let detections = search_with(&store, "apiary-detections-v1", SESSION);
     assert!(!detections.to_string().contains(FLOW), "the flows are of different attackers: {detections}");
