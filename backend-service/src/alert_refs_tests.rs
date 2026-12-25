@@ -167,7 +167,8 @@ fn the_way_back_takes_out_every_field_the_walk_wrote() {
     let mut removed: Vec<&str> = back["script"]["params"]["fields"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
     let stored = llm_flagged(&json!({"analysis_id": FRESH})).stored();
     let mut written: Vec<&str> = stored.as_object().unwrap().keys().map(String::as_str).collect();
-    (removed.sort_unstable(), written.sort_unstable());
+    removed.sort_unstable();
+    written.sort_unstable();
     assert_eq!(removed, written);
 }
 
