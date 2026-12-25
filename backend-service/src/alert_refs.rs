@@ -10,16 +10,23 @@
 //! It also takes the alerts whose events the worker never came to look up
 //! (`LookedUpFor` is empty) and no longer sees.
 //!
+//! It gives way to everyone else: it rests between two batches
+//! (`ALERT_REFS_PAUSE_SECONDS`) and ends by itself when Elasticsearch fails
+//! several times in a row or its look-ups become much slower than they were at
+//! the start ([`Pace`]). The worker goes on without it, and nothing starts it
+//! again before the next start of the worker.
+//!
 //! The way back: the only old value that is replaced is `Link`, and the walk
 //! keeps it in `LinkBefore`. `WAY_BACK` as an `_update_by_query` of
 //! `dashboard-alert-state-v1` puts it back and takes the references out again.
 
-use std::collections::{BTreeMap, HashMap};
-use std::time::Duration;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::future::Future;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::alert_findings::{analysis_gone, from_key, llm_flagged, look_up, with_session_events};
+use crate::alert_findings::{analysis_gone, from_key, llm_flagged, look_up, with_session_events, LOOK_UP_LIMIT};
 use crate::audit::AuditEvent;
 use crate::es::WriteError;
 use crate::finding::{alert_mapping, AlertKind, Finding, Part};
@@ -32,9 +39,113 @@ const WAY_BACK: &str = r#"{"query": {"exists": {"field": "LinkBefore"}}, "script
 
 const ALERT_INDEX: &str = "dashboard-alert-state-v1";
 const BATCH: usize = 200;
-/// The rest between two batches: the walk has time, the searches of the
-/// dashboard don't.
-const PAUSE: Duration = Duration::from_secs(2);
+/// A line in the log after so many batches: the walk can take hours.
+const PROGRESS: u64 = 25;
+
+/// How fast the walk goes, and when it ends by itself.
+#[derive(Clone, Copy, Debug)]
+struct Pace {
+    /// The rest between two batches, and after a request that failed: the walk
+    /// has time, the searches of the dashboard don't.
+    pause: Duration,
+    /// So many failures in a row end it. One alone doesn't.
+    failures: u32,
+    /// So do look-ups that take on average, over the `recent` last ones,
+    /// `times` as long as the `first` ones did and at least `slow`.
+    first: u32,
+    recent: usize,
+    times: u32,
+    slow: Duration,
+}
+
+impl Default for Pace {
+    fn default() -> Self {
+        Self { pause: Duration::from_secs(2), failures: 5, first: 300, recent: 100, times: 3, slow: Duration::from_millis(200) }
+    }
+}
+
+struct Settings {
+    write: bool,
+    pace: Pace,
+}
+
+impl Settings {
+    /// A pause that is no number of seconds is an error: the job must not run
+    /// at another speed than the one that was asked for.
+    fn read(setting: impl Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
+        let write = matches!(setting("ALERT_REFS_WRITE").as_deref().map(str::trim), Some("1" | "true"));
+        let mut pace = Pace::default();
+        if let Some(pause) = setting("ALERT_REFS_PAUSE_SECONDS").filter(|pause| !pause.trim().is_empty()) {
+            let seconds = pause.trim().parse().map_err(|_| anyhow::anyhow!("ALERT_REFS_PAUSE_SECONDS is {pause:?}, not a whole number of seconds"))?;
+            pace.pause = Duration::from_secs(seconds);
+        }
+        Ok(Self { write, pace })
+    }
+}
+
+/// Watches the look-ups, which are nearly all of the walk's load.
+struct Brake {
+    pace: Pace,
+    failed: u32,
+    first: Duration,
+    counted: u32,
+    recent: VecDeque<Duration>,
+}
+
+impl Brake {
+    fn new(pace: Pace) -> Self {
+        Self { pace, failed: 0, first: Duration::ZERO, counted: 0, recent: VecDeque::new() }
+    }
+
+    /// A look-up that was answered. An error ends the walk.
+    fn answered(&mut self, took: Duration) -> anyhow::Result<()> {
+        self.failed = 0;
+        if self.counted < self.pace.first {
+            self.first += took;
+            self.counted += 1;
+            return Ok(());
+        }
+        self.recent.push_back(took);
+        if self.recent.len() > self.pace.recent {
+            self.recent.pop_front();
+        }
+        let (at_first, now) = (self.first / self.pace.first, self.average());
+        let slow = self.recent.len() == self.pace.recent && now >= self.pace.slow && now >= at_first * self.pace.times;
+        anyhow::ensure!(!slow, "the look-ups became too slow: {} ms on average, {} ms at the start", now.as_millis(), at_first.as_millis());
+        Ok(())
+    }
+
+    /// A look-up that failed. An error ends the walk.
+    fn failed(&mut self, error: &anyhow::Error) -> anyhow::Result<()> {
+        self.failed += 1;
+        anyhow::ensure!(self.failed < self.pace.failures, "{} look-ups in a row failed, the last one with: {error}", self.failed);
+        Ok(())
+    }
+
+    /// Of the last look-ups, or of the first while there are no others.
+    fn average(&self) -> Duration {
+        match self.recent.len() as u32 {
+            0 => self.first / self.counted.max(1),
+            count => self.recent.iter().sum::<Duration>() / count,
+        }
+    }
+}
+
+/// A request the walk can't go on without: asked again after a rest, until it
+/// has failed too often in a row.
+async fn insist<T, F: Future<Output = anyhow::Result<T>>>(pace: &Pace, ask: impl Fn() -> F) -> anyhow::Result<T> {
+    let mut failed = 0;
+    loop {
+        let error = match ask().await {
+            Ok(answer) => return Ok(answer),
+            Err(error) => error,
+        };
+        failed += 1;
+        anyhow::ensure!(failed < pace.failures, "Elasticsearch failed {failed} times in a row, the last time with: {error}");
+        tracing::warn!(%error, failed, "refs-backfill asks Elasticsearch again after a rest");
+        tokio::time::sleep(pace.pause).await;
+    }
+}
 
 /// The worker sees an alert again on every pass while its condition lasts, and
 /// looks it up itself then.
@@ -44,16 +155,25 @@ const LEFT: &str = "now-1h";
 type Counts = BTreeMap<&'static str, BTreeMap<&'static str, u64>>;
 
 pub async fn refs_backfill(state: AppState) {
-    let write = matches!(std::env::var("ALERT_REFS_WRITE").as_deref().map(str::trim), Ok("1" | "true"));
-    let outcome = walk(&state, write, PAUSE).await;
+    match Settings::read(|name| std::env::var(name).ok()) {
+        Ok(settings) => run(&state, settings).await,
+        Err(error) => tracing::error!(%error, "refs-backfill did not start"),
+    }
+}
+
+/// One walk and its report. It returns however the walk ended, and nobody
+/// calls it again: the worker's other loops go on.
+async fn run(state: &AppState, Settings { write, pace }: Settings) {
+    tracing::info!(write, pause_seconds = pace.pause.as_secs(), "refs-backfill started");
+    let outcome = walk(state, write, pace).await;
     let (counts, result) = match &outcome {
         Ok(counts) => (json!(counts), "success"),
         Err((counts, error)) => {
-            tracing::error!(%error, "refs-backfill stopped; the next start goes on from here");
+            tracing::error!(%error, "refs-backfill ended early; the next start of the worker goes on from here");
             (json!(counts), "error")
         }
     };
-    tracing::info!(write, %counts, "refs-backfill ended");
+    tracing::info!(write, result, %counts, "refs-backfill ended");
     if write {
         state.audit.log(AuditEvent {
             actor_subject: "worker:refs-backfill".into(),
@@ -107,23 +227,24 @@ async fn oldest_event(state: &AppState) -> anyhow::Result<Option<chrono::DateTim
 }
 
 /// The walk. An error comes with what was done before it.
-async fn walk(state: &AppState, write: bool, pause: Duration) -> Result<Counts, (Counts, anyhow::Error)> {
+async fn walk(state: &AppState, write: bool, pace: Pace) -> Result<Counts, (Counts, anyhow::Error)> {
     let mut counts = Counts::new();
-    match batches(state, write, pause, &mut counts).await {
+    match batches(state, write, pace, &mut counts).await {
         Ok(()) => Ok(counts),
         Err(error) => Err((counts, error)),
     }
 }
 
-async fn batches(state: &AppState, write: bool, pause: Duration, counts: &mut Counts) -> anyhow::Result<()> {
+async fn batches(state: &AppState, write: bool, pace: Pace, counts: &mut Counts) -> anyhow::Result<()> {
     if write {
         // Without these types the first alert would decide them.
         state.es.add_fields(ALERT_INDEX, &alert_mapping()).await?;
     }
-    let oldest = oldest_event(state).await?;
+    let oldest = insist(&pace, || oldest_event(state)).await?;
+    let mut brake = Brake::new(pace);
     let mut after: Option<Value> = None;
-    loop {
-        let page = whole(state, ALERT_INDEX, page_body(after.as_ref())).await?;
+    for batch in 1_u64.. {
+        let page = insist(&pace, || whole(state, ALERT_INDEX, page_body(after.as_ref()))).await?;
         let hits = page["hits"]["hits"].as_array().cloned().unwrap_or_default();
         let Some(last) = hits.last() else { return Ok(()) };
         after = Some(last["sort"].clone());
@@ -134,7 +255,7 @@ async fn batches(state: &AppState, write: bool, pause: Duration, counts: &mut Co
             .map(|(key, record)| (key, record, AlertKind::of_key(key)))
             .collect();
         let ids: Vec<&str> = alerts.iter().filter_map(|(_, _, kind)| kind.filter(|(kind, _)| *kind == AlertKind::LlmFlagged).map(|(_, id)| id)).collect();
-        let analyses = analyses(state, &ids).await?;
+        let analyses = insist(&pace, || analyses(state, &ids)).await?;
 
         for (key, record, kind) in alerts {
             let mut count = |kind: &'static str, end: &'static str| *counts.entry(kind).or_default().entry(end).or_default() += 1;
@@ -161,9 +282,14 @@ async fn batches(state: &AppState, write: bool, pause: Duration, counts: &mut Co
                 count(name, end);
                 continue;
             }
+            // Ends the walk after this alert is stored.
+            let mut too_slow = None;
             let finding = if end == TO_LOOK_UP {
-                match look_up(state, finding).await {
+                let started = Instant::now();
+                let answer = tokio::time::timeout(LOOK_UP_LIMIT, look_up(state, finding)).await;
+                match answer.unwrap_or_else(|_| Err(anyhow::anyhow!("no answer within {} s", LOOK_UP_LIMIT.as_secs()))) {
                     Ok(mut finding) => {
+                        too_slow = brake.answered(started.elapsed()).err();
                         // Nobody asks again after this.
                         finding.looked_up = true;
                         finding
@@ -172,16 +298,25 @@ async fn batches(state: &AppState, write: bool, pause: Duration, counts: &mut Co
                         // Not stored: the next walk tries it again.
                         tracing::warn!(%error, key, "the events of an old alert could not be read");
                         count(name, "not read, left for the next walk");
+                        brake.failed(&error)?;
+                        tokio::time::sleep(pace.pause).await;
                         continue;
                     }
                 }
             } else {
                 finding
             };
-            count(name, store(state, key, &finding).await?.unwrap_or(end));
+            count(name, insist(&pace, || store(state, key, &finding)).await?.unwrap_or(end));
+            if let Some(error) = too_slow {
+                return Err(error);
+            }
         }
-        tokio::time::sleep(pause).await;
+        if batch % PROGRESS == 0 {
+            tracing::info!(write, counts = %json!(counts), look_up_ms = brake.average().as_millis() as u64, "refs-backfill goes on");
+        }
+        tokio::time::sleep(pace.pause).await;
     }
+    Ok(())
 }
 
 const TO_LOOK_UP: &str = "events looked up";
