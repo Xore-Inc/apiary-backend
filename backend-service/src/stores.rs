@@ -684,7 +684,7 @@ fn alert_counts(aggs: &Value) -> Value {
     get,
     path = "/api/v1/alerts",
     summary = "Alert-state store.",
-    description = "Newest first by `LastSeen`. `text` and `state` narrow the list before it is paged, so an alert older than the first page is found; `total` counts what they leave. `aggs=counts` adds `counts` ({all, new, acknowledged} over the whole window, whatever the filters) and `matching` (the same over the alerts `text` finds; equal to `counts` without a text). `KindLabel` is the kind of the alert in words.",
+    description = "Newest first by `LastSeen`. `text` and `state` narrow the list before it is paged, so an alert older than the first page is found; `total` counts what they leave. `aggs=counts` adds `counts` ({all, new, acknowledged} over the whole window, whatever the filters) and `matching` (the same over the alerts `text` finds; equal to `counts` without a text). `KindLabel` is the kind of the alert in words. `Link` is empty when the caller may not open the page.",
     params(
         ("offset" = inline(Option<contract::NonNegativeInt>), Query, description = "Result window start."),
         ("size" = inline(Option<contract::PositiveInt>), Query, description = "Page size."),
@@ -750,6 +750,9 @@ fn with_kind_labels(mut page: Value) -> Value {
     for row in page["rows"].as_array_mut().into_iter().flatten() {
         let label = row["Key"].as_str().and_then(crate::finding::AlertKind::of_key).map_or("Alert", |(kind, _)| kind.spec().label);
         row["KindLabel"] = json!(label);
+        if row["Link"].as_str().is_some_and(|link| crate::finding::link_for_reader(link).is_empty()) {
+            row["Link"] = json!("");
+        }
     }
     page
 }

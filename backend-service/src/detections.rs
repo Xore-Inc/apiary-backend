@@ -69,10 +69,11 @@ pub fn withdrawn() -> Value {
     json!({"exists": {"field": "detection.withdrawn_at"}})
 }
 
-pub fn body(query: &DetectionsQuery) -> Result<Value, (StatusCode, String)> {
+/// `session`: the rule matches of the session asked for
+/// (`SessionScope::detections_clause`).
+pub fn body(query: &DetectionsQuery, session: Option<Value>) -> Result<Value, (StatusCode, String)> {
     let mut filters = vec![json!({"range": {"@timestamp": {"gte": range(query.range.as_deref())?}}})];
     for (field, name, value) in [
-        ("session.id", "session_id", &query.session_id),
         ("event.id", "event_id", &query.event_id),
         ("event.index", "event_index", &query.event_index),
         ("rule.id", "rule_id", &query.rule_id),
@@ -81,6 +82,7 @@ pub fn body(query: &DetectionsQuery) -> Result<Value, (StatusCode, String)> {
             filters.push(json!({"term": {field: v}}));
         }
     }
+    filters.extend(session);
     if let Some(level) = query.level.as_deref().filter(|l| !l.is_empty()) {
         if !matches!(level, "informational" | "low" | "medium" | "high" | "critical") {
             return Err((StatusCode::BAD_REQUEST, "level must be informational, low, medium, high or critical".into()));
@@ -165,7 +167,7 @@ pub fn shape(range_label: &str, result: &Value) -> Value {
 #[utoipa::path(get, path = "/api/v1/detections", summary = "Upstream Sigma rule detections (#4339): newest hits with rule metadata and a per-rule rollup; filter by session, event or rule.",
     params(
         ("range" = inline(Option<String>), Query, description = "24h, 7d (default), 21d, 30d or 90d."),
-        ("session_id" = inline(Option<String>), Query, description = "Only detections of this session."),
+        ("session_id" = inline(Option<String>), Query, description = "Only detections of this session: on its flows and in its time."),
         ("event_id" = inline(Option<String>), Query, description = "Only detections of this event document id."),
         ("event_index" = inline(Option<String>), Query, description = "With event_id: the event's index."),
         ("rule_id" = inline(Option<String>), Query, description = "Only this Sigma rule id."),
@@ -181,13 +183,19 @@ pub fn shape(range_label: &str, result: &Value) -> Value {
 pub async fn detections(State(state): State<AppState>, Query(query): Query<DetectionsQuery>) -> Result<Json<Value>, (StatusCode, String)> {
     let mut query = query;
     let label = query.range.clone().unwrap_or_else(|| "7d".into());
-    let mut result = state.es.search_index(&[DETECTIONS_INDEX], body(&query)?).await;
+    // A rule match carries the flow's id: a sensor's own id has to be looked up
+    // (#41).
+    let session = match id_param("session_id", &query.session_id)? {
+        Some(id) => Some(crate::session_scope::resolve(&state, &id).await.map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?.detections_clause()),
+        None => None,
+    };
+    let mut result = state.es.search_index(&[DETECTIONS_INDEX], body(&query, session.clone())?).await;
     if let Ok(found) = &result {
         // Past the end (an old address, or a filter with fewer pages): the last page.
         let (total, size) = (total_of(found).min(REACH), query.size());
         if size > 0 && total > 0 && query.from() >= total {
             query.page = Some(total.div_ceil(size));
-            result = state.es.search_index(&[DETECTIONS_INDEX], body(&query)?).await;
+            result = state.es.search_index(&[DETECTIONS_INDEX], body(&query, session)?).await;
         }
     }
     let shape = |label: &str, result: &Value| {
@@ -210,26 +218,26 @@ mod tests {
 
     #[test]
     fn filters_are_shaped_and_bounded() {
-        let q = DetectionsQuery { session_id: Some("fabc0123".into()), level: Some("high".into()), size: Some(5000), ..Default::default() };
-        let b = body(&q).unwrap();
+        let q = DetectionsQuery { level: Some("high".into()), size: Some(5000), ..Default::default() };
+        let b = body(&q, Some(json!({"term": {"session.id": "fabc0123"}}))).unwrap();
         assert_eq!(b["size"], 500);
         let filters = b["query"]["bool"]["filter"].as_array().unwrap();
         assert!(filters.iter().any(|f| f["term"]["session.id"] == "fabc0123"));
         assert!(filters.iter().any(|f| f["term"]["rule.level"] == "high"));
         assert_eq!(b["query"]["bool"]["must_not"], json!([{"exists": {"field": "detection.withdrawn_at"}}]));
-        assert!(body(&DetectionsQuery { session_id: Some("x\" OR *".into()), ..Default::default() }).is_err());
-        assert!(body(&DetectionsQuery { range: Some("1y".into()), ..Default::default() }).is_err());
-        assert!(body(&DetectionsQuery { level: Some("severe".into()), ..Default::default() }).is_err());
+        assert!(id_param("session_id", &Some("x\" OR *".into())).is_err());
+        assert!(body(&DetectionsQuery { range: Some("1y".into()), ..Default::default() }, None).is_err());
+        assert!(body(&DetectionsQuery { level: Some("severe".into()), ..Default::default() }, None).is_err());
     }
 
     #[test]
     fn pages_start_where_the_last_one_ended_and_stay_in_reach() {
         let page = |page, size| DetectionsQuery { page: Some(page), size: Some(size), ..Default::default() };
-        let first = body(&DetectionsQuery::default()).unwrap();
+        let first = body(&DetectionsQuery::default(), None).unwrap();
         assert_eq!((first["from"].clone(), first["size"].clone()), (json!(0), json!(100)));
-        assert_eq!(body(&page(3, 50)).unwrap()["from"], 100);
-        assert_eq!(body(&page(u64::MAX, 50)).unwrap()["from"], REACH - 50);
-        let sort = body(&page(1, 50)).unwrap()["sort"].clone();
+        assert_eq!(body(&page(3, 50), None).unwrap()["from"], 100);
+        assert_eq!(body(&page(u64::MAX, 50), None).unwrap()["from"], REACH - 50);
+        let sort = body(&page(1, 50), None).unwrap()["sort"].clone();
         assert_eq!(sort.as_array().unwrap().len(), 3, "hits of one instant need a fixed order: {sort}");
     }
 

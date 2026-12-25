@@ -76,6 +76,7 @@ async fn elasticsearch(Shared(store): Shared<Arc<Store>>, request: Request) -> a
     } else {
         json!({"_shards": {"failed": 0}, "hits": {"total": {"value": 3}, "hits": [{"_id": "e1", "_index": "honeypot-v2-x", "_source": {"@timestamp": "2026-12-24T09:00:00Z", "event": {"sensor": "cowrie"}}}]},
             "aggregations": {"sensors": {"buckets": [{"key": "cowrie"}]}, "sources": {"buckets": [{"key": "192.0.2.7"}]}, "commands": {"doc_count": 0},
+                "before": {"events": {"hits": {"hits": [{"_id": "e1", "_index": "honeypot-v2-x", "_source": {"@timestamp": "2026-12-24T09:00:00Z", "event": {"sensor": "cowrie"}}}]}}},
                 "events": {"hits": {"hits": [{"_id": "e1", "_index": "honeypot-v2-x", "_source": {"@timestamp": "2026-12-24T09:00:00Z", "event": {"sensor": "cowrie"}}}]}}}})
     })
     .into_response()
@@ -140,7 +141,9 @@ async fn a_write_adds_the_references_and_nothing_else() {
         assert_eq!(old["Refs"]["sources"], json!(["192.0.2.7"]), "the analysis still knows the address");
         assert!(old["Refs"]["missing"].to_string().contains("no longer stored"));
         assert!(alerts[&key(GONE)].0["Refs"]["missing"].to_string().contains("The analysis is no longer stored."));
-        assert_eq!(alerts[&format!("yara:{FILE}")].0["Refs"]["events"][0]["id"], "e1");
+        let file = &alerts[&format!("yara:{FILE}")].0["Refs"];
+        assert_eq!(file["events"][0]["id"], "e1");
+        assert_eq!(file["made_by"], json!({"what": "alert", "at": "2026-12-01T00:00:00.000Z"}), "the deliveries before the alert come first");
     }
     store.writes.lock().unwrap().clear();
     assert_eq!(walked(&state, true).await, json!({"unknown": {"left as it is": 1}}), "a second walk finds nothing left");

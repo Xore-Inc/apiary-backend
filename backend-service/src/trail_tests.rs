@@ -90,8 +90,14 @@ async fn elasticsearch(Shared(store): Shared<Arc<Store>>, request: Request) -> a
     };
     let addresses = store.addresses.lock().unwrap().clone();
     let addresses: Vec<Value> = if addresses.is_empty() { vec![json!({"key": IP})] } else { addresses.iter().map(|ip| json!({"key": ip})).collect() };
+    let flows = json!({"buckets": [{"key": FLOW, "doc_count": 1}]});
+    let first = json!({"value_as_string": "2026-12-20T00:00:00.000Z"});
+    let last = json!({"value_as_string": "2026-12-24T14:50:00.000Z"});
+    let events = json!({"hits": {"hits": [hit]}});
     Json(json!({"_shards": {"failed": 0}, "hits": {"total": {"value": 1, "relation": "eq"}, "hits": [hit]}, "aggregations": {
-        "sensors": {"buckets": [{"key": "cowrie"}]}, "sources": {"buckets": addresses}, "sessions": {"ids": {"buckets": [{"key": SESSION}]}}, "flows": {"buckets": [{"key": FLOW}]},
+        "own": {"doc_count": 1, "first": first, "last": last, "sensors": {"buckets": [{"key": "cowrie"}]}, "ips": {"buckets": addresses}, "flows": flows},
+        "before": {"events": events, "sensors": {"buckets": [{"key": "cowrie"}]}, "sources": {"buckets": addresses}, "sessions": {"ids": {"buckets": [{"key": SESSION}]}}},
+        "sensors": {"buckets": [{"key": "cowrie"}]}, "sources": {"buckets": addresses}, "sessions": {"ids": {"buckets": [{"key": SESSION}]}}, 
         "commands": {"doc_count": 1, "events": {"hits": {"hits": [hit]}}},
         "first": {"value_as_string": "2026-12-20T00:00:00.000Z"}, "last": {"value_as_string": "2026-12-24T14:50:00.000Z"}}}))
     .into_response()
@@ -235,7 +241,7 @@ async fn a_campaign_shows_the_events_of_its_own_time() {
     followed(&state, RecordKind::Campaign).await.unwrap();
     let body = search_with(&store, "honeypot-v2-", "192.0.2.0/24");
     let filter = body["query"]["bool"]["filter"].as_array().unwrap();
-    assert!(filter.contains(&json!({"range": {"@timestamp": {"gte": "2026-12-20T00:00:00Z", "lte": "2026-12-24T14:50:00Z"}}})), "{filter:?}");
+    assert!(filter.contains(&json!({"range": {"@timestamp": {"gte": "2026-12-20T00:00:00+00:00", "lte": "2026-12-24T14:50:00+00:00"}}})), "{filter:?}");
     followed(&state, RecordKind::Source).await.unwrap();
     assert_eq!(search_with(&store, "honeypot-v2-", &json!({"source.ip": IP}).to_string())["query"]["bool"]["filter"], json!([{"term": {"source.ip": IP}}]), "an address has no end");
 }
@@ -262,7 +268,8 @@ async fn an_event_is_led_back_through_its_session() {
     }
     assert_eq!(body["found_by"]["alerts"]["rows"][0]["through"], "", "the stand-in names no query");
     assert_eq!(through(&json!({"matched_queries": [THROUGH_SESSION]})), THROUGH_SESSION);
-    assert_eq!(through(&json!({"matched_queries": ["event", THROUGH_SESSION]})), "", "it names the event itself");
+    assert_eq!(through(&json!({"matched_queries": [ITSELF, THROUGH_SESSION]})), "", "it names the event itself");
+    assert_eq!(through(&json!({"matched_queries": [THROUGH_FILE, THROUGH_SESSION]})), THROUGH_SESSION);
 }
 
 /// The same two ports meet again on the same day: two sessions, one flow.
@@ -271,15 +278,15 @@ async fn a_session_has_the_rule_matches_of_its_own_time() {
     let (state, store) = setup().await;
     followed(&state, RecordKind::Session).await.unwrap();
     let body = search_with(&store, "apiary-detections-v1", FLOW);
-    assert!(body.to_string().contains(r#""gte":"2026-12-20T00:00:00.000Z||-1m","lte":"2026-12-24T14:50:00.000Z||+1m""#), "{body}");
+    assert!(body.to_string().contains(r#""gte":"2026-12-20T00:00:00.000Z||-60s","lte":"2026-12-24T14:50:00.000Z||+60s""#), "{body}");
 }
 
 /// Mailoney starts counting again after a restart.
 #[tokio::test]
 async fn a_number_used_again_is_not_taken_for_one_session() {
     let mail = json!({"event": {"sensor": "mailoney"}, "source": {"ip": IP}, "session": {"id": FLOW}, "honeypot": {"session": "4722"}});
-    assert_eq!(findings::session_of(&mail), FLOW);
-    let record = with_event_details(Finding::new(RecordKind::Event, "e1").session("4722"), [json!({"_id": "e1", "_source": mail})].iter());
+    assert_eq!(session_scope::session_of(&mail), FLOW);
+    let record = with_event_details(Finding::new(RecordKind::MlAnomaly, "e1").session("4722"), [json!({"_id": "e1", "_source": mail})].iter());
     assert_eq!(record.refs.sessions, [FLOW], "an event leads to its own connection");
 
     let (state, store) = setup().await;
@@ -287,8 +294,17 @@ async fn a_number_used_again_is_not_taken_for_one_session() {
     let body = followed(&state, RecordKind::Session).await.unwrap();
     assert_eq!((&body["title"], &body["events"]["count_of"]), (&json!("Several sessions with one id"), &json!("events with this id")));
     assert!(body["reason"].as_str().unwrap().contains("several connections"));
-    let detections = search_with(&store, "apiary-detections-v1", SESSION);
-    assert!(!detections.to_string().contains(FLOW), "the flows are of different attackers: {detections}");
+    assert_eq!(body["sessions"][0]["id"], FLOW, "each connection has its own link");
+    let detections = search_with(&store, "apiary-detections-v1", THROUGH_ONE);
+    assert!(detections.to_string().contains(&json!({"terms": {"session.id": [SESSION]}}).to_string()), "{detections}");
+}
+
+#[test]
+fn an_attacker_with_many_addresses_says_how_many() {
+    let ips: Vec<String> = (1..=25).map(|n| format!("198.51.100.{n}")).collect();
+    let record = attacker("entity-1", &json!({"ips": ips, "sensors": ["cowrie"]}));
+    assert_eq!((record.refs.sources.len(), &record.list_counts()["sources"]), (20, &json!({"count": 25, "more": true})));
+    assert_eq!(record.list_counts()["sensors"], json!({"count": 1, "more": false}));
 }
 
 /// The files of an attacker are not what its events are about.
@@ -322,7 +338,7 @@ async fn a_read_is_bounded() {
         store.searches.lock().unwrap().clear();
         followed(&state, kind).await.unwrap();
         let searches = store.searches.lock().unwrap();
-        assert!(searches.len() <= 10, "{} makes {} searches", kind.name(), searches.len());
+        assert!(searches.len() <= 14, "{} makes {} searches", kind.name(), searches.len());
         assert!(searches.iter().all(|(_, body)| body["size"].as_u64().is_some_and(|size| size <= 25)), "{}", kind.name());
     }
 }
@@ -342,4 +358,180 @@ async fn an_unknown_record_is_not_an_empty_trail() {
     assert_eq!(asked(&state, "nothing", "x").await.unwrap_err().0, StatusCode::NOT_FOUND);
     assert_eq!(asked(&state, "source", "not-an-address").await.unwrap_err().0, StatusCode::BAD_REQUEST);
     assert_eq!(asked(&state, "file", "../x").await.unwrap_err().0, StatusCode::BAD_REQUEST);
+}
+
+/// The following tests ask a stand-in that evaluates the queries, with events
+/// as the sensors write them.
+mod against_stored_events {
+    use super::*;
+    use crate::test_store::{serve, Doc};
+
+    const FLOW: &str = "faaaaaaaaaaaaaaaaaaaaaaaa";
+    const EARLY: &str = "aaaa00000001";
+    const LATE: &str = "bbbb00000002";
+
+    fn event(index: &'static str, id: &'static str, sensor: &str, at: &str, more: Value) -> Doc {
+        let mut source = json!({"@timestamp": at, "event": {"sensor": sensor}, "source": {"ip": IP}});
+        source.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        (index, id, source)
+    }
+    fn alert(key: &'static str, refs: Value) -> Doc {
+        ("dashboard-alert-state-v1", key, json!({"Key": key, "Title": key, "Severity": "high", "LastSeen": "2026-12-24T12:00:00Z", "Refs": refs}))
+    }
+    fn analysis(id: &'static str, more: Value) -> Doc {
+        let mut source = json!({"@timestamp": "2026-12-24T12:00:00Z", "analysis_id": id, "doc_type": "session", "summary": id, "severity": "high"});
+        source.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        ("llm-analysis", id, source)
+    }
+    fn matched(id: &'static str, of: &str, at: &str) -> Doc {
+        ("apiary-detections-v1", id, json!({"@timestamp": at, "rule": {"id": "r", "title": id, "level": "high"}, "event": {"id": of, "index": "honeypot-v2-2026.12.24"}, "session": {"id": FLOW}, "source": {"ip": IP}}))
+    }
+    async fn over(docs: Vec<Doc>) -> AppState {
+        crate::caller_limits_router_tests::state(&serve(docs).await)
+    }
+    /// `[id, through]` of the findings of one part, by id.
+    fn found(body: &Value, part: &str) -> Vec<(String, String)> {
+        let text = |value: &Value| value.as_str().unwrap().to_string();
+        let mut rows: Vec<_> = body["found_by"][part]["rows"].as_array().unwrap_or_else(|| panic!("no {part}: {body}")).iter().map(|row| (text(&row["id"]), text(&row["through"]))).collect();
+        rows.sort();
+        rows
+    }
+    fn pairs(rows: &[(&str, &str)]) -> Vec<(String, String)> {
+        rows.iter().map(|(id, through)| (id.to_string(), through.to_string())).collect()
+    }
+
+    /// Two Cowrie sessions of one address over the same ports, 70 minutes apart,
+    /// each with its network records, alert, analysis and rule match.
+    fn two_sessions_one_flow() -> Vec<Doc> {
+        let cowrie = |id, session: &str, at: &str| event("honeypot-v2-2026.12.24", id, "cowrie", at, json!({"session": {"id": FLOW}, "honeypot": {"session": session}}));
+        let wire = |id, at: &str| event("zeek-v1-2026.12.24", id, "zeek", at, json!({"session": {"id": FLOW}}));
+        vec![
+            cowrie("a1", EARLY, "2026-12-24T10:00:00.000Z"), cowrie("a2", EARLY, "2026-12-24T10:00:20.000Z"), wire("za", "2026-12-24T10:00:21.000Z"),
+            cowrie("b1", LATE, "2026-12-24T11:10:00.000Z"), wire("zb", "2026-12-24T11:10:01.000Z"),
+            alert("llm-analysis:flagged:one", json!({"sessions": [EARLY], "events": [{"id": "a1"}]})), alert("llm-analysis:flagged:two", json!({"sessions": [LATE]})),
+            analysis("one", json!({"session_id": EARLY})), analysis("two", json!({"session_id": LATE})),
+            matched("match-a", "za", "2026-12-24T10:00:21.000Z"), matched("match-b", "zb", "2026-12-24T11:10:01.000Z"),
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_flow_with_several_sessions_is_not_one_connection() {
+        let state = over(two_sessions_one_flow()).await;
+        let body = asked(&state, "session", FLOW).await.unwrap();
+        assert_eq!((&body["title"], &body["events"]["count"], &body["events"]["count_of"]), (&json!("Several sessions with one id"), &json!(5), &json!("events with this id")));
+        assert_eq!(body["sessions"].as_array().unwrap().iter().map(|session| (session["href"].as_str().unwrap(), session["events"].as_u64().unwrap())).collect::<Vec<_>>(), [("/sessions/bbbb00000002", 1), ("/sessions/aaaa00000001", 2)]);
+        assert_eq!(body["counts"]["sessions"], json!({"count": 2, "more": false}));
+        assert_eq!(found(&body, "alerts"), pairs(&[("llm-analysis:flagged:one", THROUGH_ONE), ("llm-analysis:flagged:two", THROUGH_ONE)]));
+        assert_eq!(found(&body, "analyses"), pairs(&[("one", THROUGH_ONE), ("two", THROUGH_ONE)]));
+    }
+
+    #[tokio::test]
+    async fn one_of_two_sessions_on_a_flow_has_its_own_events_and_findings() {
+        let state = over(two_sessions_one_flow()).await;
+        let body = asked(&state, "session", EARLY).await.unwrap();
+        assert_eq!((&body["title"], &body["events"]["count"]), (&json!("A recorded session"), &json!(3)), "as its page");
+        assert_eq!(found(&body, "alerts"), pairs(&[("llm-analysis:flagged:one", "")]));
+        assert_eq!(found(&body, "detections"), pairs(&[("match-a", "")]));
+    }
+
+    /// From a rule match or a network event, which know only the flow, to the
+    /// session of their time, its alert and its analysis.
+    #[tokio::test]
+    async fn a_network_event_leads_to_the_session_of_its_time() {
+        let state = over(two_sessions_one_flow()).await;
+        let body = asked(&state, "event", "zb").await.unwrap();
+        assert_eq!(body["sessions"], json!([{"id": LATE, "href": format!("/sessions/{LATE}")}]));
+        assert_eq!(found(&body, "alerts"), pairs(&[("llm-analysis:flagged:two", THROUGH_SESSION)]));
+        assert_eq!(found(&body, "analyses"), pairs(&[("two", THROUGH_SESSION)]));
+        assert_eq!(found(&body, "detections"), pairs(&[("match-b", "")]));
+        let body = asked(&state, "detection", "match-a").await.unwrap();
+        assert_eq!(body["sessions"], json!([{"id": EARLY, "href": format!("/sessions/{EARLY}")}]));
+    }
+
+    #[tokio::test]
+    async fn an_event_shows_the_rule_matches_of_its_session() {
+        let state = over(two_sessions_one_flow()).await;
+        assert_eq!(found(&asked(&state, "event", "a1").await.unwrap(), "detections"), pairs(&[("match-a", THROUGH_SESSION)]));
+    }
+
+    /// The flow's id leads to the one session on it.
+    #[tokio::test]
+    async fn a_session_opened_by_its_flow_has_its_alert_and_analysis() {
+        let mut docs = two_sessions_one_flow();
+        docs.retain(|(_, id, _)| !matches!(*id, "b1" | "zb" | "match-b"));
+        let state = over(docs).await;
+        let body = asked(&state, "session", FLOW).await.unwrap();
+        assert_eq!((&body["title"], &body["sessions"][0]["id"]), (&json!("A recorded session"), &json!(EARLY)));
+        assert_eq!(found(&body, "alerts"), pairs(&[("llm-analysis:flagged:one", "")]));
+        assert_eq!(found(&body, "analyses"), pairs(&[("one", "")]));
+        assert_eq!(found(&body, "detections"), pairs(&[("match-a", "")]));
+    }
+
+    #[tokio::test]
+    async fn a_session_only_the_network_saw_can_be_opened() {
+        let docs = vec![event("zeek-v1-2026.12.24", "z1", "zeek", "2026-12-24T10:00:00.000Z", json!({"session": {"id": FLOW}})), matched("match", "z1", "2026-12-24T10:00:00.000Z")];
+        let state = over(docs).await;
+        let detection = asked(&state, "detection", "match").await.unwrap();
+        assert_eq!(detection["sessions"][0]["id"], FLOW);
+        let session = asked(&state, "session", FLOW).await.unwrap();
+        assert_eq!((&session["events"]["count"], &session["sensors"][0]["name"]), (&json!(1), &json!("zeek")));
+        assert_eq!(found(&session, "detections"), pairs(&[("match", "")]));
+    }
+
+    /// The oldest of 15 deliveries by Dionaea, which names the file by its MD5.
+    #[tokio::test]
+    async fn a_delivery_leads_to_its_file_and_the_files_alert() {
+        let delivery = |id, day: u32| event("honeypot-v2-2026.12.24", id, "dionaea", &format!("2026-12-{day:02}T10:00:00.000Z"), json!({"honeypot": {"canonical_shasum": MD5}}));
+        let mut docs: Vec<Doc> = ["d01", "d02", "d03", "d04", "d05", "d06", "d07", "d08", "d09", "d10", "d11", "d12", "d13", "d14", "d15"].into_iter().zip(1..).map(|(id, day)| delivery(id, day)).collect();
+        docs.push(("dashboard-payload-inventory-v1", FILE, json!({"sha256": FILE, "md5": MD5})));
+        docs.push(alert("yara:one", json!({"files": [{"sha256": FILE, "md5": MD5}], "events": [{"id": "d15"}]})));
+        docs.push(analysis("of-the-file", json!({"doc_type": "payload", "payload_sha256": FILE})));
+        let state = over(docs).await;
+        let file = json!([{"sha256": FILE, "md5": MD5, "href": format!("/payloads/{FILE}")}]);
+        let oldest = asked(&state, "event", "d01").await.unwrap();
+        assert_eq!(oldest["files"], file);
+        assert_eq!(found(&oldest, "alerts"), pairs(&[("yara:one", THROUGH_FILE)]));
+        assert_eq!(found(&oldest, "analyses"), pairs(&[("of-the-file", THROUGH_FILE)]));
+        assert_eq!(found(&asked(&state, "event", "d15").await.unwrap(), "alerts"), pairs(&[("yara:one", "")]));
+
+        let by_md5 = asked(&state, "file", MD5).await.unwrap();
+        assert_eq!((&by_md5["files"], &by_md5["events"]["count"]), (&file, &json!(15)));
+        assert!(!by_md5["missing"].as_array().unwrap().iter().any(|missing| missing["what"] == "files"), "{}", by_md5["missing"]);
+        assert_eq!(by_md5["events"]["rows"][0]["note"], "first delivery");
+    }
+
+    #[tokio::test]
+    async fn a_file_the_inventory_does_not_know_says_so() {
+        let state = over(vec![event("honeypot-v2-2026.12.24", "d1", "dionaea", "2026-12-24T10:00:00.000Z", json!({"honeypot": {"canonical_shasum": MD5}}))]).await;
+        let body = asked(&state, "event", "d1").await.unwrap();
+        assert!(body["missing"].as_array().unwrap().contains(&json!({"what": "files", "why": NO_SHA256})), "{}", body["missing"]);
+    }
+
+    /// The campaign counts the sensors' events. The network sensors saw more.
+    #[tokio::test]
+    async fn a_campaign_shows_the_events_it_counted() {
+        let mut docs = vec![
+            ("campaigns-v1", "192.0.2.0/24", json!({"cidr": "192.0.2.0/24", "score": 71, "explanation": "x", "events": 2, "unique_ips": 1, "first": "2026-12-24T10:00:00.000Z", "last": "2026-12-24T11:00:00.000Z", "sensors": ["multipot"]})),
+            event("honeypot-v2-2026.12.24", "m1", "multipot", "2026-12-24T10:00:00.000Z", json!({})),
+            event("honeypot-v2-2026.12.24", "m2", "multipot", "2026-12-24T11:00:00.000Z", json!({})),
+        ];
+        for id in ["z01", "z02", "z03", "z04", "z05", "z06", "z07", "z08", "z09", "z10", "z11"] {
+            docs.push(event("zeek-v1-2026.12.24", id, "zeek", "2026-12-24T10:30:00.000Z", json!({})));
+        }
+        docs.push(alert("campaign:192.0.2.0/24", json!({"networks": ["192.0.2.0/24"]})));
+        let state = over(docs).await;
+        let body = asked(&state, "campaign", "192.0.2.0/24").await.unwrap();
+        assert_eq!(body["events"]["rows"].as_array().unwrap().iter().map(|row| row["id"].as_str().unwrap()).collect::<Vec<_>>(), ["m1", "m2"]);
+        assert_eq!(body["events"]["count"], 2);
+        // An address of the campaign leads to its alert.
+        assert_eq!(found(&asked(&state, "source", IP).await.unwrap(), "alerts"), pairs(&[("campaign:192.0.2.0/24", THROUGH_NETWORK)]));
+    }
+
+    #[tokio::test]
+    async fn a_number_without_a_connection_id_says_what_it_can_mean() {
+        let mail = event("honeypot-v2-2026.12.24", "m1", "mailoney", "2026-12-24T10:00:00.000Z", json!({"session": {"id": "22"}, "honeypot": {"session_id": "22"}}));
+        let state = over(vec![mail]).await;
+        let body = asked(&state, "session", "22").await.unwrap();
+        assert!(body["reason"].as_str().unwrap().contains("starts counting again after a restart"), "{}", body["reason"]);
+    }
 }
