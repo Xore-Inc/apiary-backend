@@ -227,9 +227,9 @@ fn a_session_without_events_keeps_the_sensor_of_its_analysis() {
 #[test]
 fn a_file_with_a_session_is_not_said_to_have_none() {
     let mut answer = deliveries();
-    answer["aggregations"]["sessions"]["ids"]["buckets"] = json!([{"key": "0123456789ab"}]);
+    answer["aggregations"]["sessions"]["ids"]["buckets"] = json!([{"key": "aaaaaaaaaaaa"}]);
     let finding = with_delivery(llm_flagged(&json!({"analysis_id": ANALYSIS, "payload_sha256": SHA})), &names(&[SHA]), &answer);
-    assert_eq!(finding.refs.sessions, ["0123456789ab"]);
+    assert_eq!(finding.refs.sessions, ["aaaaaaaaaaaa"]);
     assert!(!finding.refs.missing.iter().any(|missing| missing.what == "sessions"), "{:?}", finding.refs.missing);
 }
 
