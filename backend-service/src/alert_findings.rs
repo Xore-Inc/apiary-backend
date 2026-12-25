@@ -769,7 +769,7 @@ pub fn delivery_lag(seconds: u64, sampled: usize, limit: Duration) -> Finding {
 
 /// An alert written before references were stored, as far as its key says what
 /// it is about.
-fn from_key(kind: AlertKind, subject: &str, message: &str, link: &str) -> Finding {
+pub fn from_key(kind: AlertKind, subject: &str, message: &str, link: &str) -> Finding {
     let mut finding = Finding::new(kind, subject).says(kind.spec().label, message).link(if crate::finding::names_one_thing(link) { link } else { "" });
     finding = match kind {
         AlertKind::Yara => finding.file(subject, "").record("yara", subject),
@@ -802,6 +802,17 @@ fn from_key(kind: AlertKind, subject: &str, message: &str, link: &str) -> Findin
     finding
 }
 
+/// The finding of an old alert whose analysis is not stored any more.
+pub fn analysis_gone(kind: AlertKind, subject: &str, message: &str, link: &str) -> Finding {
+    let mut finding = from_key(kind, subject, message, link);
+    finding.refs.records.clear();
+    finding.link.clear();
+    for part in kind.spec().needs {
+        finding = finding.missing_unless_set(*part, "The analysis is no longer stored.");
+    }
+    finding
+}
+
 /// The finding of an old alert: read again from its analysis where the key
 /// names one that is still stored, otherwise from the key alone. `raised` is
 /// when the alert was first seen, soon after its record was written.
@@ -829,13 +840,7 @@ pub async fn of_old_alert(state: &AppState, key: &str, message: &str, link: &str
         }
     };
     let Some(source) = found["hits"]["hits"][0].get("_source") else {
-        let mut finding = from_key(kind, subject, message, link);
-        finding.refs.records.clear();
-        finding.link.clear();
-        for part in kind.spec().needs {
-            finding = finding.missing_unless_set(*part, "The analysis is no longer stored.");
-        }
-        return Some(finding);
+        return Some(analysis_gone(kind, subject, message, link));
     };
     let finding = llm_flagged(source);
     Some(match look_up(state, finding.clone()).await {

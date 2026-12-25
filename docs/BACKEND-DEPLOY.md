@@ -42,6 +42,43 @@ by digest in git. There is no local build.
    - For worker changes, query the index the changed loop writes, on
      documents indexed after the deploy.
 
+## Once: references for old alerts
+
+The worker loop `refs-backfill` gives the alerts from before APIARY#5328 their
+events, sensor, session, address and file. It is in no stack by default and
+walks the alerts once at each start of the worker.
+
+1. Add `refs-backfill` to `WORKER_LOOPS` of `worker` in
+   `stacks/backend-workers/stack.yml` and deploy. It only counts: the log line
+   `refs-backfill ended` has `write=false` and what it would do.
+2. Set `ALERT_REFS_WRITE: "1"` beside it and deploy again. Now it writes to
+   `dashboard-alert-state-v1` and leaves an audit line with the counts. If it
+   stops in the middle, the next start goes on from there.
+3. Take both out again when the log says `refs-backfill ended` with
+   `result="success"`.
+
+It rests 2 seconds after every 200 alerts. `ALERT_REFS_PAUSE_SECONDS` (whole
+seconds) changes that; with a value it can't read the job doesn't start and
+says so. Every 5,000 alerts the log line `refs-backfill goes on` has the counts
+and `look_up_ms`, how long a look-up takes now. The time it needs is about the
+number of `events looked up` from step 1 times that, plus the rests.
+
+It ends by itself, so that it doesn't get in the way of the others:
+
+- when 5 look-ups in a row fail (rejected, partly read, or no answer within
+  5 seconds), or another request 5 times in a row; it rests after each failure;
+- when the last 100 look-ups took on average three times as long as the first
+  300, and at least 200 ms.
+
+The log then has `refs-backfill ended early` with the reason, and `refs-backfill
+ended` with `result="error"` and the counts. The worker and its other loops go
+on, and the job stays ended until the worker starts the next time. Start it
+again when Elasticsearch is quiet: restart the worker service, or deploy with a
+longer pause. A dry run starts from the beginning, a writing one goes on.
+
+The way back is `WAY_BACK` in `backend-service/src/alert_refs.rs`, sent as
+`POST dashboard-alert-state-v1/_update_by_query?conflicts=proceed&refresh=true`.
+
 ## Rollback
 
 The way back is the previous image digest.

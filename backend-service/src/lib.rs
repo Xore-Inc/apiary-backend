@@ -35,6 +35,7 @@ use std::sync::Arc;
 pub mod aggregates;
 pub mod alert_detail;
 pub mod alert_findings;
+pub mod alert_refs;
 pub mod analysis_runs;
 pub mod attackers_page;
 pub mod artifacts;
