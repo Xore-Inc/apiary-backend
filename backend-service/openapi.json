@@ -4944,7 +4944,7 @@
             }
           },
           {
-            "description": "Only detections of this session.",
+            "description": "Only detections of this session: on its flows and in its time.",
             "in": "query",
             "name": "session_id",
             "required": false,
@@ -15430,7 +15430,7 @@
         "operationId": "get_api_v1_sessions__id_",
         "parameters": [
           {
-            "description": "Session id.",
+            "description": "The sensor's own session id, or the flow id (`session.id`) of a record.",
             "in": "path",
             "name": "id",
             "required": true,
@@ -15446,7 +15446,7 @@
                 "schema": {}
               }
             },
-            "description": "Success."
+            "description": "The session: its own events, and the network sensors' records of its flows from a minute before its first event to a minute after its last (#41). `several`: the id stands for several sessions (a flow that came back, a number a sensor gave twice), the page adds them up and `other_sessions` lists them; otherwise `other_sessions` {label, count, more, rows: [{id, href, sensor, ip, first, last, events}], other_events} are the other sessions on the same flows. `note`: a sentence to show at the top, or empty."
           },
           "400": {
             "content": {
