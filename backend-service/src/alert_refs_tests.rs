@@ -56,7 +56,7 @@ async fn elasticsearch(Shared(store): Shared<Arc<Store>>, request: Request) -> a
     let analysis = |id: &str, at: &str| json!({"_id": id, "_source": {"@timestamp": at, "analysis_id": id, "doc_type": "session", "session_id": "0123456789ab", "src_ip": "192.0.2.7",
         "summary": "The session downloads a program.", "intent": "payload-deployment", "severity": "high", "model_severity": "high", "model": "m"}});
     Json(if path.starts_with("/dashboard-alert-state-v1/") {
-        assert!(body["query"].to_string().contains(r#""must_not":[{"exists":{"field":"RefsVersion"}}]"#) && body["query"].to_string().contains(r#"{"term":{"LookedUpFor":""}}"#));
+        assert!(body["query"].to_string().contains(r#""must_not":[{"exists":{"field":"RefsVersion"}}]"#) && body["query"].to_string().contains(r#"[{"term":{"LookedUpFor":""}},{"range":{"LastSeen":{"lt":"now-1h"}}}]"#));
         let after = body["search_after"][1].as_str().unwrap_or("").to_string();
         let rows = alerts.iter().filter(|(key, (doc, _))| (doc["RefsVersion"].is_null() || doc["LookedUpFor"] == "") && **key > after);
         // Two a page, so that the walk has to turn it.

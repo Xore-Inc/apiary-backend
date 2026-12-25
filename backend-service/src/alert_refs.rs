@@ -8,7 +8,7 @@
 //! `FirstSeen`, `LastSeen` nor `LastNotified`, nor the message that was sent.
 //! `RefsVersion` is the bookmark: a second walk finds only what the first left.
 //! It also takes the alerts whose events the worker never came to look up
-//! (`LookedUpFor` is empty): their condition may be over by now.
+//! (`LookedUpFor` is empty) and no longer sees.
 //!
 //! The way back: the only old value that is replaced is `Link`, and the walk
 //! keeps it in `LinkBefore`. `WAY_BACK` as an `_update_by_query` of
@@ -35,6 +35,10 @@ const BATCH: usize = 200;
 /// The rest between two batches: the walk has time, the searches of the
 /// dashboard don't.
 const PAUSE: Duration = Duration::from_secs(2);
+
+/// The worker sees an alert again on every pass while its condition lasts, and
+/// looks it up itself then.
+const LEFT: &str = "now-1h";
 
 /// How many alerts of each kind came to which end.
 type Counts = BTreeMap<&'static str, BTreeMap<&'static str, u64>>;
@@ -67,7 +71,7 @@ pub async fn refs_backfill(state: AppState) {
 fn page_body(after: Option<&Value>) -> Value {
     let mut body = json!({
         "size": BATCH,
-        "query": {"bool": {"should": [{"bool": {"must_not": [{"exists": {"field": "RefsVersion"}}]}}, {"term": {"LookedUpFor": ""}}], "minimum_should_match": 1}},
+        "query": {"bool": {"should": [{"bool": {"must_not": [{"exists": {"field": "RefsVersion"}}]}}, {"bool": {"filter": [{"term": {"LookedUpFor": ""}}, {"range": {"LastSeen": {"lt": LEFT}}}]}}], "minimum_should_match": 1}},
         "sort": [{"FirstSeen": {"order": "desc", "unmapped_type": "date"}}, {"Key": {"order": "asc", "unmapped_type": "keyword"}}],
     });
     if let Some(after) = after {
