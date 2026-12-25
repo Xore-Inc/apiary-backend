@@ -121,7 +121,7 @@ fn findings() -> Vec<Value> {
     };
     vec![
         record("llm-analysis", "session-analysis", json!({"analysis_id": "analysis", "doc_type": "session", "session_id": "s-login", "src_ip": "192.0.2.7", "severity": "high",
-            "summary": format!("marigold fetches {url}"), "intent": "payload-deployment", "event_ids": ["firing", "login"], "iocs": [url]})),
+            "summary": format!("marigold sets the password to typed-word and fetches {url}"), "intent": "payload-deployment", "event_ids": ["firing", "login"], "iocs": [url]})),
         record("apiary-detections-v1", "detection", json!({"rule": {"id": "rule", "title": format!("marigold {url}"), "description": format!("marigold {VEILED}.{ZONE}"), "level": "high"},
             "event": {"id": "firing", "index": "honeypot-v2-2026.12.01", "sensor": "canarytokens"}, "source": {"ip": "192.0.2.7"}})),
         record("agent-intrusion-campaigns", "agent", json!({"start": "2026-12-01T10:00:00.000Z", "end": "2026-12-01T10:00:00.000Z", "severity": "high", "matched_categories": ["marigold"],
@@ -642,6 +642,40 @@ async fn a_finding_tells_a_viewer_no_more_than_its_event_does() {
     let (_, seen) = walk.get("viewer", "/api/v1/trail/event/firing").await;
     let seen: Value = serde_json::from_str(&seen).unwrap();
     assert_eq!((&seen["events"]["rows"][0]["id"], &seen["reason"]), (&json!("firing"), &json!(crate::credential_view::FIRING_TEXT)));
+}
+
+/// A finding quotes other records: the text of an analysis, the line of an
+/// event. A viewer reads each of them here as in the record itself, no more.
+/// That includes a password typed as a command, which is not masked anywhere
+/// (see `credential_view`).
+#[tokio::test]
+async fn a_finding_quotes_a_record_as_a_viewer_reads_it_there() {
+    let walk = Walk::new().await;
+    let read = |address: &'static str| {
+        let walk = &walk;
+        async move {
+            let (status, text) = walk.get("viewer", address).await;
+            assert_eq!(status, StatusCode::OK, "{address}: {text}");
+            serde_json::from_str::<Value>(&text).unwrap()
+        }
+    };
+    let stored = read("/api/v1/store/llm-analysis/session-analysis").await;
+    let summary = stored["summary"].as_str().unwrap_or_else(|| panic!("{stored}"));
+    assert!(summary.contains("typed-word") && names_a_token(summary).is_none(), "{summary}");
+    assert_eq!(read("/api/v1/trail/llm-analysis/analysis").await["reason"], summary);
+    let event = read("/api/v1/trail/event/login").await;
+    assert_eq!(event["found_by"]["analyses"]["rows"][0]["title"], summary);
+
+    let list = read("/api/v1/events").await;
+    let rows = list["rows"].as_array().unwrap();
+    assert!(rows.len() > 5, "{list}");
+    for row in rows {
+        let id = row["id"].as_str().unwrap();
+        let (_, text) = walk.get("viewer", &format!("/api/v1/trail/event/{id}")).await;
+        let trail: Value = serde_json::from_str(&text).unwrap();
+        let here = &trail["events"]["rows"][0];
+        assert_eq!((&here["id"], &here["detail"], &here["record"]), (&row["id"], &row["detail"], &row["record"]), "{id}");
+    }
 }
 
 /// A sensor's lists, side by side: an administrator gets every one, a viewer's

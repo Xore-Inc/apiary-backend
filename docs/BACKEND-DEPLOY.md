@@ -42,6 +42,23 @@ by digest in git. There is no local build.
    - For worker changes, query the index the changed loop writes, on
      documents indexed after the deploy.
 
+## Once: references for old alerts
+
+The worker loop `refs-backfill` gives the alerts from before APIARY#5328 their
+events, sensor, session, address and file. It is in no stack by default and
+walks the alerts once at each start of the worker.
+
+1. Add `refs-backfill` to `WORKER_LOOPS` of `worker` in
+   `stacks/backend-workers/stack.yml` and deploy. It only counts: the log line
+   `refs-backfill ended` has `write=false` and what it would do.
+2. Set `ALERT_REFS_WRITE: "1"` beside it and deploy again. Now it writes to
+   `dashboard-alert-state-v1` and leaves an audit line with the counts. If it
+   stops in the middle, the next start goes on from there.
+3. Take both out again.
+
+The way back is `WAY_BACK` in `backend-service/src/alert_refs.rs`, sent as
+`POST dashboard-alert-state-v1/_update_by_query?conflicts=proceed&refresh=true`.
+
 ## Rollback
 
 The way back is the previous image digest.
