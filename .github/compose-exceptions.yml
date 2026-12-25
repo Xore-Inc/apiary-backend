@@ -1,0 +1,14 @@
+# What the stack files grant on purpose (apiary-build tools/check-compose-misconfig.py).
+# Reasons carried over from APIARY.
+- file: stacks/backend-workers/stack.yml
+  service: worker
+  rule: C005
+  reason: reads root-owned result directories, DAC_READ_SEARCH only (APIARY-3592)
+- file: stacks/backend-workers/stack.yml
+  service: importer
+  rule: C005
+  reason: reads root-owned result directories, DAC_READ_SEARCH only (APIARY-3592)
+- file: stacks/backend-workers/stack.yml
+  service: services-adapter
+  rule: C004
+  reason: container state for the services page (docker.sock, read side, APIARY-3592)
