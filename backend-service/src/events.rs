@@ -468,7 +468,7 @@ pub fn is_fleet_address(ip: &str) -> bool {
             return true;
         }
     }
-    crate::dashboard::self_addresses().iter().any(|own| own == ip)
+    crate::dashboard::is_self_address(ip)
 }
 
 /// The attacker address for a document, or empty when there is not one.

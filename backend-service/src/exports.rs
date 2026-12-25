@@ -49,7 +49,7 @@ fn csv_row(fields: &[String]) -> String {
     fields
         .iter()
         .map(|field| {
-            let field = sanitize_csv_field(field);
+            let field = sanitize_csv_field(&crate::dashboard::mask_own_addresses(field));
             if field.contains(['"', ',', '\n', '\r']) {
                 format!("\"{}\"", field.replace('"', "\"\""))
             } else {
@@ -403,7 +403,9 @@ pub(crate) fn source_response(listed: &crate::aggregates::SourcesPage, q: Option
     let (_, matched) = crate::sources_list::filtered(listed, q);
     // A truncated list may lack matches, whatever the export's own cap.
     let status = if matched.len() > cap || listed.truncated { "limited" } else { "complete" };
-    let rows: Vec<Vec<String>> = matched.iter().take(cap)
+    let rows: Vec<Vec<String>> = matched.iter()
+        .filter(|row| !crate::dashboard::is_self_address(&row.ip))
+        .take(cap)
         .map(|row| {
             vec![
                 row.ip.clone(),
@@ -600,6 +602,7 @@ pub async fn history_json(
     });
     let mut result = state.es.search(body).await.map_err(bad_gateway)?;
     scrub_history_hits(&mut result);
+    mask_own_in(&mut result);
     if crate::credential_view::accounts_only() {
         // The events, without how the search went.
         result = json!({"hits": result["hits"]});
@@ -611,6 +614,20 @@ pub async fn history_json(
         ],
         result.to_string(),
     ))
+}
+
+/// Our own addresses are masked wherever a download would carry them.
+fn mask_own_in(value: &mut Value) {
+    match value {
+        Value::String(text) => {
+            if let std::borrow::Cow::Owned(masked) = crate::dashboard::mask_own_addresses(text) {
+                *text = masked;
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(mask_own_in),
+        Value::Object(fields) => fields.values_mut().for_each(mask_own_in),
+        _ => {}
+    }
 }
 
 /// Runs every hit's `_source` through the credential boundary before the
@@ -687,6 +704,20 @@ mod tests {
     // the reverse, produces a file that opens and is silently wrong.
 
     const SECRET: &str = "correct-horse-battery-staple-9f2c";
+
+    #[test]
+    fn downloads_mask_our_own_public_address() {
+        let _own = crate::dashboard::override_self_ips("203.0.113.7");
+        let mut result = json!({"hits": {"hits": [{"_source": {"honeypot": {
+            "src_ip": "203.0.113.7", "fleet_peer": "10.8.0.1", "message": "New connection: 203.0.113.7:1 (x)"
+        }}}]}});
+        mask_own_in(&mut result);
+        let hp = &result["hits"]["hits"][0]["_source"]["honeypot"];
+        assert_eq!(hp["src_ip"], "[own address]");
+        assert_eq!(hp["fleet_peer"], "10.8.0.1");
+        assert_eq!(hp["message"], "New connection: [own address]:1 (x)");
+        assert_eq!(csv_row(&["203.0.113.7".into(), "198.51.100.7".into()]), "[own address],198.51.100.7");
+    }
 
     #[test]
     fn history_download_hits_are_scrubbed_before_they_leave() {
