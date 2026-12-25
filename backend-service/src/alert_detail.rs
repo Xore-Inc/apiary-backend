@@ -122,7 +122,11 @@ pub fn described<K: Kind>(finding: &Finding<K>, stored: Option<HashMap<String, V
     let mut missing = refs.missing.clone();
     let mut say = |why: &str| missing.push(crate::finding::Missing { what: Part::Events.name().into(), why: why.into() });
     let mut events: Vec<&crate::finding::EventRef> = refs.events.iter().collect();
-    events.sort_by_key(|event| &event.at);
+    let time_of = |event: &crate::finding::EventRef| {
+        let hit = stored.as_ref().and_then(|stored| stored.get(&event.id));
+        hit.and_then(|hit| hit["_source"]["@timestamp"].as_str()).unwrap_or(&event.at).to_string()
+    };
+    events.sort_by_key(|event| time_of(event));
     let rows: Vec<Value> = events
         .into_iter()
         .map(|event| {

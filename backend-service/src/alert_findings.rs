@@ -250,8 +250,14 @@ pub fn llm_flagged(source: &Value) -> Finding {
         .says(format!("{intent} in a session{from}"), found)
         .session(session)
         .filter(EventFilter { session: session.into(), ..Default::default() })
-        .missing(Part::Sensors, "The events of this session have not been looked up yet.")
+        // Analyses name their sensor since apiary-analysis' part of #5328.
+        .sensor(text(&source["sensor"]))
+        .missing_unless_set(Part::Sensors, "The events of this session have not been looked up yet.")
         .missing_unless_set(Part::Sources, "The analysis stores no public address.");
+    // The events the model read, for when they are no longer stored.
+    for id in strings(&source["event_ids"]) {
+        finding = finding.event(EventRef { id: id.into(), sensor: text(&source["sensor"]).into(), ..Default::default() });
+    }
     finding.to_look_up(text(&source["@timestamp"]))
 }
 
@@ -547,14 +553,18 @@ pub fn with_session_events<K: Kind>(mut finding: Finding<K>, answer: &Value) -> 
     if total == 0 {
         // The page of a session without events is empty: the filter goes too.
         const GONE: &str = "The events of this session are no longer stored.";
-        return finding.filter(EventFilter::default()).missing(Part::Events, GONE).missing(Part::Sensors, GONE);
+        return finding.filter(EventFilter::default()).missing_unless_set(Part::Events, GONE).missing_unless_set(Part::Sensors, GONE);
     }
     let aggs = &answer["aggregations"];
     let commands = aggs["commands"]["doc_count"].as_u64().unwrap_or(0);
     let hits = if commands > 0 { &aggs["commands"]["events"] } else { &aggs["events"] };
+    let known = std::mem::take(&mut finding.refs.events);
     finding = finding.counted(total, "events the sensor recorded in this session").fact("Commands", commands);
     for hit in hits["hits"]["hits"].as_array().into_iter().flatten() {
         finding = finding.event(EventRef::from_hit(hit));
+    }
+    for event in known {
+        finding = finding.event(event);
     }
     let sensors = bucket_keys(answer, "sensors");
     for sensor in &sensors {
