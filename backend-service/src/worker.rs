@@ -436,14 +436,30 @@ struct Notifier {
     /// it has, alerts are written without them: Elasticsearch would guess
     /// their types from the first value.
     fields_ready: bool,
+    /// Findings of this pass whose events are still to be looked up.
+    to_look_up: Vec<Finding>,
+    /// The alerts whose last look-up failed: they come after all others.
+    slow: std::collections::HashSet<String>,
+    look_up_limit: Duration,
+    /// Look-ups whose answer was not final yet: the version they were made
+    /// for, and when they are made again.
+    again: std::collections::HashMap<String, (String, std::time::Instant)>,
 }
 
-/// How many findings of one check are looked up in one pass. The rest follows
-/// in the next ones.
-const LOOK_UPS_PER_PASS: usize = 10;
+const LOOK_UP_AGAIN: Duration = Duration::from_secs(15 * 60);
+
+/// The time all look-ups of one pass get; the rest follows in the next ones.
+const LOOK_UPS_PER_PASS: Duration = Duration::from_secs(20);
 
 /// Read-modify-write attempts before an alert upsert gives up (#2044).
 const OBSERVE_CAS_ATTEMPTS: usize = 3;
+
+/// Writes the finding's own fields into the alert's record.
+fn store_finding(record: &mut Value, finding: &Finding) {
+    if let (Some(record), Value::Object(fields)) = (record.as_object_mut(), finding.stored()) {
+        record.extend(fields);
+    }
+}
 
 impl Notifier {
     /// Ported alertManager.observe: upsert the alert record, deciding
@@ -453,14 +469,17 @@ impl Notifier {
     /// wholesale, so the old unfenced get→index could resurrect an
     /// acknowledged alert from a pre-ack read or lose a count increment.
     ///
-    /// The finding's title and reason are the message (APIARY#5328). `Count`
-    /// is the number of passes that saw the condition, not of events; those
-    /// are the finding's `EventCount`.
+    /// `Count` is the number of passes that saw the condition, not of events;
+    /// those are the finding's `EventCount` (APIARY#5328). What an earlier
+    /// observation found stays ([`Finding::keeping`]).
+    ///
+    /// No search is made here: the alert is stored and sent first, and its
+    /// events are looked up at the end of the pass ([`Notifier::look_ups`]).
     async fn observe(&mut self, finding: Finding, mark_only: bool) {
         for problem in finding.problems() {
             tracing::warn!(kind = finding.kind.spec().name, %problem, "alert is hard to follow");
         }
-        let (key, message) = (finding.key(), finding.message());
+        let key = finding.key();
         let key = key.as_str();
         let now = chrono::Utc::now().to_rfc3339();
         for _ in 0..OBSERVE_CAS_ATTEMPTS {
@@ -493,17 +512,20 @@ impl Notifier {
             let notify = !mark_only && !acknowledged && cooled_down;
             // A look-up made for this version of the source stays: this pass
             // did not repeat it.
-            let stays = !finding.looked_up && !finding.looked_up_for.is_empty() && record["LookedUpFor"] == json!(finding.looked_up_for);
-            if !stays {
-                record["Message"] = json!(message);
-                record["Link"] = json!(finding.link);
-                if self.fields_ready {
-                    if let (Some(record), Value::Object(fields)) = (record.as_object_mut(), finding.stored()) {
-                        record.extend(fields);
-                    }
-                }
+            let waits = self.again.get(key).is_some_and(|(version, at)| *version == finding.looked_up_for && *at > std::time::Instant::now());
+            let stays = !finding.looked_up && !finding.looked_up_for.is_empty() && (waits || record["LookedUpFor"] == json!(finding.looked_up_for));
+            let known = Finding::from_stored(&record);
+            let shown = match known.as_ref() {
+                Some(known) if finding.kind.keeps_evidence() && !stays => finding.clone().keeping(known),
+                _ => finding.clone(),
+            };
+            // A worker of the version before writes these two as it knows them.
+            record["Message"] = if stays { record["Title"].clone() } else { json!(shown.title) };
+            record["Link"] = json!(shown.link);
+            if !stays && self.fields_ready {
+                store_finding(&mut record, &shown);
             } else if finding.text_moves {
-                record["Message"] = json!(message);
+                record["Message"] = json!(finding.title);
                 record["Title"] = json!(finding.title);
                 record["Reason"] = json!(finding.reason);
             }
@@ -526,7 +548,10 @@ impl Notifier {
             match result {
                 Ok(()) => {
                     if notify {
-                        self.messages.push(message.clone());
+                        self.messages.push(shown.message());
+                    }
+                    if self.fields_ready && !stays && !finding.looked_up && !finding.looked_up_for.is_empty() {
+                        self.to_look_up.push(finding);
                     }
                     return;
                 }
@@ -538,6 +563,62 @@ impl Notifier {
             }
         }
         tracing::warn!(key, "alert upsert kept losing races; observation dropped");
+    }
+
+    /// Looks up the events of this pass's findings, after every alert has been
+    /// stored and sent. It ends with its time or with the first failure: when
+    /// Elasticsearch is slow, the next checks matter more.
+    async fn look_ups(&mut self) {
+        let mut open = std::mem::take(&mut self.to_look_up);
+        open.sort_by_key(|finding| self.slow.contains(&finding.key()));
+        let started = std::time::Instant::now();
+        for finding in open {
+            if started.elapsed() >= LOOK_UPS_PER_PASS {
+                break;
+            }
+            let key = finding.key();
+            let error = match tokio::time::timeout(self.look_up_limit, findings::look_up(&self.state, finding)).await {
+                Ok(Ok(complete)) => {
+                    self.slow.remove(&key);
+                    if complete.looked_up {
+                        self.again.remove(&key);
+                    } else {
+                        self.again.insert(key, (complete.looked_up_for.clone(), std::time::Instant::now() + LOOK_UP_AGAIN));
+                    }
+                    self.complete(&complete).await;
+                    continue;
+                }
+                Ok(Err(error)) => error.to_string(),
+                Err(_) => format!("no answer within {:?}", self.look_up_limit),
+            };
+            tracing::warn!(%error, key, "the events of an alert could not be looked up; tried again next pass");
+            self.slow.insert(key);
+            break;
+        }
+    }
+
+    /// Adds a look-up's result to the stored alert, and changes nothing else
+    /// of it: neither its count nor when it was seen or sent.
+    async fn complete(&self, finding: &Finding) {
+        let key = finding.key();
+        for _ in 0..OBSERVE_CAS_ATTEMPTS {
+            let (mut record, seq_no, primary_term) = match self.state.es.get_doc_meta(ALERT_INDEX, &key).await {
+                Ok(Some(found)) => found,
+                Ok(None) => return,
+                Err(error) => return tracing::warn!(%error, key, "alert state read failed; the look-up is made again"),
+            };
+            let shown = match Finding::from_stored(&record) {
+                Some(known) if finding.kind.keeps_evidence() => finding.clone().keeping(&known),
+                _ => finding.clone(),
+            };
+            record["Message"] = json!(shown.title);
+            store_finding(&mut record, &shown);
+            match self.state.es.index_doc_cas(ALERT_INDEX, &key, record, seq_no, primary_term).await {
+                Ok(()) => return,
+                Err(WriteError::Conflict) => continue,
+                Err(WriteError::Other(error)) => return tracing::warn!(%error, key, "alert update failed; the look-up is made again"),
+            }
+        }
     }
 
     async fn search(&self, indices: &[&str], body: Value) -> Option<Value> {
@@ -558,9 +639,9 @@ impl Notifier {
         let Some(result) = self
             .search(
                 &["honeypot-v2-*", "suricata-v2-*"],
-                json!({"size": 500, "query": {"bool": {"filter": [
+                json!({"size": 500, "sort": [{"@timestamp": {"order": "desc"}}], "query": {"bool": {"filter": [
                     {"range": {"@timestamp": {"gte": "now-10m"}}},
-                    {"term": {"honeypot.canonical_attck_techniques": "T1692.001"}}
+                    {"term": {"honeypot.canonical_attck_techniques": findings::OT_TECHNIQUE}}
                 // #2145: a healthcheck exercising the OT path must not raise
                 // an OT-command alert (the term is a no-op for suricata docs).
                 ], "must_not": [crate::es::internal_probe_exclusion()]}}}),
@@ -764,7 +845,9 @@ impl Notifier {
                 }
                 found.push(findings::ghidra_flagged(g, risky));
             }
-            self.observe_all(found, mark_only).await;
+            for finding in found {
+                self.observe(finding, mark_only).await;
+            }
         }
     }
 
@@ -856,7 +939,9 @@ impl Notifier {
                 }
                 found.push(findings::github_verdict(g, threshold));
             }
-            self.observe_all(found, mark_only).await;
+            for finding in found {
+                self.observe(finding, mark_only).await;
+            }
         }
     }
 
@@ -1095,7 +1180,9 @@ impl Notifier {
                 let before = bucket["doc_count"].as_u64().unwrap_or(0).saturating_sub(recent);
                 days.push(findings::SensorDays { sensor: name, last: recent, before });
             }
-            self.observe_all(silent, mark_only).await;
+            for finding in silent {
+                self.observe(finding, mark_only).await;
+            }
             let last = result["aggregations"]["last24h"]["doc_count"].as_i64().unwrap_or(0);
             let prev = result["aggregations"]["prev24h"]["doc_count"].as_i64().unwrap_or(0);
             if prev > 0 {
@@ -1156,7 +1243,9 @@ impl Notifier {
                 }
                 found.push(findings::yara(yara));
             }
-            self.observe_all(found, mark_only).await;
+            for finding in found {
+                self.observe(finding, mark_only).await;
+            }
         }
     }
 
@@ -1191,7 +1280,9 @@ impl Notifier {
                 }
                 found.push(findings::sandbox_risk(source, risk_threshold));
             }
-            self.observe_all(found, mark_only).await;
+            for finding in found {
+                self.observe(finding, mark_only).await;
+            }
         }
     }
 
@@ -1218,47 +1309,16 @@ impl Notifier {
                 .filter(|source| source["analysis_id"].as_str().is_some_and(|id| !id.is_empty()))
                 .map(findings::llm_flagged)
                 .collect();
-            self.observe_all(found, mark_only).await;
-        }
-    }
-
-    /// [`Notifier::observe`] for every finding of one check, after its look-ups.
-    async fn observe_all(&mut self, mut found: Vec<Finding>, mark_only: bool) {
-        self.look_up(&mut found).await;
-        for finding in found {
-            self.observe(finding, mark_only).await;
-        }
-    }
-
-    /// Looks up the events of the findings whose stored alert has not been
-    /// looked up for this version of its source, a bounded number a pass.
-    async fn look_up(&self, found: &mut [Finding]) {
-        if !self.fields_ready || found.is_empty() {
-            return;
-        }
-        let keys: Vec<String> = found.iter().map(Finding::key).collect();
-        let body = json!({"size": keys.len(), "_source": ["LookedUpFor"], "query": {"ids": {"values": keys}}});
-        let Some(result) = self.search(&[ALERT_INDEX], body).await else { return };
-        let done: std::collections::HashMap<&str, &str> = result["hits"]["hits"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|hit| Some((hit["_id"].as_str()?, hit["_source"]["LookedUpFor"].as_str()?)))
-            .collect();
-        let open = found
-            .iter_mut()
-            .filter(|finding| !finding.looked_up_for.is_empty() && done.get(finding.key().as_str()) != Some(&finding.looked_up_for.as_str()))
-            .take(LOOK_UPS_PER_PASS);
-        for finding in open {
-            match findings::look_up(&self.state, finding.clone()).await {
-                Ok(complete) => *finding = complete,
-                Err(error) => tracing::warn!(%error, "the events of a finding could not be looked up; tried again next pass"),
+            for finding in found {
+                self.observe(finding, mark_only).await;
             }
         }
     }
 
     async fn pass(&mut self, mark_only: bool) {
         self.messages.clear();
+        self.to_look_up.clear();
+        self.again.retain(|_, (_, at)| *at > std::time::Instant::now());
         if !self.fields_ready {
             match self.state.es.add_fields(ALERT_INDEX, &crate::finding::alert_mapping()).await {
                 Ok(()) => self.fields_ready = true,
@@ -1346,6 +1406,7 @@ impl Notifier {
                 .await;
             }
         }
+        crate::isolate::item("alert-notifier", "look-ups", self.look_ups()).await;
     }
 }
 
@@ -1634,6 +1695,10 @@ async fn alert_notifier_loop(state: AppState) {
         messages: Vec::new(),
         last_ingest_check: None,
         fields_ready: false,
+        to_look_up: Vec::new(),
+        slow: Default::default(),
+        again: Default::default(),
+        look_up_limit: findings::LOOK_UP_LIMIT,
     };
     // Baseline pass: mark existing conditions without paging about
     // history at boot (same posture as the Go loop's current(true)).
@@ -1659,6 +1724,10 @@ pub(crate) async fn notifier_passes(state: &AppState, passes: usize) {
         messages: Vec::new(),
         last_ingest_check: Some(std::time::Instant::now()),
         fields_ready: false,
+        to_look_up: Vec::new(),
+        slow: Default::default(),
+        again: Default::default(),
+        look_up_limit: Duration::from_millis(500),
     };
     for _ in 0..passes {
         notifier.pass(false).await;

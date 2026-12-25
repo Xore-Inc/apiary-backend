@@ -31,6 +31,10 @@ fn session_events() -> Value {
     })
 }
 
+fn names(all: &[&str]) -> FileNames {
+    FileNames { all: all.iter().map(|name| name.to_string()).collect(), known: all.len() > 1 }
+}
+
 /// Dionaea's deliveries: an address, and no session.
 fn deliveries() -> Value {
     json!({
@@ -62,8 +66,8 @@ fn examples(kind: AlertKind) -> Vec<Finding> {
         }
         AlertKind::DeadLetters => vec![dead_letters(1), dead_letters(12)],
         AlertKind::Yara => vec![
-            with_delivery(yara(&json!({"sha256": SHA, "matches": ["Rule_A"]})), &[SHA.into(), "c".repeat(32)], &deliveries()),
-            with_delivery(yara(&json!({"sha256": SHA, "matches": ["Rule_A"]})), &[SHA.into()], &json!({"hits": {"total": {"value": 0}}})),
+            with_delivery(yara(&json!({"sha256": SHA, "matches": ["Rule_A"]})), &names(&[SHA, &"c".repeat(32)]), &deliveries()),
+            with_delivery(yara(&json!({"sha256": SHA, "matches": ["Rule_A"]})), &names(&[SHA]), &json!({"hits": {"total": {"value": 0}}})),
             yara(&json!({"sha256": SHA, "matches": ["Rule_A", "Rule_B", "Rule_C"], "source": "dionaea", "scanned_at": "2026-12-24T10:00:00Z"})),
             yara(&json!({"sha256": SHA, "matches": ["Rule_A"]})),
         ],
@@ -201,7 +205,7 @@ fn a_password_in_a_command_is_not_stored() {
 
 #[test]
 fn a_file_is_followed_to_who_delivered_it() {
-    let finding = with_delivery(yara(&json!({"sha256": SHA, "matches": ["Rule_A"]})), &[SHA.into(), "c".repeat(32)], &deliveries());
+    let finding = with_delivery(yara(&json!({"sha256": SHA, "matches": ["Rule_A"]})), &names(&[SHA, &"c".repeat(32)]), &deliveries());
     let refs = &finding.refs;
     assert_eq!((refs.files[0].sha256.as_str(), refs.files[0].md5.as_str()), (SHA, "c".repeat(32).as_str()));
     assert_eq!((refs.sensors.clone(), refs.sources.clone(), refs.events[0].id.as_str()), (vec!["dionaea".to_string()], vec!["192.0.2.7".to_string()], "d1"));
@@ -209,10 +213,27 @@ fn a_file_is_followed_to_who_delivered_it() {
     assert_eq!(refs.missing.iter().map(|missing| missing.what.as_str()).collect::<Vec<_>>(), ["sessions"]);
 }
 
+/// An analysis of a file whose delivery names a session.
+#[test]
+fn a_file_with_a_session_is_not_said_to_have_none() {
+    let mut answer = deliveries();
+    answer["aggregations"]["sessions"]["buckets"] = json!([{"key": "0123456789ab"}]);
+    let finding = with_delivery(llm_flagged(&json!({"analysis_id": ANALYSIS, "payload_sha256": SHA})), &names(&[SHA]), &answer);
+    assert_eq!(finding.refs.sessions, ["0123456789ab"]);
+    assert!(!finding.refs.missing.iter().any(|missing| missing.what == "sessions"), "{:?}", finding.refs.missing);
+}
+
 #[test]
 fn a_record_without_a_file_asks_for_no_look_up() {
     assert!(sandbox_risk(&json!({"sandbox": {"job": "linux-1"}, "risk_score": 65}), 50).looked_up_for.is_empty());
     assert!(llm_flagged(&json!({"analysis_id": ANALYSIS, "severity": "high"})).looked_up_for.is_empty());
+}
+
+#[test]
+fn an_activity_peak_says_why_it_names_no_event() {
+    let peak = &examples(AlertKind::ActivitySpike)[0];
+    assert!(peak.refs.missing.iter().any(|missing| missing.what == "events" && !missing.why.is_empty()));
+    assert!(!peak.link.is_empty());
 }
 
 #[test]

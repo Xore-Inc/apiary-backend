@@ -1,3 +1,6 @@
 pytest
 pyyaml
 ruff
+# Validates the golden run exports.
+stix2-validator==3.3.2
+pymisp==3.0.0
