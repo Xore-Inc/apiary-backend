@@ -166,12 +166,7 @@ pub(crate) fn risk_level(score: i64) -> &'static str {
     }
 }
 
-/// reportAlertMatches ported: every non-empty scope needle (ip/network/
-/// sensor/signature/country/asn — the only fields reportScope.filter()
-/// actually populates on the shared `filter` type Go's version checks)
-/// must substring-match the alert's Key+Message, case-insensitive.
-/// `named` are the addresses, networks and sensors the alert refers to
-/// (APIARY#5328): its message does not repeat them all.
+/// The alerts a report reads: the open ones first, then the newest.
 fn operational_alerts_body() -> Value {
     json!({
         "size": 500,
@@ -191,6 +186,12 @@ fn alert_text(source: &Value) -> String {
     }
 }
 
+/// reportAlertMatches ported: every non-empty scope needle (ip/network/
+/// sensor/signature/country/asn — the only fields reportScope.filter()
+/// actually populates on the shared `filter` type Go's version checks)
+/// must substring-match the alert's Key+Message, case-insensitive.
+/// `named` are the addresses, networks and sensors the alert refers to
+/// (APIARY#5328): its message does not repeat them all.
 fn alert_matches(key: &str, message: &str, named: &str, scope: &ReportScope) -> bool {
     let blob = format!("{key} {message} {named}").to_lowercase();
     let needles = [

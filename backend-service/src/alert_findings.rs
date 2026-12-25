@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use crate::events::{any_of, suricata_noise_exclusion, SESSION_FIELDS};
 use crate::finding::{is_sha256, page, AlertKind, EventFilter, EventRef, Finding, Kind, Part};
 use crate::payload_seen::PayloadCaptureHealth;
+use crate::entity_details::FileNames;
 use crate::AppState;
 
 const NO_EVENT: &str = "This is about the platform itself. No attacker's event is behind it.";
@@ -68,8 +69,8 @@ pub fn campaign(source: &Value, threshold: u64) -> Finding {
         .fact("Score", score)
         .fact("Addresses", addresses)
         .fact("Ports", ports.join(", "))
-        .fact("First event", first)
-        .fact("Last event", last)
+        .fact_at("First event", first)
+        .fact_at("Last event", last)
         .missing(Part::Sources, "The campaign counts its addresses and does not store them. The page of the network lists them.");
     for sensor in strings(&source["sensors"]) {
         finding = finding.sensor(sensor);
@@ -84,7 +85,7 @@ pub fn sensor_stale(sensor: &str, last: &str, age_minutes: u64, limit_minutes: u
         .link(page::sensor(sensor))
         .sensor(sensor)
         .filter(EventFilter { sensor: sensor.into(), ..Default::default() })
-        .fact("Last event", last)
+        .fact_at("Last event", last)
         .to_look_up(last);
     // The age grows with every pass; the last event stays the same one.
     finding.text_moves = true;
@@ -118,6 +119,7 @@ pub fn activity_spike(last: u64, before: u64, percent: i64, mut sensors: Vec<Sen
     }
     finding
         .fact("Events before", crate::display::count(before))
+        .missing(Part::Events, "The alert counts every event of the platform, so no page lists them alone. The pages of the sensors named here list theirs.")
         .missing_unless_set(Part::Sensors, "No single sensor saw more events than the day before.")
 }
 
@@ -174,7 +176,7 @@ pub fn yara(yara: &Value) -> Finding {
         .record("yara", sha)
         .fact("Captured by", text(&yara["source"]))
         .fact("Matching rules", rules.len())
-        .fact("Scanned at", text(&yara["scanned_at"]));
+        .fact_at("Scanned at", text(&yara["scanned_at"]));
     for rule in rules {
         finding = finding.rule(rule);
     }
@@ -198,7 +200,7 @@ pub fn sandbox_risk(source: &Value, threshold: u64) -> Finding {
         .fact("Risk score", score)
         .fact("Family", text(&source["family"]))
         .fact("Platform", text(&source["platform"]))
-        .fact("Run finished", text(&source["@timestamp"]));
+        .fact_at("Run finished", text(&source["@timestamp"]));
     with_deliveries(finding, &source["@timestamp"])
 }
 
@@ -227,7 +229,7 @@ pub fn llm_flagged(source: &Value) -> Finding {
         .fact("ATT&CK", strings(&source["mitre_attack"]).join(", "))
         .fact("Indicators", strings(&source["iocs"]).join(", "))
         .fact("Decided by rules", strings(&source["deterministic_flags"]).join(", "))
-        .fact("Analysed at", text(&source["@timestamp"]))
+        .fact_at("Analysed at", text(&source["@timestamp"]))
         .source(ip);
     let found = source["summary"].as_str().filter(|summary| !summary.trim().is_empty()).unwrap_or("The analysis has no summary.");
     if session.is_empty() {
@@ -259,6 +261,7 @@ pub fn session_events_body(session: &str) -> Value {
     let hits = |size: u64| json!({"top_hits": {"size": size, "sort": [{"@timestamp": {"order": "asc"}}], "_source": ["@timestamp", "event.sensor"]}});
     json!({
         "size": 0,
+        "timeout": SEARCH_TIMEOUT,
         "track_total_hits": true,
         "query": {"bool": {"filter": [any_of(SESSION_FIELDS, session)], "must_not": suricata_noise_exclusion()}},
         "aggs": {
@@ -273,28 +276,55 @@ pub fn session_events_body(session: &str) -> Value {
     })
 }
 
-/// Adds what the stored events say about the finding's session, file or silent
-/// sensor. An error leaves the finding to be looked up on a later pass.
+/// The longest one look-up takes, here and in Elasticsearch.
+pub const LOOK_UP_LIMIT: Duration = Duration::from_secs(5);
+const SEARCH_TIMEOUT: &str = "5s";
+
+/// How long an empty answer about a new file is asked for again: its entry in
+/// the inventory, and with it the name the events use, can come later.
+const FILE_SETTLES: chrono::Duration = chrono::Duration::hours(6);
+
+/// Adds what the stored events say about the finding's session, file, control
+/// commands or silent sensor. An error leaves the finding to be looked up on a
+/// later pass, and so does an answer that is not final (`looked_up`).
 pub async fn look_up(state: &AppState, finding: Finding) -> anyhow::Result<Finding> {
     let whole = |answer: Value| {
-        anyhow::ensure!(crate::es::shards_failed(&answer) == 0, "the events were only partly read");
+        anyhow::ensure!(crate::es::shards_failed(&answer) == 0 && answer["timed_out"] != json!(true), "the events were only partly read");
         Ok(answer)
     };
-    if finding.kind == AlertKind::SensorStale {
-        let body = json!({"size": 1, "track_total_hits": false, "sort": [{"@timestamp": {"order": "desc"}}], "_source": ["@timestamp", "event.sensor"],
-            "query": {"bool": {"filter": [{"term": {"event.sensor": finding.subject}}, {"range": {"@timestamp": {"gte": "now-49h"}}}],
-                               "must_not": [crate::es::internal_probe_exclusion()]}}});
-        let answer = whole(state.es.search_index(&["honeypot-v2-*", "suricata-v2-*"], body).await?)?;
-        return Ok(with_last_event(finding, &answer));
+    let filter = &finding.refs.query;
+    match finding.kind {
+        AlertKind::OtCommand => {
+            let answer = whole(state.es.search_index(&["honeypot-v2-*", "suricata-v2-*"], ot_events_body(&filter.ip, &filter.sensor)).await?)?;
+            return Ok(with_ot_events(finding, &answer));
+        }
+        AlertKind::SensorStale => {
+            let body = json!({"size": 1, "timeout": SEARCH_TIMEOUT, "track_total_hits": false, "sort": [{"@timestamp": {"order": "desc"}}], "_source": ["@timestamp", "event.sensor"],
+                "query": {"bool": {"filter": [{"term": {"event.sensor": finding.subject}}, {"range": {"@timestamp": {"gte": "now-49h"}}}],
+                                   "must_not": [crate::es::internal_probe_exclusion()]}}});
+            let answer = whole(state.es.search_index(&["honeypot-v2-*", "suricata-v2-*"], body).await?)?;
+            return Ok(with_last_event(finding, &answer));
+        }
+        _ => {}
     }
-    if let Some(session) = finding.refs.sessions.first().filter(|_| finding.kind == AlertKind::LlmFlagged).cloned() {
+    if let Some(session) = finding.refs.sessions.first().filter(|_| !filter.session.is_empty()).cloned() {
         let answer = whole(state.es.search_index(&["honeypot-v2-*"], session_events_body(&session)).await?)?;
         return Ok(with_session_events(finding, &answer));
     }
     let Some(file) = finding.refs.files.first().cloned() else { return Ok(finding) };
     let names = crate::entity_details::file_names(state, &file.sha256).await?;
-    let answer = whole(state.es.search_index(&["honeypot-v2-*"], delivery_body(&names)).await?)?;
-    Ok(with_delivery(finding, &names, &answer))
+    let answer = whole(state.es.search_index(&["honeypot-v2-*"], delivery_body(&names.all)).await?)?;
+    let settled = is_older(&finding.looked_up_for, FILE_SETTLES);
+    let mut finding = with_delivery(finding, &names, &answer);
+    finding.looked_up = settled || (names.known && finding.event_count.is_some());
+    Ok(finding)
+}
+
+/// Whether the version of a look-up (`<number> <time>`) is older than this. A
+/// version without a time is as old as it gets.
+fn is_older(version: &str, age: chrono::Duration) -> bool {
+    let time = version.split_once(' ').and_then(|(_, time)| chrono::DateTime::parse_from_rfc3339(time).ok());
+    time.is_none_or(|time| chrono::Utc::now().signed_duration_since(time) > age)
 }
 
 fn with_last_event(mut finding: Finding, answer: &Value) -> Finding {
@@ -310,6 +340,7 @@ pub fn delivery_body(names: &[String]) -> Value {
     let top = |field: &str, size: u64| json!({"terms": {"field": field, "size": size}});
     json!({
         "size": 10,
+        "timeout": SEARCH_TIMEOUT,
         "track_total_hits": true,
         "sort": [{"@timestamp": {"order": "desc"}}],
         "_source": ["@timestamp", "event.sensor"],
@@ -319,44 +350,57 @@ pub fn delivery_body(names: &[String]) -> Value {
             "last": {"max": {"field": "@timestamp"}},
             "sensors": top("event.sensor", 10),
             "sources": top("source.ip", 20),
-            "sessions": top("honeypot.session", 10),
+            "sessions": own_sessions(),
             "flow_sessions": flow_sessions()
         }
     })
 }
 
-/// The sessions of the sensors that write no `honeypot.session` and name them
-/// in `session.id` only (Conpot). Where a sensor writes both, as Cowrie does,
-/// the second is another id of the same session.
-pub fn flow_sessions() -> Value {
-    json!({"filter": {"bool": {"must_not": [{"exists": {"field": "honeypot.session"}}]}}, "aggs": {"ids": {"terms": {"field": "session.id", "size": 10}}}})
+/// Sensors whose own session numbers come back: Mailoney counts them in a
+/// database that is lost at every restart. Their connection is `session.id`.
+pub const REUSED_IDS: &[&str] = &["mailoney"];
+
+/// The sessions named by a sensor's own id.
+pub fn own_sessions() -> Value {
+    json!({"filter": {"bool": {"must_not": [{"terms": {"event.sensor": REUSED_IDS}}]}}, "aggs": {"ids": {"terms": {"field": "honeypot.session", "size": 10}}}})
 }
 
-/// The sessions of an answer to `sessions` and [`flow_sessions`].
+/// The sessions named by `session.id`: of the sensors that write no
+/// `honeypot.session` (Conpot) or none that lasts. Where a sensor writes both,
+/// as Cowrie does, this is another id of the same session.
+pub fn flow_sessions() -> Value {
+    let by_flow = json!([{"bool": {"must_not": [{"exists": {"field": "honeypot.session"}}]}}, {"terms": {"event.sensor": REUSED_IDS}}]);
+    json!({"filter": {"bool": {"should": by_flow, "minimum_should_match": 1}}, "aggs": {"ids": {"terms": {"field": "session.id", "size": 10}}}})
+}
+
+/// The sessions of an answer to `sessions` ([`own_sessions`]) and
+/// [`flow_sessions`].
 pub fn session_keys(answer: &Value) -> Vec<String> {
-    let flows = answer["aggregations"]["flow_sessions"]["ids"]["buckets"].as_array();
-    let flows = flows.into_iter().flatten().filter_map(|bucket| bucket["key"].as_str().map(String::from));
-    bucket_keys(answer, "sessions").into_iter().chain(flows).take(10).collect()
+    let ids = |name: &str| answer["aggregations"][name]["ids"]["buckets"].as_array().cloned().unwrap_or_default();
+    ids("sessions").iter().chain(&ids("flow_sessions")).filter_map(|bucket| bucket["key"].as_str().map(String::from)).take(10).collect()
 }
 
 pub fn bucket_keys(answer: &Value, name: &str) -> Vec<String> {
     answer["aggregations"][name]["buckets"].as_array().into_iter().flatten().filter_map(|bucket| bucket["key"].as_str().map(String::from)).collect()
 }
 
-pub fn with_delivery<K: Kind>(mut finding: Finding<K>, names: &[String], answer: &Value) -> Finding<K> {
-    finding.looked_up = true;
-    if let (Some(file), Some(md5)) = (finding.refs.files.first_mut(), names.iter().find(|name| name.len() == 32)) {
+pub fn with_delivery<K: Kind>(mut finding: Finding<K>, names: &FileNames, answer: &Value) -> Finding<K> {
+    if let (Some(file), Some(md5)) = (finding.refs.files.first_mut(), names.all.iter().find(|name| name.len() == 32)) {
         file.md5 = md5.clone();
     }
     let total = answer["hits"]["total"]["value"].as_u64().unwrap_or(0);
     if total == 0 {
-        const NONE: &str = "No stored event names this file. The events are only kept for some weeks, and a file that was uploaded by hand has none.";
+        let why = if names.known {
+            "No stored event names this file. The events are only kept for some weeks, and a file that was uploaded by hand has none."
+        } else {
+            "No stored event names this file by the checksum known here. The file is not in the payload inventory, so an event that uses its other checksum is not found."
+        };
         for part in [Part::Sensors, Part::Sources, Part::Events] {
-            finding = finding.missing(part, NONE);
+            finding = finding.missing(part, why);
         }
         return finding;
     }
-    finding = finding.found(Part::Events).found(Part::Sensors).found(Part::Sources).counted(total, "events that delivered this file");
+    finding = finding.found(Part::Events).found(Part::Sensors).found(Part::Sources).found(Part::Sessions).counted(total, "events that delivered this file");
     for hit in answer["hits"]["hits"].as_array().into_iter().flatten() {
         finding = finding.event(EventRef::from_hit(hit));
     }
@@ -371,11 +415,54 @@ pub fn with_delivery<K: Kind>(mut finding: Finding<K>, names: &[String], answer:
     }
     let aggs = &answer["aggregations"];
     finding
-        .fact("First delivery", text(&aggs["first"]["value_as_string"]))
-        .fact("Last delivery", text(&aggs["last"]["value_as_string"]))
+        .fact_at("First delivery", text(&aggs["first"]["value_as_string"]))
+        .fact_at("Last delivery", text(&aggs["last"]["value_as_string"]))
         .missing_unless_set(Part::Sessions, "The sensors that received this file record no session.")
         .missing_unless_set(Part::Sources, "The events name no public address.")
 }
+
+/// Every stored control command of one address to one sensor, not only those
+/// of the check's last ten minutes.
+fn ot_events_body(ip: &str, sensor: &str) -> Value {
+    json!({
+        "size": 10,
+        "timeout": SEARCH_TIMEOUT,
+        "track_total_hits": true,
+        "sort": [{"@timestamp": {"order": "desc"}}],
+        "_source": ["@timestamp", "event.sensor", "honeypot.session", "honeypot.session_id", "session.id"],
+        "query": {"bool": {
+            "filter": [{"term": {"honeypot.canonical_attck_techniques": OT_TECHNIQUE}}, {"term": {"source.ip": ip}}, {"term": {"event.sensor": sensor}}],
+            "must_not": [crate::es::internal_probe_exclusion()]
+        }},
+        "aggs": {"first": {"min": {"field": "@timestamp"}}, "last": {"max": {"field": "@timestamp"}}}
+    })
+}
+
+fn with_ot_events(mut finding: Finding, answer: &Value) -> Finding {
+    finding.looked_up = true;
+    let total = answer["hits"]["total"]["value"].as_u64().unwrap_or(0);
+    if total == 0 {
+        return finding;
+    }
+    for hit in answer["hits"]["hits"].as_array().into_iter().flatten() {
+        finding = finding.event(EventRef::from_hit(hit)).session(session_of(&hit["_source"]));
+    }
+    let at = |name: &str| text(&answer["aggregations"][name]["value_as_string"]);
+    finding.counted(total, OT_COUNTED).fact_at("First command", at("first")).fact_at("Last command", at("last"))
+}
+
+/// The session an event names, by the sensor's own id where it has one that
+/// lasts.
+pub fn session_of(source: &Value) -> &str {
+    let flow = text(&source["session"]["id"]);
+    if !flow.is_empty() && REUSED_IDS.contains(&text(&source["event"]["sensor"])) {
+        return flow;
+    }
+    [&source["honeypot"]["session"], &source["honeypot"]["session_id"], &source["session"]["id"]].into_iter().map(text).find(|id| !id.is_empty()).unwrap_or("")
+}
+
+pub const OT_TECHNIQUE: &str = "T1692.001";
+const OT_COUNTED: &str = "control commands from this address to this sensor";
 
 pub fn with_session_events<K: Kind>(mut finding: Finding<K>, answer: &Value) -> Finding<K> {
     finding.looked_up = true;
@@ -400,14 +487,11 @@ pub fn with_session_events<K: Kind>(mut finding: Finding<K>, answer: &Value) -> 
         finding = finding.source(&ip);
     }
     let at = |name: &str| text(&aggs[name]["value_as_string"]).to_string();
-    finding = finding.fact("First event", at("first")).fact("Last event", at("last"));
-    if let [sensor] = sensors.as_slice() {
-        finding.title = finding.title.replacen(" in a session", &format!(" in a {sensor} session"), 1);
-    }
+    finding = finding.fact_at("First event", &at("first")).fact_at("Last event", &at("last"));
     if finding.has(Part::Sources) {
         finding = finding.found(Part::Sources);
     }
-    finding.found(Part::Sensors).missing_unless_set(Part::Sensors, "The events of this session name no sensor.")
+    finding.sensor_in_title().found(Part::Sensors).missing_unless_set(Part::Sensors, "The events of this session name no sensor.")
 }
 
 /// Control commands of one address to one sensor; `hits` are the events.
@@ -418,22 +502,23 @@ pub fn ot_command(ip: &str, sensor: &str, hits: &[&Value]) -> Finding {
     let mut finding = Finding::new(AlertKind::OtCommand, &format!("{ip} via {sensor}"))
         .says(
             format!("Control command from {ip} to {sensor}"),
-            format!("{} tried to write to or control an industrial device.", plural(count, "request", "requests")),
+            "Requests from this address tried to write to or control an industrial device.",
         )
         .severity(severity, "Severity of the event")
         .link(events_page(&EventFilter { ip: ip.into(), sensor: sensor.into(), ..Default::default() }))
         .sensor(sensor)
         .source(ip)
-        .rule("T1692.001")
+        .rule(OT_TECHNIQUE)
         .filter(EventFilter { ip: ip.into(), sensor: sensor.into(), ..Default::default() })
-        .counted(count, "control commands in 10 minutes")
+        .counted(count, OT_COUNTED)
         .fact("Command", crate::secrets_boundary::redact_values(command));
     for hit in hits {
-        let honeypot = &hit["_source"]["honeypot"];
-        let session = [&honeypot["session"], &honeypot["session_id"], &hit["_source"]["session"]["id"]].into_iter().map(text).find(|id| !id.is_empty()).unwrap_or("");
-        finding = finding.event(EventRef::from_hit(hit)).session(session);
+        finding = finding.event(EventRef::from_hit(hit)).session(session_of(&hit["_source"]));
     }
+    // The newest event is the version: a new command asks again.
+    let newest = hits.iter().map(|hit| text(&hit["_source"]["@timestamp"])).max().unwrap_or("");
     finding
+        .to_look_up(newest)
         .missing_unless_set(Part::Sessions, "This sensor records no session.")
         .missing_unless_set(Part::Sources, "The address is one of our own.")
 }
@@ -521,7 +606,7 @@ pub fn payload_capture(row: &PayloadCaptureHealth) -> Finding {
         )
         .link(link)
         .sensor(sensor)
-        .filter(EventFilter { sensor: sensor.into(), ..Default::default() })
+        .missing(Part::Events, "The check compares the downloads of 24 hours with the stored files. The page of the sensor lists its events.")
         .fact("Not captured", row.seen_not_captured)
         .fact("Files seen", row.seen_24h)
         .fact("Files captured", row.captured_24h);

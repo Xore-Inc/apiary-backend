@@ -1,0 +1,14 @@
+name: Weekly checks
+
+on:
+  schedule:
+    - cron: "42 4 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  weekly:
+    uses: Xore-Inc/apiary-build/.github/workflows/reuse-weekly.yml@81f0d5e05da0efd92519f5e202cd217ddae2da7c
+    permissions:
+      contents: read
