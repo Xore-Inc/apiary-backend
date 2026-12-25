@@ -185,6 +185,8 @@ mod caller_limits_router_tests;
 #[cfg(test)]
 mod test_store;
 #[cfg(test)]
+mod entity_page_tests;
+#[cfg(test)]
 mod trust_router_tests;
 #[cfg(test)]
 mod stored_documents_router_tests;

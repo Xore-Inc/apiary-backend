@@ -663,6 +663,11 @@ pub async fn identity_page(
         members_page(&state, &ips, ("ips", ips.join(","))).await?
     };
     let shared = crate::source_group::shared_signals(&events);
+    // Before the cut, not only on the way out: a viewer's credential pairs
+    // fold to their accounts, so the count and the preview must too.
+    if crate::credential_view::accounts_only() {
+        crate::credential_view::strip_secrets(&mut identity);
+    }
     preview_indicators(&mut identity);
     Ok((
         StatusCode::OK,
