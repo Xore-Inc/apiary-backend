@@ -162,7 +162,7 @@ pub async fn export(State(state): State<AppState>) -> Result<impl IntoResponse, 
         .map_err(|error| {
             (StatusCode::BAD_GATEWAY, format!("manual blackhole export unavailable: {error}"))
         })?;
-    let body = export_body(&result).map_err(|error| {
+    let body = export_body(&result, &crate::dashboard::self_addresses()).map_err(|error| {
         (StatusCode::BAD_GATEWAY, format!("manual blackhole export unavailable: {error}"))
     })?;
     Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], body))
@@ -172,8 +172,9 @@ pub async fn export(State(state): State<AppState>) -> Result<impl IntoResponse, 
 /// reader can tell "no block is active" from a broken fetch (#4930). The
 /// firewall clears its list on that answer, so only a complete search may give
 /// it: a partial one is an error, and without an index the body stays empty,
-/// which the firewall's pull refuses.
-fn export_body(result: &Value) -> Result<String, &'static str> {
+/// which the firewall's pull refuses. One of our own addresses never reaches
+/// that list, whatever was recorded (APIARY#3478).
+fn export_body(result: &Value, own: &[String]) -> Result<String, &'static str> {
     let shards = &result["_shards"];
     if result["timed_out"] != false || shards["failed"] != 0 {
         return Err("the search was not complete");
@@ -186,6 +187,7 @@ fn export_body(result: &Value) -> Result<String, &'static str> {
         .iter()
         .filter(|hit| active(&hit["_source"]))
         .filter_map(|hit| hit["_source"]["IP"].as_str())
+        .filter(|ip| !own.iter().any(|address| address == ip))
         .collect();
     ips.sort_unstable();
     let mut body = format!("# apiary manual blackhole: {} active\n", ips.len());
@@ -212,20 +214,30 @@ mod tests {
             {"_source": {"IP": "192.0.2.11", "Blocked": true, "ExpiresAt": "2020-01-01T00:00:00Z"}},
         ]);
         assert_eq!(
-            export_body(&search(0, 1, hits)).unwrap(),
+            export_body(&search(0, 1, hits), &[]).unwrap(),
             "# apiary manual blackhole: 2 active\n192.0.2.10\n198.51.100.7\n"
         );
-        assert_eq!(export_body(&search(0, 1, json!([]))).unwrap(), "# apiary manual blackhole: 0 active\n");
+        assert_eq!(export_body(&search(0, 1, json!([])), &[]).unwrap(), "# apiary manual blackhole: 0 active\n");
+    }
+
+    #[test]
+    fn export_never_lists_an_own_address() {
+        let hit = |ip: &str| json!({"_source": {"IP": ip, "Blocked": true, "ExpiresAt": null}});
+        let hits = json!([hit("203.0.113.250"), hit("198.51.100.7")]);
+        assert_eq!(
+            export_body(&search(0, 1, hits), &["203.0.113.250".to_string()]).unwrap(),
+            "# apiary manual blackhole: 1 active\n198.51.100.7\n"
+        );
     }
 
     #[test]
     fn export_never_reports_none_from_an_incomplete_search() {
-        assert!(export_body(&search(1, 1, json!([]))).is_err());
+        assert!(export_body(&search(1, 1, json!([])), &[]).is_err());
         let mut late = search(0, 1, json!([]));
         late["timed_out"] = json!(true);
-        assert!(export_body(&late).is_err());
-        assert!(export_body(&json!({})).is_err());
-        assert_eq!(export_body(&search(0, 0, json!([]))).unwrap(), "");
+        assert!(export_body(&late, &[]).is_err());
+        assert!(export_body(&json!({}), &[]).is_err());
+        assert_eq!(export_body(&search(0, 0, json!([])), &[]).unwrap(), "");
     }
 
     #[test]
