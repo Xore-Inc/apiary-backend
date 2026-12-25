@@ -932,6 +932,8 @@ pub fn build_filters(q: &EventsQuery) -> Vec<Value> {
         filters.push(any_of(&["honeypot.path", "honeypot.url"], path));
     }
     if let Some(session) = q.session.as_deref().filter(|v| !v.is_empty()) {
+        // Every event with the id. [`filters_for`] looks up which of them are
+        // the session's.
         filters.push(any_of(SESSION_FIELDS, session));
     }
     if let Some(asn) = q.asn.as_deref().filter(|v| !v.is_empty()) {
@@ -960,10 +962,19 @@ pub fn build_filters(q: &EventsQuery) -> Vec<Value> {
 /// runs over what a viewer is shown (`viewer_search`).
 pub async fn filters_for(state: &AppState, q: &EventsQuery) -> Result<Vec<Value>, (StatusCode, String)> {
     let text = q.q.as_deref().filter(|text| !text.is_empty());
-    let (true, Some(text)) = (accounts_only(), text) else {
-        return Ok(build_filters(q));
+    // A session's events, no others with the same id (session_scope.rs, #41).
+    let session = match q.session.as_deref().filter(|session| !session.is_empty()) {
+        Some(session) => Some(crate::session_scope::resolve(state, session).await.map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?.clause()),
+        None => None,
     };
-    let mut filters = build_filters(&EventsQuery { q: None, ..q.clone() });
+    let with_session = |mut filters: Vec<Value>| {
+        filters.extend(session.clone());
+        filters
+    };
+    let (true, Some(text)) = (accounts_only(), text) else {
+        return Ok(with_session(build_filters(&EventsQuery { session: None, ..q.clone() })));
+    };
+    let mut filters = with_session(build_filters(&EventsQuery { q: None, session: None, ..q.clone() }));
     filters.push(viewer_search::text_clause(state, crate::es::EVENT_INDICES, text, viewer_search::EVENTS).await?);
     Ok(filters)
 }
