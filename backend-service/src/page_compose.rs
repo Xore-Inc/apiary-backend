@@ -565,6 +565,170 @@ pub async fn payload_delivery_page(
     ))
 }
 
+// ---- One attacker identity, one autonomous system ----------------------------
+
+/// The most member addresses a group profiles and reads events for.
+const MEMBER_LIMIT: usize = 50;
+
+/// How many values of each indicator list the identity page carries at once;
+/// the full lists are paged separately.
+const INDICATOR_PREVIEW: usize = 25;
+
+const INDICATOR_LISTS: [&str; 4] = ["fingerprints", "payloads", "credentials", "sensors"];
+
+/// Cuts each indicator list of an identity to its preview and writes the full
+/// sizes to `indicator_counts`.
+fn preview_indicators(identity: &mut Value) {
+    let mut counts = serde_json::Map::new();
+    for list in INDICATOR_LISTS {
+        let size = identity[list].as_array().map_or(0, Vec::len);
+        counts.insert(list.to_string(), json!(size));
+        if let Some(values) = identity[list].as_array_mut() {
+            values.truncate(INDICATOR_PREVIEW);
+        }
+    }
+    identity["indicator_counts"] = Value::Object(counts);
+}
+
+/// The members of an identity or an AS: the profile of each address, the
+/// newest events `filter` names over 365 days, and what is folded from them.
+/// `total` is the events read's own count.
+async fn members_page(
+    state: &AppState,
+    ips: &[String],
+    filter: (&str, String),
+) -> Result<(Value, Vec<Value>, u64), (StatusCode, String)> {
+    let mut window = json!({"offset": 0, "size": 100, "since": "365d"});
+    window[filter.0] = json!(filter.1);
+    let (page, members) = tokio::join!(
+        async {
+            part(
+                "events",
+                crate::events::list(State(state.clone()), query(window)).await,
+            )
+            .await
+        },
+        crate::aggregates::profiles(state, ips),
+    );
+    let page = page?;
+    let members = members?;
+    let events: Vec<Value> = page["rows"].as_array().cloned().unwrap_or_default();
+    let total = page["total"].as_u64().unwrap_or(0);
+    let mut group = crate::source_group::fold(&events);
+    group["networks"] = crate::source_group::networks(members.iter().map(|row| row.ip.as_str()));
+    group["sensors"] = crate::source_group::sensors(&events);
+    group["members"] = serde_json::to_value(members)
+        .map_err(|error| (StatusCode::BAD_GATEWAY, format!("members: {error}")))?;
+    Ok((group, events, total))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/investigate/identity/{id}/page",
+    summary = "One attacker identity's page in one read (apiary-dashboard#644).",
+    params(("id" = inline(String), Path, description = "The attackers-v1 document id.")),
+    responses(
+        (status = 200, description = "{identity: the attackers-v1 document with fingerprints, payloads, credentials and sensors cut to their first 25 and indicator_counts giving the full sizes, events: the newest 100 event rows of its first 50 addresses over 365 days, total: how many there are, group: {members (each address's source profile), first, last, countries, networks, ports, credentials, commands, payloads, sensors}, shared: the signals two or more member addresses share}.", body = inline(serde_json::Value), content_type = "application/json"),
+        (status = 404, description = "No such identity.", body = inline(serde_json::Value), content_type = "application/json"),
+        (status = 502, description = "Elasticsearch failed.", body = String, content_type = "text/plain"),
+    ),
+    security(("serviceToken" = [])),
+)]
+pub async fn identity_page(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<(StatusCode, Json<Value>), (StatusCode, String)> {
+    let mut identity = part(
+        "identity",
+        crate::entity_details::identity(State(state.clone()), Path(id)).await,
+    )
+    .await?;
+    if identity.is_null() {
+        return Ok((StatusCode::NOT_FOUND, Json(Value::Null)));
+    }
+    let ips: Vec<String> = identity["ips"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .take(MEMBER_LIMIT)
+        .map(str::to_string)
+        .collect();
+    // An identity with no address has no events to read: an empty group.
+    let (group, events, total) = if ips.is_empty() {
+        let mut group = crate::source_group::fold(&[]);
+        group["sensors"] = json!([]);
+        (group, Vec::new(), 0)
+    } else {
+        members_page(&state, &ips, ("ips", ips.join(","))).await?
+    };
+    let shared = crate::source_group::shared_signals(&events);
+    // Before the cut, not only on the way out: a viewer's credential pairs
+    // fold to their accounts, so the count and the preview must too.
+    if crate::credential_view::accounts_only() {
+        crate::credential_view::strip_secrets(&mut identity);
+    }
+    preview_indicators(&mut identity);
+    Ok((
+        StatusCode::OK,
+        Json(json!({"identity": identity, "events": events, "total": total, "group": group, "shared": shared})),
+    ))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/investigate/asn/{id}/page",
+    summary = "One autonomous system's page in one read (apiary-dashboard#644).",
+    params(("id" = inline(String), Path, description = "AS number, with or without the AS prefix.")),
+    responses(
+        (status = 200, description = "{asn: \"AS<number>\", organization, events: the newest 100 event rows of the AS over 365 days, total: all events of the AS, group: {members (the profiles of its top 50 addresses), first, last (over every event of the AS), countries, networks, ports, credentials, commands, payloads, sensors}}.", body = inline(serde_json::Value), content_type = "application/json"),
+        (status = 400, description = "Not an AS number.", body = String, content_type = "text/plain"),
+        (status = 404, description = "No events from this ASN.", body = inline(serde_json::Value), content_type = "application/json"),
+        (status = 502, description = "Elasticsearch failed.", body = String, content_type = "text/plain"),
+    ),
+    security(("serviceToken" = [])),
+)]
+pub async fn asn_page(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<(StatusCode, Json<Value>), (StatusCode, String)> {
+    let asn = part(
+        "asn",
+        crate::entity_details::asn(State(state.clone()), Path(id)).await,
+    )
+    .await?;
+    if asn.is_null() {
+        return Ok((StatusCode::NOT_FOUND, Json(Value::Null)));
+    }
+    let number = asn["asn"].as_i64().unwrap_or(0);
+    let ips: Vec<String> = asn["sources"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| row["key"].as_str())
+        .filter(|ip| !ip.is_empty())
+        .take(MEMBER_LIMIT)
+        .map(str::to_string)
+        .collect();
+    let (mut group, events, _) =
+        members_page(&state, &ips, ("asn", number.to_string())).await?;
+    for bound in ["first", "last"] {
+        if asn[bound].as_str().is_some_and(|value| !value.is_empty()) {
+            group[bound] = asn[bound].clone();
+        }
+    }
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "asn": format!("AS{number}"),
+            "organization": asn["organization"],
+            "events": events,
+            "total": asn["events"],
+            "group": group,
+        })),
+    ))
+}
+
 // ---- One source address ------------------------------------------------------
 
 #[utoipa::path(
@@ -1107,6 +1271,17 @@ mod tests {
         assert_eq!(feed_row(&json!({"sensor": "x", "state": "GONE"}))["state"], "silent");
     }
     use super::*;
+
+    #[test]
+    fn indicator_lists_are_cut_to_their_preview_and_counted_whole() {
+        let many: Vec<String> = (0..INDICATOR_PREVIEW + 5).map(|n| n.to_string()).collect();
+        let mut identity = json!({"fingerprints": many, "payloads": [], "credentials": ["a"], "ips": many});
+        preview_indicators(&mut identity);
+        assert_eq!(identity["fingerprints"].as_array().map(Vec::len), Some(INDICATOR_PREVIEW));
+        assert_eq!(identity["indicator_counts"], json!({"fingerprints": INDICATOR_PREVIEW + 5, "payloads": 0, "credentials": 1, "sensors": 0}));
+        // The addresses are not a list of indicators: all of them stay.
+        assert_eq!(identity["ips"].as_array().map(Vec::len), Some(INDICATOR_PREVIEW + 5));
+    }
 
     #[test]
     fn buckets_are_key_and_count() {

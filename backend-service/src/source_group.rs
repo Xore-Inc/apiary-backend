@@ -182,6 +182,12 @@ pub fn fold(rows: &[Value]) -> Value {
     group
 }
 
+/// `[{id, label, count}]` of the sensors the rows came from, most events
+/// first (apiary-dashboard#644: an identity's or an AS's group).
+pub fn sensors(rows: &[Value]) -> Value {
+    tally(rows.iter().map(|row| text(row, "/sensor").unwrap_or("")))
+}
+
 /// Signals two or more member addresses share among the rows: a credential
 /// pair (`user:pass`), a client fingerprint, a payload hash or an ASN.
 /// `[{id: "<kind>:<value>", kind, value, members}]`, most shared first, ties

@@ -8374,6 +8374,83 @@
         ]
       }
     },
+    "/api/v1/investigate/asn/{id}/page": {
+      "get": {
+        "operationId": "get_api_v1_investigate_asn__id__page",
+        "parameters": [
+          {
+            "description": "AS number, with or without the AS prefix.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "{asn: \"AS<number>\", organization, events: the newest 100 event rows of the AS over 365 days, total: all events of the AS, group: {members (the profiles of its top 50 addresses), first, last (over every event of the AS), countries, networks, ports, credentials, commands, payloads, sensors}}."
+          },
+          "400": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Not an AS number."
+          },
+          "401": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "No events from this ASN."
+          },
+          "502": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Elasticsearch failed."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "One autonomous system's page in one read (apiary-dashboard#644).",
+        "tags": [
+          "investigate"
+        ]
+      }
+    },
     "/api/v1/investigate/blocked-ips": {
       "get": {
         "operationId": "get_api_v1_investigate_blocked_ips",
@@ -8715,6 +8792,73 @@
           }
         ],
         "summary": "One attacker identity.",
+        "tags": [
+          "investigate"
+        ]
+      }
+    },
+    "/api/v1/investigate/identity/{id}/page": {
+      "get": {
+        "operationId": "get_api_v1_investigate_identity__id__page",
+        "parameters": [
+          {
+            "description": "The attackers-v1 document id.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "{identity: the attackers-v1 document with fingerprints, payloads, credentials and sensors cut to their first 25 and indicator_counts giving the full sizes, events: the newest 100 event rows of its first 50 addresses over 365 days, total: how many there are, group: {members (each address's source profile), first, last, countries, networks, ports, credentials, commands, payloads, sensors}, shared: the signals two or more member addresses share}."
+          },
+          "401": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "No such identity."
+          },
+          "502": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Elasticsearch failed."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "One attacker identity's page in one read (apiary-dashboard#644).",
         "tags": [
           "investigate"
         ]
