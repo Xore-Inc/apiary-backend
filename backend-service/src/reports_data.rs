@@ -8,9 +8,13 @@
 //! source.geo.country_iso_code, source.as.asn/organization_name,
 //! suricata.eve.alert.signature.keyword, honeypot.event).
 
+use std::collections::BTreeMap;
+
 use serde::Serialize;
 use serde_json::{json, Value};
 
+use crate::alert_findings::counted_events;
+use crate::finding::Finding;
 use crate::report_pdf::{AlertRecord, Kv, ReportData, ReportEventRow, ReportSummary};
 use crate::reports_store::{report_window_duration, ReportScope};
 use crate::es::{claimed_names_filter, logins_filter};
@@ -81,6 +85,10 @@ fn scope_window(scope: &ReportScope) -> (String, chrono::Duration) {
     }
 }
 
+fn window_clause(scope: &ReportScope) -> Value {
+    json!({"range": {"@timestamp": {"gte": format!("now-{}", scope_window(scope).0)}}})
+}
+
 /// The period a scope covers, `now` being the generation instant.
 pub fn scope_period(
     scope: &ReportScope,
@@ -99,8 +107,7 @@ fn scope_clauses(scope: &ReportScope, session: Option<Value>) -> Vec<(&'static s
     // whatever the in-memory cache happened to retain; there's no equivalent
     // unbounded query here, so default to a generous 30d rather than scanning
     // every document ever indexed.
-    let since = format!("now-{}", scope_window(scope).0);
-    clauses.push(("window", json!({"range": {"@timestamp": {"gte": since}}})));
+    clauses.push(("window", window_clause(scope)));
     if !scope.ip.is_empty() {
         clauses.push(("ip", json!({"term": {"source.ip": scope.ip}})));
     }
@@ -175,7 +182,7 @@ fn operational_alerts_body() -> Value {
     json!({
         "size": 500,
         "sort": [{"Acknowledged": {"order": "asc", "unmapped_type": "boolean"}}, {"LastSeen": {"order": "desc", "unmapped_type": "date"}}],
-        "_source": ["Key", "Message", "Title", "Reason", "EventCount", "Acknowledged", "Refs.sources", "Refs.networks", "Refs.sensors"],
+        "_source": {"includes": ["Key", "Message", "Title", "Reason", "EventCount", "Acknowledged", "RefsVersion", "Refs"], "excludes": ["Refs.events", "Refs.facts"]},
         "aggs": {"open": {"filter": {"term": {"Acknowledged": false}}}},
     })
 }
@@ -223,6 +230,7 @@ async fn operational_alerts(
         .await?;
     let mut open = 0i64;
     let mut alerts = Vec::new();
+    let mut queries = Vec::new();
     for hit in result["hits"]["hits"].as_array().into_iter().flatten() {
         let source = &hit["_source"];
         let key = text(&source["Key"]);
@@ -239,16 +247,56 @@ async fn operational_alerts(
         if !acknowledged {
             open += 1;
         }
+        // Another number, such as the rejected events of 24 hours, is in the
+        // message with what it counts.
+        let counted = Finding::from_stored(source).and_then(|finding| counted_events(&finding)).filter(|_| source["EventCount"].is_number());
         alerts.push(AlertRecord {
             message,
-            events: source["EventCount"].as_i64(),
+            events_in_period: None,
+            events: counted.as_ref().and(source["EventCount"].as_i64()),
             acknowledged,
         });
+        queries.push(counted);
+    }
+    queries.truncate(OPERATIONAL_ALERT_ROWS);
+    for (row, events) in events_in_period(state, scope, &queries).await? {
+        alerts[row].events_in_period = Some(events);
     }
     if [&scope.ip, &scope.network, &scope.sensor, &scope.signature, &scope.country, &scope.asn].iter().all(|part| part.is_empty()) {
         open = result["aggregations"]["open"]["doc_count"].as_i64().unwrap_or(open);
     }
     Ok((alerts, open))
+}
+
+type CountedEvents = Option<(&'static [&'static str], Value)>;
+
+/// How many of the events each of these alerts counted are of the report's
+/// period, by the alert's place in the list. One search for each of the two
+/// sets of indices, if any alert needs it.
+async fn events_in_period(state: &AppState, scope: &ReportScope, queries: &[CountedEvents]) -> anyhow::Result<Vec<(usize, i64)>> {
+    let mut by_indices: BTreeMap<&[&str], serde_json::Map<String, Value>> = BTreeMap::new();
+    for (row, counted) in queries.iter().enumerate() {
+        if let Some((indices, query)) = counted {
+            by_indices.entry(*indices).or_default().insert(row.to_string(), query.clone());
+        }
+    }
+    let mut events = Vec::new();
+    for (indices, filters) in by_indices {
+        let any: Vec<Value> = filters.values().cloned().collect();
+        let body = json!({
+            "size": 0, "track_total_hits": false,
+            "query": {"bool": {"filter": [window_clause(scope), {"bool": {"should": any, "minimum_should_match": 1}}]}},
+            "aggs": {"alerts": {"filters": {"filters": filters}}}
+        });
+        let answer = state.es.search_index(indices, body).await?;
+        anyhow::ensure!(crate::es::shards_failed(&answer) == 0, "the events of the alerts were only partly counted");
+        for (row, bucket) in answer["aggregations"]["alerts"]["buckets"].as_object().into_iter().flatten() {
+            if let (Ok(row), Some(count)) = (row.parse(), bucket["doc_count"].as_i64()) {
+                events.push((row, count));
+            }
+        }
+    }
+    Ok(events)
 }
 
 async fn event_appendix_rows(
@@ -654,13 +702,13 @@ fn element_rows(id: &str, data: &ReportData, appendix_limit: i64) -> ([String; 2
         ELEMENT_TOP_COUNTRIES => (pair("Country", "Events"), kv_pairs(&data.top_countries)),
         ELEMENT_TOP_PORTS => (pair("Port", "Events"), kv_pairs(&data.top_ports)),
         ELEMENT_OPERATIONAL_ALERTS => (
-            pair("State / message", "Events"),
+            pair("State / message", "Events in period / in total"),
             data.operational_alerts
                 .iter()
                 .take(OPERATIONAL_ALERT_ROWS)
                 .map(|alert| {
                     let state = if alert.acknowledged { "ACKNOWLEDGED" } else { "OPEN" };
-                    pair(format!("{state} - {}", alert.message), alert.events_text())
+                    pair(format!("{state} - {}", alert.message), alert.events_texts().join(" / "))
                 })
                 .collect(),
         ),
@@ -868,6 +916,38 @@ mod preview_tests {
         assert_eq!(p.sections[2].rows, 0);
         assert_eq!(p.sections[2].pages, 1);
         assert_eq!(p.pages, 1);
+    }
+
+    /// A report of one day. The alerts are older, or go on longer, than it.
+    #[tokio::test]
+    async fn an_alerts_events_are_those_of_the_reports_period() {
+        use crate::finding::{AlertKind, EventFilter};
+        const OLD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const GOING_ON: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let hours_ago = |hours: i64| (chrono::Utc::now() - chrono::Duration::hours(hours)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let delivery = |id, name: &str, hours| ("honeypot-v2-2026.12.24", id, json!({"@timestamp": hours_ago(hours), "event": {"sensor": "dionaea"}, "source": {"ip": "192.0.2.7"}, "honeypot": {"canonical_shasum": name}}));
+        let command = |id, hours| ("honeypot-v2-2026.12.24", id, json!({"@timestamp": hours_ago(hours), "event": {"sensor": "cowrie"}, "source": {"ip": "192.0.2.7"}, "session": {"id": "f1"}, "honeypot": {"session": "aaaa00000001"}}));
+        let alert = |finding: Finding, seen: i64| {
+            let mut record = finding.stored();
+            record.as_object_mut().unwrap().extend(json!({"Key": finding.key(), "Message": finding.title, "LastSeen": hours_ago(seen), "Acknowledged": false}).as_object().unwrap().clone());
+            ("dashboard-alert-state-v1", &*Box::leak(finding.key().into_boxed_str()), record)
+        };
+        let session = EventFilter { session: "aaaa00000001".into(), ..Default::default() };
+        let state = crate::caller_limits_router_tests::state(&crate::test_store::serve(vec![
+            delivery("o1", OLD, 80), delivery("o2", OLD, 60),
+            delivery("g1", GOING_ON, 90), delivery("g2", GOING_ON, 5), delivery("g3", "cccccccccccccccccccccccccccccccc", 4),
+            command("s1", 25), command("s2", 25), command("s3", 23),
+            alert(Finding::new(AlertKind::Yara, OLD).says("old file", "r").file(OLD, "").counted(2, "x"), 1),
+            alert(Finding::new(AlertKind::Yara, GOING_ON).says("file", "r").file(GOING_ON, "cccccccccccccccccccccccccccccccc").counted(3, "x"), 2),
+            alert(Finding::new(AlertKind::LlmFlagged, "x").says("session", "r").session("aaaa00000001").filter(session).counted(3, "x"), 3),
+            alert(crate::alert_findings::dead_letters(5), 4),
+        ]).await);
+        let (alerts, open) = operational_alerts(&state, &ReportScope { window: "24h".into(), ..Default::default() }).await.unwrap();
+        let shown: Vec<(&str, [String; 2])> = alerts.iter().map(|alert| (alert.message.split('.').next().unwrap(), alert.events_texts())).collect();
+        let texts = |period: &str, total: &str| [period.to_string(), total.to_string()];
+        assert_eq!(shown[..3], [("old file", texts("0", "2")), ("file", texts("2", "3")), ("session", texts("1", "3"))]);
+        assert_eq!(shown[3].1, texts("-", "-"), "the number of rejected events is of 24 hours, and stands in the message");
+        assert_eq!(open, 4);
     }
 
     #[test]

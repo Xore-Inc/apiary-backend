@@ -468,13 +468,42 @@ fn ot_events_body(ip: &str, sensor: &str) -> Value {
         "track_total_hits": true,
         "sort": [{"@timestamp": {"order": "desc"}}],
         "_source": ["@timestamp", "event.sensor", "honeypot.session", "honeypot.session_id", "session.id"],
-        "query": {"bool": {
-            "filter": [{"term": {"honeypot.canonical_attck_techniques": OT_TECHNIQUE}}, {"term": {"source.ip": ip}}, {"term": {"event.sensor": sensor}}],
-            "must_not": [crate::es::internal_probe_exclusion()]
-        }},
+        "query": ot_events(ip, sensor),
         "aggs": {"first": {"min": {"field": "@timestamp"}}, "last": {"max": {"field": "@timestamp"}}}
     })
 }
+
+fn ot_events(ip: &str, sensor: &str) -> Value {
+    json!({"bool": {
+        "filter": [{"term": {"honeypot.canonical_attck_techniques": OT_TECHNIQUE}}, {"term": {"source.ip": ip}}, {"term": {"event.sensor": sensor}}],
+        "must_not": [crate::es::internal_probe_exclusion()]
+    }})
+}
+
+/// The stored events that a finding's `event_count` counted, to count those of
+/// another period: where they are and the query. None for a kind that counts
+/// something else, or nothing.
+pub fn counted_events(finding: &Finding) -> Option<(&'static [&'static str], Value)> {
+    let (refs, filter) = (&finding.refs, &finding.refs.query);
+    let sensors_own = |query: Value| (SENSOR_EVENTS, json!({"bool": {"filter": [query], "must_not": suricata_noise_exclusion()}}));
+    Some(match finding.kind {
+        AlertKind::OtCommand => (OT_EVENTS, ot_events(&filter.ip, &filter.sensor)),
+        AlertKind::Campaign => {
+            let (from, to) = (crate::finding::moment(&filter.from)?, crate::finding::moment(&filter.to)?);
+            (SENSOR_EVENTS, crate::correlator::campaign_window_query(from, to, Some(json!({"term": {"source.ip": filter.cidr}}))))
+        }
+        AlertKind::LlmFlagged if !filter.session.is_empty() => sensors_own(any_of(SESSION_FIELDS, &filter.session)),
+        kind if kind.is_about_a_file() => {
+            let file = refs.files.first()?;
+            let names: Vec<&String> = [&file.sha256, &file.md5].into_iter().filter(|name| !name.is_empty()).collect();
+            sensors_own(json!({"terms": {"honeypot.canonical_shasum": names}}))
+        }
+        _ => return None,
+    })
+}
+
+const SENSOR_EVENTS: &[&str] = &[crate::correlator::HONEYPOT_INDEX_PATTERN];
+const OT_EVENTS: &[&str] = &[crate::correlator::HONEYPOT_INDEX_PATTERN, "suricata-v2-*"];
 
 fn with_ot_events(mut finding: Finding, answer: &Value) -> Finding {
     finding.looked_up = true;
