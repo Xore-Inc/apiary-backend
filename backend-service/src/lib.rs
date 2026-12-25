@@ -161,6 +161,7 @@ pub mod secrets_boundary;
 pub mod service_identity;
 pub mod services_control;
 pub mod session;
+pub mod session_scope;
 pub mod overview_page;
 pub mod page_compose;
 pub mod source_group;
@@ -181,6 +182,8 @@ mod viewer_search;
 mod error_scrub_router_tests;
 #[cfg(test)]
 mod caller_limits_router_tests;
+#[cfg(test)]
+mod test_store;
 #[cfg(test)]
 mod trust_router_tests;
 #[cfg(test)]

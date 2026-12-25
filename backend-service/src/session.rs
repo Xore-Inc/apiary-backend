@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use crate::{events::EventRow, AppState};
+use crate::{events::EventRow, session_scope::{self, Listed}, AppState};
 
 #[derive(Serialize)]
 pub struct Kv {
@@ -54,14 +54,33 @@ pub struct Flow {
 }
 
 #[derive(Serialize)]
+pub struct OtherSessions {
+    /// What the list holds, in words.
+    pub label: &'static str,
+    pub count: u64,
+    /// `rows` holds fewer than `count`.
+    pub more: bool,
+    /// Newest first.
+    pub rows: Vec<Listed>,
+    /// Events on the same flows that are not part of this session, those of
+    /// the listed sessions included.
+    pub other_events: u64,
+}
+
+#[derive(Serialize)]
 pub struct SessionDetail {
     pub id: String,
-    /// #4075: every session key the page covers: the requested id plus the
-    /// flow keys (`session.id`) its events carry. A sensor's own id (cowrie's
-    /// `honeypot.session`) expands to the flow keys of its connections, so the
+    /// #4075: every name the page covers: the requested id, the sensor's own
+    /// id and the flow keys (`session.id`) of the session's events, so the
     /// IDS, Zeek, huginn, portbridge and Traefik records of the same
     /// connections are part of the session.
     pub keys: Vec<String>,
+    /// #41: the id stands for several sessions, and the page adds them up.
+    pub several: bool,
+    /// What to know about the id, to show at the top; empty for most.
+    pub note: String,
+    /// The sessions the id stands for, or the others on the same flows.
+    pub other_sessions: OtherSessions,
     /// #4075: the session's flows (network.community_id), newest first.
     pub flows: Vec<Flow>,
     /// #4076: validated CVE ids (`vulnerability.id`) in the session.
@@ -283,43 +302,6 @@ fn text(value: &Value) -> String {
     value.as_str().unwrap_or("").to_string()
 }
 
-/// How many flow keys one session id may expand to. A sensor session is one
-/// connection (one key) or, for a UDP or multi-connection sensor session, a
-/// handful; the cap only bounds a pathological id.
-const SESSION_KEY_CAP: u64 = 50;
-
-/// #4075: the requested id plus the flow keys (`session.id`) of every record
-/// that carries it in any session field, the id first.
-async fn session_keys(state: &AppState, id: &str) -> Result<Vec<String>, (StatusCode, String)> {
-    let result = state
-        .es
-        .search_index(crate::es::EVENT_INDICES, session_keys_body(id))
-        .await
-        .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
-    Ok(keys_from(id, &result))
-}
-
-fn session_keys_body(id: &str) -> Value {
-    json!({
-        "size": 0,
-        "track_total_hits": false,
-        "query": crate::events::any_of(crate::events::SESSION_FIELDS, id),
-        "aggs": {"keys": {"terms": {"field": "session.id", "size": SESSION_KEY_CAP}}}
-    })
-}
-
-fn keys_from(id: &str, result: &Value) -> Vec<String> {
-    let mut keys = vec![id.to_string()];
-    for bucket in result["aggregations"]["keys"]["buckets"].as_array().into_iter().flatten() {
-        if let Some(key) = bucket["key"].as_str() {
-            if !keys.iter().any(|k| k == key) {
-                keys.push(key.to_string());
-            }
-        }
-    }
-    keys
-}
-
 fn session_flows_body(scope: Value) -> Value {
     json!({
         "size": 0,
@@ -371,10 +353,10 @@ fn flows_from(result: &Value) -> Vec<Flow> {
     path = "/api/v1/sessions/{id}",
     summary = "One session: its events, commands and credentials.",
     params(
-        ("id" = inline(String), Path, description = "Session id."),
+        ("id" = inline(String), Path, description = "The sensor's own session id, or the flow id (`session.id`) of a record."),
     ),
     responses(
-        (status = 200, description = "Success.", body = inline(serde_json::Value), content_type = "application/json"),
+        (status = 200, description = "The session: its own events, and the network sensors' records of its flows from a minute before its first event to a minute after its last (#41). `several`: the id stands for several sessions (a flow that came back, a number a sensor gave twice), the page adds them up and `other_sessions` lists them; otherwise `other_sessions` {label, count, more, rows: [{id, href, sensor, ip, first, last, events}], other_events} are the other sessions on the same flows. `note`: a sentence to show at the top, or empty.", body = inline(serde_json::Value), content_type = "application/json"),
         (status = 400, description = "Rejected: the request was understood but its input is not acceptable.", body = String, content_type = "text/plain"),
         (status = 404, description = "No such record, store, or route for the values given.", body = String, content_type = "text/plain"),
         (status = 502, description = "Elasticsearch (or a sibling it proxies) refused or failed the query.", body = String, content_type = "text/plain"),
@@ -389,12 +371,14 @@ pub async fn detail(
     if id.is_empty() || id.len() > 256 {
         return Err((StatusCode::BAD_REQUEST, "invalid session id".into()));
     }
-    // The pane that hands out session ids matches the same vocabulary
-    // every other reader uses (#2119). #4075: the id is expanded to the flow
-    // keys its records carry, so the session holds every family's records of
-    // its connections, not only the sensor's own.
-    let keys = session_keys(&state, &id).await?;
-    let scope = crate::events::any_of_terms(crate::events::SESSION_FIELDS, &keys);
+    // #4075, #41: the session holds every family's records of its connections,
+    // and only its own (session_scope.rs).
+    let bad_gateway = |error: anyhow::Error| (StatusCode::BAD_GATEWAY, error.to_string());
+    let covered = session_scope::resolve(&state, &id).await.map_err(bad_gateway)?;
+    if !covered.known {
+        return Err((StatusCode::NOT_FOUND, "no such session".into()));
+    }
+    let scope = covered.clause();
     let body = json!({
         "track_total_hits": true,
         "sort": [{"@timestamp": {"order": "asc"}}],
@@ -469,7 +453,20 @@ pub async fn detail(
         })
         .collect();
     technique_rows.sort_by(|a, b| b.count.cmp(&a.count).then(a.id.cmp(&b.id)));
-    let flows = session_flows(&state, scope).await?;
+    let (flows, others) = tokio::join!(session_flows(&state, scope), session_scope::others(&state, &covered));
+    let (flows, others) = (flows?, others.map_err(bad_gateway)?);
+    let mut keys = vec![id.clone()];
+    for key in covered.own.iter().chain(&covered.flows) {
+        if !keys.contains(key) {
+            keys.push(key.clone());
+        }
+    }
+    let (label, count, listed) = if covered.several {
+        ("Sessions with this id", covered.session_count, covered.sessions)
+    } else {
+        ("Other sessions between the same addresses and ports", others.session_count, others.sessions)
+    };
+    let other_sessions = OtherSessions { label, count, more: count > listed.len() as u64, rows: listed, other_events: others.events };
 
     let first = rows.first().map(|row| row.time.clone()).unwrap_or_default();
     let (last_time, ip, country) = last;
@@ -477,6 +474,9 @@ pub async fn detail(
     Ok(Json(SessionDetail {
         id,
         keys,
+        several: covered.several,
+        note: covered.note.into(),
+        other_sessions,
         flows,
         cves: top_n(tally.cves, 50),
         ip,
@@ -499,22 +499,6 @@ pub async fn detail(
 #[cfg(test)]
 mod correlation_tests {
     use super::*;
-
-    #[test]
-    fn a_sensor_session_id_expands_to_its_flow_keys_once_each() {
-        let result = json!({"aggregations": {"keys": {"buckets": [{"key": "fabc"}, {"key": "93061b463b77"}, {"key": "fdef"}]}}});
-        assert_eq!(keys_from("93061b463b77", &result), vec!["93061b463b77", "fabc", "fdef"]);
-        assert_eq!(keys_from("fabc", &json!({})), vec!["fabc"]);
-    }
-
-    #[test]
-    fn the_key_lookup_reads_every_session_field() {
-        let body = session_keys_body("93061b463b77").to_string();
-        for field in crate::events::SESSION_FIELDS {
-            assert!(body.contains(field), "{field}: {body}");
-        }
-        assert!(body.contains("\"field\":\"session.id\""));
-    }
 
     #[test]
     fn flows_carry_their_producers() {

@@ -11,6 +11,8 @@
 //! to say why ([`Missing`]). [`Finding::problems`] checks that, and the tests
 //! walk every kind through it.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -23,6 +25,8 @@ const MAX_EVENTS: usize = 20;
 const MAX_FEW: usize = 10;
 const MAX_MANY: usize = 20;
 const MAX_FACTS: usize = 12;
+pub const FIRST_DELIVERY: &str = "First delivery";
+const RULES: &str = "rules";
 const MAX_FACT_CHARS: usize = 300;
 const MAX_TITLE_CHARS: usize = 160;
 const MAX_REASON_CHARS: usize = 600;
@@ -367,6 +371,22 @@ pub struct Missing {
     pub why: String,
 }
 
+/// The record a finding was made by, for one whose events are looked up apart
+/// from it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MadeBy {
+    /// In a word: scan, run, analysis.
+    pub what: String,
+    /// RFC 3339 in UTC, with milliseconds.
+    pub at: String,
+}
+
+/// A time as our stores write it, with a zone or, meaning UTC, without.
+pub fn moment(text: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    let zoned = chrono::DateTime::parse_from_rfc3339(text).map(|time| time.to_utc());
+    zoned.ok().or_else(|| text.parse::<chrono::NaiveDateTime>().ok().map(|time| time.and_utc()))
+}
+
 /// The filter that returns every event behind the alert; empty when none does.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -405,6 +425,12 @@ pub struct Refs {
     pub query: EventFilter,
     pub facts: Vec<Fact>,
     pub missing: Vec<Missing>,
+    /// How many there are of a list that does not name them all, by its name.
+    /// None: more than it names, but nobody counted them.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub counts: BTreeMap<String, Option<u64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub made_by: Option<MadeBy>,
 }
 
 #[derive(Clone, Debug)]
@@ -448,10 +474,27 @@ pub fn shorten(text: &str, max: usize) -> String {
     format!("{}…", cut.trim_end())
 }
 
-fn push<T: PartialEq>(list: &mut Vec<T>, item: T, max: usize) {
-    if list.len() < max && !list.contains(&item) {
-        list.push(item);
+/// Adds an item, if it is new. A full list only notes that there are more.
+fn push<T: PartialEq>(list: &mut Vec<T>, counts: &mut BTreeMap<String, Option<u64>>, name: &str, item: T, max: usize) {
+    if list.contains(&item) {
+        return;
     }
+    if list.len() < max {
+        list.push(item);
+    } else if !matches!(counts.get(name), Some(Some(count)) if *count > max as u64) {
+        counts.insert(name.into(), None);
+    }
+}
+
+/// How many a list stands for, and whether it names fewer.
+fn list_count(counts: &BTreeMap<String, Option<u64>>, name: &str, listed: usize) -> Value {
+    let listed = listed as u64;
+    let count = match counts.get(name) {
+        Some(None) => None,
+        Some(Some(count)) => Some(listed.max(*count)),
+        None => Some(listed),
+    };
+    json!({"count": count, "more": count.is_none_or(|count| count > listed)})
 }
 
 const FIXED: &str = "Fixed for this kind";
@@ -528,21 +571,21 @@ impl<K: Kind> Finding<K> {
 
     pub fn event(mut self, event: EventRef) -> Self {
         if !event.id.is_empty() && !self.refs.events.iter().any(|known| known.id == event.id) {
-            push(&mut self.refs.events, event, MAX_EVENTS);
+            push(&mut self.refs.events, &mut self.refs.counts, Part::Events.name(), event, MAX_EVENTS);
         }
         self
     }
 
     pub fn sensor(mut self, sensor: &str) -> Self {
         if !sensor.is_empty() {
-            push(&mut self.refs.sensors, sensor.to_string(), MAX_FEW);
+            push(&mut self.refs.sensors, &mut self.refs.counts, Part::Sensors.name(), sensor.to_string(), MAX_FEW);
         }
         self
     }
 
     pub fn session(mut self, session: &str) -> Self {
         if !session.is_empty() {
-            push(&mut self.refs.sessions, session.to_string(), MAX_FEW);
+            push(&mut self.refs.sessions, &mut self.refs.counts, Part::Sessions.name(), session.to_string(), MAX_FEW);
         }
         self
     }
@@ -550,14 +593,14 @@ impl<K: Kind> Finding<K> {
     /// An attacker's address. One of the fleet's own is not a source.
     pub fn source(mut self, ip: &str) -> Self {
         if ip.parse::<std::net::IpAddr>().is_ok() && !crate::events::is_fleet_address(ip) {
-            push(&mut self.refs.sources, ip.to_string(), MAX_MANY);
+            push(&mut self.refs.sources, &mut self.refs.counts, Part::Sources.name(), ip.to_string(), MAX_MANY);
         }
         self
     }
 
     pub fn network(mut self, cidr: &str) -> Self {
         if !cidr.is_empty() {
-            push(&mut self.refs.networks, cidr.to_string(), MAX_FEW);
+            push(&mut self.refs.networks, &mut self.refs.counts, Part::Networks.name(), cidr.to_string(), MAX_FEW);
         }
         self
     }
@@ -565,21 +608,21 @@ impl<K: Kind> Finding<K> {
     /// A file by its SHA-256. Anything else is not taken for one.
     pub fn file(mut self, sha256: &str, md5: &str) -> Self {
         if is_sha256(sha256) {
-            push(&mut self.refs.files, FileRef { sha256: sha256.to_lowercase(), md5: md5.to_lowercase() }, MAX_FEW);
+            push(&mut self.refs.files, &mut self.refs.counts, Part::Files.name(), FileRef { sha256: sha256.to_lowercase(), md5: md5.to_lowercase() }, MAX_FEW);
         }
         self
     }
 
     pub fn record(mut self, store: &str, id: &str) -> Self {
         if !id.is_empty() {
-            push(&mut self.refs.records, RecordRef { store: store.into(), id: id.into() }, MAX_FEW);
+            push(&mut self.refs.records, &mut self.refs.counts, Part::Records.name(), RecordRef { store: store.into(), id: id.into() }, MAX_FEW);
         }
         self
     }
 
     pub fn rule(mut self, rule: &str) -> Self {
         if !rule.is_empty() {
-            push(&mut self.refs.rules, rule.to_string(), MAX_MANY);
+            push(&mut self.refs.rules, &mut self.refs.counts, RULES, rule.to_string(), MAX_MANY);
         }
         self
     }
@@ -592,7 +635,7 @@ impl<K: Kind> Finding<K> {
     pub fn fact(mut self, label: &str, value: impl std::fmt::Display) -> Self {
         let value = shorten(&value.to_string(), MAX_FACT_CHARS);
         if !value.is_empty() {
-            push(&mut self.refs.facts, Fact { label: label.into(), value, time: false }, MAX_FACTS);
+            push(&mut self.refs.facts, &mut self.refs.counts, Part::Facts.name(), Fact { label: label.into(), value, time: false }, MAX_FACTS);
         }
         self
     }
@@ -600,7 +643,7 @@ impl<K: Kind> Finding<K> {
     /// A fact that is a time, as the record holds it (RFC 3339).
     pub fn fact_at(mut self, label: &str, at: &str) -> Self {
         if !at.is_empty() {
-            push(&mut self.refs.facts, Fact { label: label.into(), value: at.into(), time: true }, MAX_FACTS);
+            push(&mut self.refs.facts, &mut self.refs.counts, Part::Facts.name(), Fact { label: label.into(), value: at.into(), time: true }, MAX_FACTS);
         }
         self
     }
@@ -610,6 +653,54 @@ impl<K: Kind> Finding<K> {
     pub fn to_look_up(mut self, version: &str) -> Self {
         self.looked_up_for = format!("{REFS_VERSION} {version}");
         self
+    }
+
+    /// How many there are in all, for a list that may name fewer.
+    pub fn in_all(mut self, part: Part, count: u64) -> Self {
+        let known = self.refs.counts.get(part.name()).copied().flatten().unwrap_or(0);
+        self.refs.counts.insert(part.name().into(), Some(count.max(known)));
+        self
+    }
+
+    /// There are more than the list names, and nobody counted them.
+    pub fn and_more(mut self, part: Part) -> Self {
+        self.refs.counts.entry(part.name().into()).or_insert(None);
+        self
+    }
+
+    /// `{count, more}` of every list but the events, whose count is their own.
+    pub fn list_counts(&self) -> Value {
+        let (refs, count) = (&self.refs, |part: Part, listed: usize| (part.name().to_string(), list_count(&self.refs.counts, part.name(), listed)));
+        let mut counts: serde_json::Map<String, Value> = [
+            count(Part::Sensors, refs.sensors.len()),
+            count(Part::Sessions, refs.sessions.len()),
+            count(Part::Sources, refs.sources.len()),
+            count(Part::Networks, refs.networks.len()),
+            count(Part::Files, refs.files.len()),
+            count(Part::Records, refs.records.len()),
+            count(Part::Facts, refs.facts.len()),
+        ]
+        .into_iter()
+        .collect();
+        counts.insert(RULES.into(), list_count(&refs.counts, RULES, refs.rules.len()));
+        Value::Object(counts)
+    }
+
+    /// The record behind the finding and its time; nothing for a time that
+    /// cannot be read.
+    pub fn made_by(mut self, what: &str, at: &str) -> Self {
+        self.refs.made_by = moment(at).map(|at| MadeBy { what: what.into(), at: at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true) });
+        self
+    }
+
+    /// What a reader has to know about the time of one of the events.
+    pub fn event_note(&self, event: &EventRef) -> String {
+        let at = moment(&event.at);
+        if let Some(made) = self.refs.made_by.as_ref().filter(|made| at.is_some() && at > moment(&made.at)) {
+            return format!("after this {}", made.what);
+        }
+        let first = self.refs.facts.iter().any(|fact| fact.label == FIRST_DELIVERY && fact.value == event.at);
+        if first && self.refs.events.len() > 1 { "first delivery".into() } else { String::new() }
     }
 
     /// Takes back what was said to be missing.
@@ -669,9 +760,17 @@ impl<K: Kind> Finding<K> {
                 file.md5 = known.md5.clone();
             }
         }
+        self.refs.made_by = self.refs.made_by.or_else(|| old.refs.made_by.clone());
+        for (name, count) in &old.refs.counts {
+            match (self.refs.counts.get(name).copied().flatten(), count) {
+                (None, _) => _ = self.refs.counts.insert(name.clone(), *count),
+                (Some(new), Some(old)) if *old > new => _ = self.refs.counts.insert(name.clone(), Some(*old)),
+                _ => {}
+            }
+        }
         for fact in &old.refs.facts {
             match self.refs.facts.iter_mut().find(|known| known.label == fact.label) {
-                None => push(&mut self.refs.facts, fact.clone(), MAX_FACTS),
+                None => push(&mut self.refs.facts, &mut self.refs.counts, Part::Facts.name(), fact.clone(), MAX_FACTS),
                 Some(known) if fact.time && fact.label.starts_with("First") => known.value = fact.value.clone().min(known.value.clone()),
                 Some(known) if fact.time && fact.label.starts_with("Last") => known.value = fact.value.clone().max(known.value.clone()),
                 Some(known) if shrunk && fact.label == "Commands" => *known = fact.clone(),
@@ -791,6 +890,15 @@ fn has_internal_id(text: &str) -> bool {
     text.split(|c: char| !c.is_ascii_hexdigit()).any(|run| run.len() >= 24)
 }
 
+/// Pages an administrator alone can open.
+const ADMIN_PAGES: &[&str] = &["/dead-letters"];
+
+/// The link for whoever asks: none to a page a view-only account cannot open.
+/// The finding's reason says why.
+pub fn link_for_reader(link: &str) -> &str {
+    if ADMIN_PAGES.contains(&link) && crate::credential_view::accounts_only() { "" } else { link }
+}
+
 /// Pages that are one thing by themselves.
 const WHOLE_PAGES: &[&str] = &["/source-health", "/dead-letters"];
 
@@ -870,7 +978,9 @@ pub fn alert_mapping() -> Value {
             "rules": keyword,
             "query": stored_only,
             "facts": stored_only,
-            "missing": stored_only
+            "missing": stored_only,
+            "counts": stored_only,
+            "made_by": stored_only
         }}
     }})
 }
@@ -933,5 +1043,22 @@ mod tests {
         }
         assert!(serde_json::to_string(&finding.stored()).unwrap().len() < 12_000);
         assert_eq!(finding.refs.events.len(), MAX_EVENTS);
+        assert_eq!(finding.list_counts()["sensors"], json!({"count": null, "more": true}));
+        assert_eq!(finding.list_counts()["sessions"], json!({"count": 0, "more": false}));
+    }
+
+    #[test]
+    fn a_cut_list_says_how_many_there_are() {
+        let named = |from: u32, to: u32| (from..to).fold(Finding::new(AlertKind::Yara, "x"), |finding, n| finding.session(&format!("s{n}")));
+        let counted = |finding: &Finding| finding.list_counts()["sessions"].clone();
+        assert_eq!(counted(&named(0, 10)), json!({"count": 10, "more": false}));
+        assert_eq!(counted(&named(0, 10).in_all(Part::Sessions, 13)), json!({"count": 13, "more": true}));
+        assert_eq!(counted(&named(0, 13).in_all(Part::Sessions, 13)), json!({"count": 13, "more": true}));
+        // Ten were known and ten others come: nobody counted these together.
+        assert_eq!(counted(&named(5, 15).in_all(Part::Sessions, 10).keeping(&named(0, 10))), json!({"count": null, "more": true}));
+        // The larger count stays when events expire.
+        assert_eq!(counted(&named(0, 3).in_all(Part::Sessions, 3).keeping(&named(0, 10).in_all(Part::Sessions, 13))), json!({"count": 13, "more": true}));
+        let stored = named(0, 10).in_all(Part::Sessions, 13).stored();
+        assert_eq!(stored["Refs"]["counts"], json!({"sessions": 13}));
     }
 }
