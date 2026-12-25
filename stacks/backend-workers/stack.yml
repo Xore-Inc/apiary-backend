@@ -82,7 +82,7 @@ services:
       HONEYPOT_SELF_IPS_FILE: /run/secrets/self_ips
       HONEYPOT_FLEET_SERVICE_PORTS: ""
       BACKEND_ROLE: worker
-      WORKER_LOOPS: alert-notifier,attacker-identity,agent-intrusion,correlator,dashboard-rollups,threat-intel,workbench-reconcile,zeek-proxy-attribution
+      WORKER_LOOPS: alert-notifier,attacker-identity,agent-intrusion,correlator,dashboard-rollups,threat-intel,workbench-reconcile,zeek-proxy-attribution,refs-backfill
       WORKBENCH_RECONCILE_INTERVAL_SECONDS: "60"
       ROLLUP_RUN_INTERVAL_SECS: "300"
       ZEEK_PROXY_ATTRIBUTION_INTERVAL_SECONDS: "120"
