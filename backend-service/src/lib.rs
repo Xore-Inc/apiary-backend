@@ -33,6 +33,8 @@ use serde::Serialize;
 use std::sync::Arc;
 
 pub mod aggregates;
+pub mod alert_detail;
+pub mod alert_findings;
 pub mod analysis_runs;
 pub mod attackers_page;
 pub mod artifacts;
@@ -40,6 +42,7 @@ pub mod attacker_identity;
 pub mod backend_tls;
 pub mod caller_limits;
 pub mod audit;
+pub mod canary_values;
 pub mod canarytokens;
 pub mod charts;
 pub mod config;
@@ -70,6 +73,7 @@ pub mod display;
 pub mod display_regions;
 pub mod events;
 pub mod facets;
+pub mod finding;
 pub mod fleet;
 pub mod exports;
 pub mod fusion;
@@ -98,6 +102,7 @@ pub mod payload_bytes;
 pub mod payload_analysis;
 pub mod payload_detail;
 mod payload_sandbox;
+pub mod payload_signers;
 pub mod payload_static;
 pub mod payload_inventory;
 pub mod payload_kind;
@@ -156,6 +161,7 @@ pub mod secrets_boundary;
 pub mod service_identity;
 pub mod services_control;
 pub mod session;
+pub mod session_scope;
 pub mod overview_page;
 pub mod page_compose;
 pub mod source_group;
@@ -169,12 +175,15 @@ pub mod ioc_correlation;
 pub mod reputation;
 pub mod threat_intel;
 pub mod topology;
+pub mod trail;
 pub mod trust;
 mod viewer_search;
 #[cfg(test)]
 mod error_scrub_router_tests;
 #[cfg(test)]
 mod caller_limits_router_tests;
+#[cfg(test)]
+mod test_store;
 #[cfg(test)]
 mod trust_router_tests;
 #[cfg(test)]
@@ -741,8 +750,7 @@ async fn service_gate(
         .extensions_mut()
         .insert(trust::ActorBinding::new(trust::AssertionMode::Enforce, None, false, format!("{method} {route}")));
     request.extensions_mut().insert(identity);
-    let response = credential_view::scope(true, next.run(request)).await;
-    credential_view::redact_response(response).await
+    credential_view::viewer_answer(state, request, next).await
 }
 
 /// Steps 2 to 4 above, for a request whose credential is already known.
@@ -769,7 +777,7 @@ async fn gate(
             return refuse(StatusCode::UNAUTHORIZED, reason.into(), caller.name(), &method, &route);
         }
         would_refuse(identity_mode, "enforce", reason, caller.name(), &method, &route);
-        return caller_gate(caller, matched.as_deref(), request, next).await;
+        return caller_gate(state, caller, matched.as_deref(), request, next).await;
     }
     if trust.mode == trust::AssertionMode::Off {
         request.extensions_mut().insert(trust::ActorBinding::off());
@@ -899,8 +907,7 @@ async fn gate(
     if !accounts_only {
         return next.run(request).await;
     }
-    let response = credential_view::scope(true, next.run(request)).await;
-    credential_view::redact_response(response).await
+    credential_view::viewer_answer(state, request, next).await
 }
 
 
@@ -912,6 +919,7 @@ async fn gate(
 /// is redacted exactly as a viewer's (`credential_view`). It is never an
 /// operator and never an admin read.
 async fn caller_gate(
+    state: &AppState,
     caller: trust::Caller,
     matched: Option<&str>,
     mut request: axum::extract::Request,
@@ -939,8 +947,7 @@ async fn caller_gate(
     request
         .extensions_mut()
         .insert(trust::ActorBinding::new(trust::AssertionMode::Enforce, None, false, route));
-    let response = credential_view::scope(true, next.run(request)).await;
-    credential_view::redact_response(response).await
+    credential_view::viewer_answer(state, request, next).await
 }
 
 /// Which part of this binary a process runs (#4235). `api` (the default)
@@ -1284,6 +1291,10 @@ pub fn api_router() -> ContractRouter {
         .routes(utoipa_axum::routes!(replay::replay_cast))
         .routes(utoipa_axum::routes!(replay::replay_raw))
         .routes(utoipa_axum::routes!(stores::alerts))
+        // APIARY#5328: one alert with everything it is about.
+        .routes(utoipa_axum::routes!(alert_detail::detail))
+        // The same for every other finding, and from an event, session, address or file back to them.
+        .routes(utoipa_axum::routes!(trail::trail))
         .routes(utoipa_axum::routes!(stores::acknowledge))
         .routes(utoipa_axum::routes!(stores::acknowledge_all))
         .routes(utoipa_axum::routes!(canarytokens::types))
@@ -1310,6 +1321,8 @@ pub fn api_router() -> ContractRouter {
         .routes(utoipa_axum::routes!(payload_detail::raw))
         // apiary-dashboard#596: the Static tab's whole static analysis, one read.
         .routes(utoipa_axum::routes!(payload_static::static_analysis))
+        // #4668: payloads signed with one certificate.
+        .routes(utoipa_axum::routes!(payload_signers::by_signer))
         // apiary-dashboard#596/#580: the payload's run view, its runs and the selected one.
         .routes(utoipa_axum::routes!(payload_runs::runs))
         // apiary-dashboard#579: the payload analysis page's sub-pages, one read each.

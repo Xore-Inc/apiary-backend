@@ -180,11 +180,11 @@ fn asn_body(asn: i64) -> Value {
     })
 }
 
-fn session_summary_body(id: &str) -> Value {
+fn session_summary_body(session: Value) -> Value {
     json!({
         "size": 0,
         "track_total_hits": true,
-        "query": event_scope(vec![any_of(SESSION_FIELDS, id)]),
+        "query": event_scope(vec![session]),
         "aggs": {
             "first": {"min": {"field": "@timestamp"}},
             "last": {"max": {"field": "@timestamp"}},
@@ -198,16 +198,48 @@ fn session_summary_body(id: &str) -> Value {
 /// Payload delivery is keyed on `honeypot.canonical_shasum`, the field the
 /// IP profile's "payloads" aggregation and the payload cluster use. Plain
 /// `honeypot.shasum` also carries TTY-recording hashes (events.rs `shasum`).
-fn payload_delivery_body(hash: &str) -> Value {
+fn payload_delivery_body(names: &[String]) -> Value {
     let mut aggs = session_aggs();
     aggs["sources"] = json!({"terms": {"field": "source.ip", "size": 50}});
     json!({
         "size": 100,
         "track_total_hits": true,
         "sort": [{"@timestamp": {"order": "desc"}}],
-        "query": event_scope(vec![json!({"term": {"honeypot.canonical_shasum": hash}})]),
+        "query": event_scope(vec![json!({"terms": {"honeypot.canonical_shasum": names}})]),
         "aggs": aggs
     })
+}
+
+/// Every name the events can give one captured file: the hash itself and, from
+/// the inventory, the other of its SHA-256 and MD5. Dionaea's events name a
+/// file by its MD5 (APIARY#5328). Without an inventory entry it is the hash.
+pub struct FileNames {
+    pub all: Vec<String>,
+    /// The inventory has the file.
+    pub known: bool,
+}
+
+pub async fn file_names(state: &AppState, hash: &str) -> anyhow::Result<FileNames> {
+    let entry = state.es.get_doc_fields("dashboard-payload-inventory-v1", hash, "sha256,md5").await?;
+    let mut known = entry.is_some();
+    let mut entry = entry.unwrap_or_default();
+    if hash.len() == 32 && entry["sha256"].as_str().is_none_or(str::is_empty) {
+        // The inventory names a file by its SHA-256 and keeps the MD5 beside it.
+        let body = json!({"size": 1, "_source": ["sha256", "md5"], "query": {"bool": {
+            "should": [{"term": {"md5.keyword": hash}}, {"term": {"md5": hash}}], "minimum_should_match": 1, "must_not": [{"ids": {"values": [hash]}}]
+        }}});
+        let mut answer = state.es.search_index(&["dashboard-payload-inventory-v1"], body).await?;
+        if let Some(found) = answer["hits"]["hits"].get_mut(0) {
+            (entry, known) = (found["_source"].take(), true);
+        }
+    }
+    let mut names = vec![hash.to_string()];
+    for name in [&entry["sha256"], &entry["md5"]].into_iter().filter_map(Value::as_str) {
+        if !name.is_empty() && !names.iter().any(|known| known == name) {
+            names.push(name.to_string());
+        }
+    }
+    Ok(FileNames { all: names, known })
 }
 
 fn asn_number(id: &str) -> Result<i64, (StatusCode, String)> {
@@ -389,7 +421,7 @@ fn fallback_exclusion(field: &str) -> Value {
     let mut own = crate::dashboard::self_addresses();
     own.extend(["0.0.0.0", "::1", "::"].map(String::from));
     let mut clauses = vec![json!({"terms": {field: own}})];
-    clauses.extend(fleet_prefixes().into_iter().map(|prefix| json!({"prefix": {field: prefix}})));
+    clauses.extend(fleet_prefixes().into_iter().map(|prefix| crate::viewer_search::decides_nothing(json!({"prefix": {field: prefix}}))));
     json!({"bool": {"must_not": clauses}})
 }
 
@@ -621,7 +653,12 @@ fn wildcard_escape(text: &str) -> String {
     })
 }
 
-fn wildcard(path: &str, text: &str) -> Value {
+/// The catalogue's text filter on one field: any part of a value, and for a
+/// viewer a whole value (`viewer_search`).
+fn holds_text(path: &str, text: &str) -> Value {
+    if crate::credential_view::accounts_only() {
+        return json!({"match": {path: {"query": text, "operator": "and", "lenient": true}}});
+    }
     json!({"wildcard": {path: {"value": format!("*{}*", wildcard_escape(text)), "case_insensitive": true}}})
 }
 
@@ -669,7 +706,7 @@ fn catalog_aggs(def: &IocKindDef, q: Option<&str>, size: u64) -> Vec<(String, Va
             .map(|(index, field)| {
                 let mut filters = field_presence(field);
                 if let Some(q) = q {
-                    filters.push(wildcard(field.path, q));
+                    filters.push(holds_text(field.path, q));
                 }
                 let mut must_not = secret.clone();
                 must_not.extend(field_exceptions(field));
@@ -683,7 +720,7 @@ fn catalog_aggs(def: &IocKindDef, q: Option<&str>, size: u64) -> Vec<(String, Va
         IocShape::Credential => {
             let mut filters = vec![json!({"bool": {"should": [{"exists": {"field": USER_FIELD}}, {"exists": {"field": PASS_FIELD}}], "minimum_should_match": 1}})];
             if let Some(q) = q {
-                filters.push(json!({"bool": {"should": [wildcard(USER_FIELD, q), wildcard(PASS_FIELD, q)], "minimum_should_match": 1}}));
+                filters.push(json!({"bool": {"should": [holds_text(USER_FIELD, q), holds_text(PASS_FIELD, q)], "minimum_should_match": 1}}));
             }
             let agg = json!({
                 "filter": {"bool": {"filter": filters, "must_not": secret}},
@@ -1078,13 +1115,15 @@ fn ioc_detail_response(def: &IocKindDef, value: &str, range: &str, result: &Valu
 #[utoipa::path(get, path = "/api/v1/ioc/catalog", summary = "Indicators seen, by kind, aggregated from the event indices.",
     params(
         ("kind" = inline(Option<String>), Query, description = "Only this kind: hash, domain, url, credential, command, fingerprint, cve, technique, signature, username or password. Default all eleven."),
-        ("q" = inline(Option<String>), Query, description = "Case-insensitive substring filter on the indicator value."),
+        ("q" = inline(Option<String>), Query, description = "Case-insensitive substring filter on the indicator value; for a viewer, whole words of it or the whole value."),
         ("size" = inline(Option<u64>), Query, description = "Values per kind, 1-100 (default 25)."),
         ("range" = inline(Option<String>), Query, description = "1h, 6h, 24h, 7d (default) or 30d.")
     ),
     responses(
         (status = 200, description = "{range, size, kinds: {<kind>: [{id, kind, value, events, sources, sessions, first_seen, last_seen}]}, truncated: [kind]}, busiest value first. Every kind is present (empty list when nothing was seen); `truncated` names kinds with more values than `size`. `sources` counts distinct source.ip. Credential values are `user:password` (password-only is `:password`); sensors whose stored passwords are scrubbed (http-honeypot, cisco-asa-honeypot) are excluded from credential and password rows. Fleet addresses are excluded.", body = inline(serde_json::Value), content_type = "application/json"),
         (status = 400, description = "Unknown kind, bad size or bad range.", body = String),
+        (status = 403, description = "A viewer: the search text asks for a part of a word (`*`, `?`); the text says so.", body = String, content_type = "text/plain"),
+        (status = 503, description = "A viewer: the search took longer than 10 seconds, or too many viewers' searches are running; the text says which.", body = String, content_type = "text/plain"),
         (status = 502, description = "Elasticsearch failed.", body = String)
     ), security(("serviceToken" = [])))]
 pub async fn ioc_catalog(State(state): State<AppState>, Query(query): Query<IocCatalogQuery>) -> Response {
@@ -1105,6 +1144,7 @@ pub async fn ioc_catalog(State(state): State<AppState>, Query(query): Query<IocC
         // A viewer's answer has no credential and password rows, so a
         // viewer's text is not looked up in them either.
         defs.retain(|def| !def.secret);
+        crate::viewer_search::whole_words(q.unwrap_or_default())?;
     }
     let body = catalog_body(&range, &defs, q, size);
     // #3910: the dashboard's catalog request (every kind, `range=30d`,
@@ -1315,7 +1355,9 @@ enum Entity {
     Ip(String),
     Cidr(String),
     Asn(i64),
-    Session(String),
+    /// `events`: the query for the session's events (session_scope.rs), once
+    /// resolved.
+    Session { id: String, events: Option<Value> },
     Payload(String),
     /// `attackers-v1` document id, with the addresses it holds once resolved.
     Identity { id: String, ips: Vec<String> },
@@ -1334,7 +1376,7 @@ impl Entity {
             Entity::Ip(_) => "ip",
             Entity::Cidr(_) => "cidr",
             Entity::Asn(_) => "asn",
-            Entity::Session(_) => "session",
+            Entity::Session { .. } => "session",
             Entity::Payload(_) => "payload",
             Entity::Identity { .. } => "identity",
             Entity::Campaign(_) => "campaign",
@@ -1345,7 +1387,7 @@ impl Entity {
 
     fn value(&self) -> String {
         match self {
-            Entity::Ip(v) | Entity::Cidr(v) | Entity::Session(v) | Entity::Payload(v) | Entity::Campaign(v) => v.clone(),
+            Entity::Ip(v) | Entity::Cidr(v) | Entity::Session { id: v, .. } | Entity::Payload(v) | Entity::Campaign(v) => v.clone(),
             Entity::Asn(n) => n.to_string(),
             Entity::Identity { id, .. } => id.clone(),
             Entity::Cluster { kind, value } | Entity::Ioc { kind, value, .. } => format!("{kind}:{value}"),
@@ -1429,7 +1471,7 @@ fn parse_entity(raw: &str) -> Result<Entity, (StatusCode, String)> {
                 "ip" | "source" => rest.parse::<IpAddr>().map(|ip| Entity::Ip(ip.to_string())).map_err(|_| bad_entity("invalid ip")),
                 "cidr" | "network" | "net" => valid_cidr(rest).map(Entity::Cidr).ok_or_else(|| bad_entity("invalid cidr")),
                 "asn" => asn_number(rest).map(Entity::Asn),
-                "session" => Ok(Entity::Session(rest.to_string())),
+                "session" => Ok(Entity::Session { id: rest.to_string(), events: None }),
                 "payload" | "hash" | "sha256" => Ok(Entity::Payload(rest.to_ascii_lowercase())),
                 "identity" => Ok(Entity::Identity { id: rest.to_string(), ips: vec![] }),
                 "campaign" => valid_cidr(rest).map(Entity::Campaign).ok_or_else(|| bad_entity("campaign ids are CIDRs")),
@@ -1454,7 +1496,7 @@ fn parse_entity(raw: &str) -> Result<Entity, (StatusCode, String)> {
     if raw.contains(':') {
         return Err(bad_entity("unknown entity kind; use ip:, cidr:, asn:, session:, payload:, identity:, campaign:, cluster: or ioc:"));
     }
-    Ok(Entity::Session(raw.to_string()))
+    Ok(Entity::Session { id: raw.to_string(), events: None })
 }
 
 /// `source.ip` matches the address, or the sensor's own `honeypot.src_ip` when
@@ -1475,7 +1517,8 @@ fn entity_clause(entity: &Entity) -> Value {
         Entity::Ip(ip) => ip_match(ip),
         Entity::Cidr(cidr) | Entity::Campaign(cidr) => json!({"term": {"source.ip": cidr}}),
         Entity::Asn(asn) => json!({"term": {"source.as.asn": asn}}),
-        Entity::Session(id) => any_of(SESSION_FIELDS, id),
+        Entity::Session { events: Some(events), .. } => events.clone(),
+        Entity::Session { id, .. } => any_of(SESSION_FIELDS, id),
         Entity::Payload(hash) => json!({"term": {"honeypot.canonical_shasum": hash}}),
         Entity::Identity { ips, .. } if ips.is_empty() => json!({"match_none": {}}),
         Entity::Identity { ips, .. } => json!({"terms": {"source.ip": ips}}),
@@ -1527,6 +1570,10 @@ async fn resolve_entity(state: &AppState, entity: Entity) -> Result<Entity, (Sta
         Entity::Campaign(cidr) => {
             state.es.get_doc("campaigns-v1", &cidr).await.map_err(bad_gateway)?.ok_or_else(missing)?;
             Ok(Entity::Campaign(cidr))
+        }
+        Entity::Session { id, .. } => {
+            let events = Some(crate::session_scope::resolve(state, &id).await.map_err(bad_gateway)?.clause());
+            Ok(Entity::Session { id, events })
         }
         Entity::Ioc { kind, value, .. } => {
             let detected = match ioc_kind(&kind) {
@@ -1754,7 +1801,7 @@ pub async fn entity_timeline(State(state): State<AppState>, Path(id): Path<Strin
     let hits = hits_of(&events);
     let (ids, sessions) = (hit_ids(&hits), {
         let mut sessions = hit_sessions(&hits);
-        if let Entity::Session(own) = &entity {
+        if let Entity::Session { id: own, .. } = &entity {
             sessions.push(own.clone());
         }
         sessions
@@ -2108,7 +2155,7 @@ fn scope_groups(entity: &Entity, scope: &Value) -> Vec<Value> {
     let own = |kind: &str| -> Option<String> {
         match (entity, kind) {
             (Entity::Ip(ip), "source") => Some(ip.clone()),
-            (Entity::Session(session), "session") => Some(session.clone()),
+            (Entity::Session { id, .. }, "session") => Some(id.clone()),
             (Entity::Payload(hash), "payload") => Some(hash.clone()),
             (Entity::Asn(asn), "asn") => Some(asn.to_string()),
             _ => None,
@@ -2318,7 +2365,8 @@ pub async fn asn(State(state): State<AppState>, Path(id): Path<String>) -> Respo
 #[utoipa::path(get, path = "/api/v1/investigate/session/{id}/summary", summary = "One session summary, aggregated from its events.", params(("id" = inline(String), Path, description = "Session id.")), responses((status = 200, description = "{id, events, first, last, sensors, commands, sources} over EVENT_INDICES.", body = inline(serde_json::Value), content_type = "application/json"), (status = 404, description = "No such session.", body = inline(serde_json::Value), content_type = "application/json"), (status = 502, description = "Elasticsearch failed.", body = String)), security(("serviceToken" = [])))]
 pub async fn session_summary(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     let id = validate_id(id)?;
-    let result = state.es.search(session_summary_body(&id)).await.map_err(bad_gateway)?;
+    let scope = crate::session_scope::resolve(&state, &id).await.map_err(bad_gateway)?;
+    let result = state.es.search(session_summary_body(scope.clause())).await.map_err(bad_gateway)?;
     if total(&result) == 0 {
         return Ok((StatusCode::NOT_FOUND, Json(Value::Null)));
     }
@@ -2333,10 +2381,11 @@ pub async fn session_summary(State(state): State<AppState>, Path(id): Path<Strin
     }))))
 }
 
-#[utoipa::path(get, path = "/api/v1/payloads/{id}/delivery", summary = "Events, sessions and sources that carried one payload hash.", params(("id" = inline(String), Path, description = "Payload SHA-256 (honeypot.canonical_shasum).")), responses((status = 200, description = "{total, events (newest 100), sessions: [{session, events, first, last}], sources: [{key, count}]}.", body = inline(serde_json::Value), content_type = "application/json"), (status = 404, description = "No event carries this payload hash.", body = inline(serde_json::Value), content_type = "application/json"), (status = 502, description = "Elasticsearch failed.", body = String)), security(("serviceToken" = [])))]
+#[utoipa::path(get, path = "/api/v1/payloads/{id}/delivery", summary = "Events, sessions and sources that carried one payload hash.", params(("id" = inline(String), Path, description = "Payload SHA-256. Events that name the file by its MD5 (Dionaea) are found through the inventory.")), responses((status = 200, description = "{total, events (newest 100), sessions: [{session, events, first, last}], sources: [{key, count}]}.", body = inline(serde_json::Value), content_type = "application/json"), (status = 404, description = "No event carries this payload hash.", body = inline(serde_json::Value), content_type = "application/json"), (status = 502, description = "Elasticsearch failed.", body = String)), security(("serviceToken" = [])))]
 pub async fn payload_delivery(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     let hash = validate_id(id)?;
-    let result = state.es.search(payload_delivery_body(&hash)).await.map_err(bad_gateway)?;
+    let names = file_names(&state, &hash).await.map_err(bad_gateway)?.all;
+    let result = state.es.search(payload_delivery_body(&names)).await.map_err(bad_gateway)?;
     if total(&result) == 0 {
         return Ok((StatusCode::NOT_FOUND, Json(Value::Null)));
     }
@@ -2439,7 +2488,7 @@ mod tests {
 
     #[test]
     fn session_summary_matches_every_session_id_field() {
-        let rendered = rendered(&session_summary_body("abd1cc2740ad")["query"]);
+        let rendered = rendered(&session_summary_body(any_of(SESSION_FIELDS, "abd1cc2740ad"))["query"]);
         for field in SESSION_FIELDS {
             assert!(rendered.contains(field), "{field} missing: {rendered}");
         }
@@ -2447,8 +2496,8 @@ mod tests {
 
     #[test]
     fn payload_delivery_keys_on_the_canonical_payload_hash() {
-        let body = payload_delivery_body("4293c1d8");
-        assert!(rendered(&body["query"]).contains("\"honeypot.canonical_shasum\":\"4293c1d8\""));
+        let body = payload_delivery_body(&["4293c1d8".into(), "d41d8cd9".into()]);
+        assert!(rendered(&body["query"]).contains("\"honeypot.canonical_shasum\":[\"4293c1d8\",\"d41d8cd9\"]"));
         assert_eq!(body["aggs"]["sources"]["terms"]["field"], "source.ip");
         assert_eq!(body["aggs"]["sessions"]["terms"]["field"], "honeypot.session");
     }
@@ -2788,7 +2837,7 @@ mod tests {
         assert_eq!(parse_entity("cidr:203.0.113.0/24").unwrap(), Entity::Cidr("203.0.113.0/24".into()));
         assert_eq!(parse_entity("network:203.0.113.0/24").unwrap(), Entity::Cidr("203.0.113.0/24".into()));
         assert_eq!(parse_entity("asn:AS13335").unwrap(), Entity::Asn(13335));
-        assert_eq!(parse_entity("session:abd1cc2740ad").unwrap(), Entity::Session("abd1cc2740ad".into()));
+        assert_eq!(parse_entity("session:abd1cc2740ad").unwrap(), Entity::Session { id: "abd1cc2740ad".into(), events: None });
         assert_eq!(parse_entity("payload:ABCDEF").unwrap(), Entity::Payload("abcdef".into()));
         assert_eq!(parse_entity("hash:ab").unwrap(), Entity::Payload("ab".into()));
         assert_eq!(parse_entity("identity:e69").unwrap(), Entity::Identity { id: "e69".into(), ips: vec![] });
@@ -2807,7 +2856,7 @@ mod tests {
         assert_eq!(parse_entity("as13335").unwrap(), Entity::Asn(13335));
         let sha = "4293c1d8574dc87c58360d6bac3daa182f64f7785c9d41da5e0741d2b1817fc7";
         assert_eq!(parse_entity(sha).unwrap(), Entity::Payload(sha.into()));
-        assert_eq!(parse_entity("abd1cc2740ad").unwrap(), Entity::Session("abd1cc2740ad".into()));
+        assert_eq!(parse_entity("abd1cc2740ad").unwrap(), Entity::Session { id: "abd1cc2740ad".into(), events: None });
     }
 
     #[test]
@@ -2843,7 +2892,7 @@ mod tests {
         assert!(rendered(&entity_clause(&Entity::Cidr("203.0.113.0/24".into()))).contains("\"source.ip\":\"203.0.113.0/24\""));
         assert!(rendered(&entity_clause(&Entity::Campaign("203.0.113.0/24".into()))).contains("\"source.ip\":\"203.0.113.0/24\""));
         assert!(rendered(&entity_clause(&Entity::Asn(13335))).contains("\"source.as.asn\":13335"));
-        let session = rendered(&entity_clause(&Entity::Session("abc".into())));
+        let session = rendered(&entity_clause(&Entity::Session { id: "abc".into(), events: None }));
         for field in SESSION_FIELDS {
             assert!(session.contains(field), "{field}");
         }
@@ -2868,7 +2917,7 @@ mod tests {
         assert!(entity_ip_clause(&Entity::Cidr("203.0.113.0/24".into()), "src_ip").is_some());
         assert!(entity_ip_clause(&Entity::Identity { id: "i".into(), ips: vec!["203.0.113.7".into()] }, "src_ip").is_some());
         assert!(entity_ip_clause(&Entity::Identity { id: "i".into(), ips: vec![] }, "src_ip").is_none());
-        assert!(entity_ip_clause(&Entity::Session("s".into()), "src_ip").is_none());
+        assert!(entity_ip_clause(&Entity::Session { id: "s".into(), events: None }, "src_ip").is_none());
         assert!(entity_ip_clause(&Entity::Asn(1), "src_ip").is_none());
     }
 
@@ -3098,7 +3147,7 @@ mod tests {
 
     #[test]
     fn related_stage_one_aggregates_every_pivot_on_the_entity_events() {
-        let body = related_scope_body(&Entity::Session("abc".into()), "now-7d");
+        let body = related_scope_body(&Entity::Session { id: "abc".into(), events: None }, "now-7d");
         assert_eq!(body["size"], 0);
         let aggs = &body["aggs"];
         assert_eq!(aggs["payloads"]["terms"]["field"], "honeypot.canonical_shasum");
@@ -3203,7 +3252,7 @@ mod tests {
         assert_eq!(find("cve").iter().map(|i| i["id"].as_str().unwrap()).collect::<Vec<_>>(), vec!["CVE-2026-24061", "CVE-2025-29927"]);
         // A session does not list itself, a payload does not list itself, an ASN does not list itself.
         let own = |entity: Entity, kind: &str| scope_groups(&entity, &scope_result()).iter().find(|g| g["kind"] == kind).unwrap()["items"].as_array().unwrap().iter().map(|i| i["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
-        assert_eq!(own(Entity::Session("s1".into()), "session"), vec!["s2"]);
+        assert_eq!(own(Entity::Session { id: "s1".into(), events: None }, "session"), vec!["s2"]);
         assert_eq!(own(Entity::Payload("aaaa".into()), "payload"), vec!["bbbb"]);
         assert!(own(Entity::Asn(13335), "asn").is_empty());
         assert!(own(Entity::Cidr("203.0.113.0/24".into()), "network").is_empty());

@@ -867,7 +867,10 @@ pub fn build_filters(q: &EventsQuery) -> Vec<Value> {
         filters.push(filter);
     }
     if let Some(shasum) = q.shasum.as_deref().filter(|v| !v.is_empty()) {
-        filters.push(json!({"term": {"honeypot.shasum": shasum}}));
+        // Dionaea writes the file's name to the second field only. A file can
+        // have two names there and here, so this takes a comma list.
+        let names: Vec<String> = shasum.split(',').map(str::trim).filter(|name| !name.is_empty()).map(String::from).collect();
+        filters.push(any_of_terms(&["honeypot.shasum", "honeypot.canonical_shasum"], &names));
     }
     if let Some(flow) = q.community_id.as_deref().filter(|v| !v.is_empty()) {
         // Promoted to a real keyword field by the ingest pipeline on every
@@ -932,6 +935,8 @@ pub fn build_filters(q: &EventsQuery) -> Vec<Value> {
         filters.push(any_of(&["honeypot.path", "honeypot.url"], path));
     }
     if let Some(session) = q.session.as_deref().filter(|v| !v.is_empty()) {
+        // Every event with the id. [`filters_for`] looks up which of them are
+        // the session's.
         filters.push(any_of(SESSION_FIELDS, session));
     }
     if let Some(asn) = q.asn.as_deref().filter(|v| !v.is_empty()) {
@@ -960,10 +965,19 @@ pub fn build_filters(q: &EventsQuery) -> Vec<Value> {
 /// runs over what a viewer is shown (`viewer_search`).
 pub async fn filters_for(state: &AppState, q: &EventsQuery) -> Result<Vec<Value>, (StatusCode, String)> {
     let text = q.q.as_deref().filter(|text| !text.is_empty());
-    let (true, Some(text)) = (accounts_only(), text) else {
-        return Ok(build_filters(q));
+    // A session's events, no others with the same id (session_scope.rs, #41).
+    let session = match q.session.as_deref().filter(|session| !session.is_empty()) {
+        Some(session) => Some(crate::session_scope::resolve(state, session).await.map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?.clause()),
+        None => None,
     };
-    let mut filters = build_filters(&EventsQuery { q: None, ..q.clone() });
+    let with_session = |mut filters: Vec<Value>| {
+        filters.extend(session.clone());
+        filters
+    };
+    let (true, Some(text)) = (accounts_only(), text) else {
+        return Ok(with_session(build_filters(&EventsQuery { session: None, ..q.clone() })));
+    };
+    let mut filters = with_session(build_filters(&EventsQuery { q: None, session: None, ..q.clone() }));
     filters.push(viewer_search::text_clause(state, crate::es::EVENT_INDICES, text, viewer_search::EVENTS).await?);
     Ok(filters)
 }
@@ -985,7 +999,7 @@ pub async fn filters_for(state: &AppState, q: &EventsQuery) -> Result<Vec<Value>
         ("kind" = inline(Option<String>), Query, description = "honeypot.event kind (command, login, ...), or a comma list."),
         ("shasum" = inline(Option<String>), Query, description = "Captured-payload hash."),
         ("community_id" = inline(Option<String>), Query, description = "One flow across every sensor that saw it."),
-        ("q" = inline(Option<String>), Query, description = "Free-text query_string, passed to Elasticsearch as-is."),
+        ("q" = inline(Option<String>), Query, description = "Free-text query_string. A viewer's text finds whole words and values; parts of words need administrator rights."),
         ("since" = inline(Option<String>), Query, description = "Go-style relative window (24h, 7d), `all` for every event on record, or a span `<start>..<end>` of two UTC instants (RFC 3339 or 2026-11-01T00:00Z)."),
         ("from" = inline(Option<String>), Query, description = "Absolute window start, RFC 3339. Replaces since."),
         ("to" = inline(Option<String>), Query, description = "Absolute window end, RFC 3339. Replaces since."),
@@ -1007,7 +1021,8 @@ pub async fn filters_for(state: &AppState, q: &EventsQuery) -> Result<Vec<Value>
         (status = 200, description = "Success.", body = inline(serde_json::Value), content_type = "application/json"),
         (status = 502, description = "Elasticsearch (or a sibling it proxies) refused or failed the query.", body = String, content_type = "text/plain"),
         (status = 400, description = "Rejected: the request was understood but its input is not acceptable.", body = String, content_type = "text/plain"),
-        (status = 403, description = "A viewer: the search text names a field only an administrator reads.", body = String, content_type = "text/plain"),
+        (status = 403, description = "A viewer: the search text names a field only an administrator reads, or asks for a part of a word (`*`, `?`, a regular expression, a fuzzy word, a comparison of texts); the text says which.", body = String, content_type = "text/plain"),
+        (status = 503, description = "A viewer: the search took longer than 10 seconds, or too many viewers' searches are running; the text says which.", body = String, content_type = "text/plain"),
     ),
     security(("serviceToken" = [])),
 )]

@@ -93,7 +93,7 @@ pub fn scope_period(
 /// field it comes from, window first. The report and its preview both build
 /// their query from this list, and the preview walks it cumulatively to name
 /// the first field that leaves nothing to report.
-fn scope_clauses(scope: &ReportScope) -> Vec<(&'static str, Value)> {
+fn scope_clauses(scope: &ReportScope, session: Option<Value>) -> Vec<(&'static str, Value)> {
     let mut clauses: Vec<(&'static str, Value)> = Vec::new();
     // No window restriction: Go's "full observation window" is bounded by
     // whatever the in-memory cache happened to retain; there's no equivalent
@@ -129,13 +129,8 @@ fn scope_clauses(scope: &ReportScope) -> Vec<(&'static str, Value)> {
     if !scope.kind.is_empty() {
         clauses.push(("type", json!({"term": {"honeypot.event": scope.kind}})));
     }
-    if !scope.session.is_empty() {
-        // The crate-wide session vocabulary, shared with events.rs and the
-        // session pane (#2119): this clause used to match only two of the
-        // three id fields, so a report scoped to a mailoney/tanner session
-        // — whose events carry honeypot.session_id — silently came back
-        // with zero matching telemetry.
-        clauses.push(("session", crate::events::any_of(crate::events::SESSION_FIELDS, &scope.session)));
+    if let Some(session) = session {
+        clauses.push(("session", session));
     }
     if !scope.text.is_empty() {
         clauses.push(("text", json!({"query_string": {"query": scope.text, "lenient": true}})));
@@ -146,8 +141,17 @@ fn scope_clauses(scope: &ReportScope) -> Vec<(&'static str, Value)> {
 /// Builds the ES bool/filter clauses for a report's scope — the same
 /// fields the Event Explorer filter bar understands (events.rs/
 /// aggregates.rs), plus the report-specific window.
-fn scope_filters(scope: &ReportScope) -> Vec<Value> {
-    scope_clauses(scope).into_iter().map(|(_, clause)| clause).collect()
+fn scope_filters(scope: &ReportScope, session: Option<Value>) -> Vec<Value> {
+    scope_clauses(scope, session).into_iter().map(|(_, clause)| clause).collect()
+}
+
+/// The events of the session a report is about, as the session's page has them
+/// (session_scope.rs, #41).
+async fn session_clause(state: &AppState, scope: &ReportScope) -> anyhow::Result<Option<Value>> {
+    if scope.session.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(crate::session_scope::resolve(state, &scope.session).await?.clause()))
 }
 
 /// Mirrors dashboard/payload_analysis.go's riskLevel — the one canonical
@@ -170,8 +174,10 @@ pub(crate) fn risk_level(score: i64) -> &'static str {
 /// sensor/signature/country/asn — the only fields reportScope.filter()
 /// actually populates on the shared `filter` type Go's version checks)
 /// must substring-match the alert's Key+Message, case-insensitive.
-fn alert_matches(key: &str, message: &str, scope: &ReportScope) -> bool {
-    let blob = format!("{key} {message}").to_lowercase();
+/// `named` are the addresses, networks and sensors the alert refers to
+/// (APIARY#5328): its message does not repeat them all.
+fn alert_matches(key: &str, message: &str, named: &str, scope: &ReportScope) -> bool {
+    let blob = format!("{key} {message} {named}").to_lowercase();
     let needles = [
         &scope.ip,
         &scope.network,
@@ -199,7 +205,12 @@ async fn operational_alerts(
         let source = &hit["_source"];
         let key = text(&source["Key"]);
         let message = text(&source["Message"]);
-        if !alert_matches(&key, &message, scope) {
+        let named: Vec<&str> = ["sources", "networks", "sensors"]
+            .iter()
+            .flat_map(|part| source["Refs"][part].as_array().into_iter().flatten())
+            .filter_map(Value::as_str)
+            .collect();
+        if !alert_matches(&key, &message, &named.join(" "), scope) {
             continue;
         }
         let acknowledged = source["Acknowledged"].as_bool().unwrap_or(false);
@@ -349,7 +360,7 @@ pub async fn report_data_for(
     title: String,
     appendix_limit: i64,
 ) -> anyhow::Result<ReportData> {
-    let filters = scope_filters(scope);
+    let filters = scope_filters(scope, session_clause(state, scope).await?);
     let filter_descriptions = describe_filters(scope);
 
     let agg_body = json!({
@@ -739,7 +750,7 @@ fn first_empty_field(result: &Value, clauses: &[(&'static str, Value)]) -> Optio
 }
 
 async fn find_empty_filter(state: &AppState, scope: &ReportScope) -> anyhow::Result<Option<PreviewEmptyFilter>> {
-    let clauses = scope_clauses(scope);
+    let clauses = scope_clauses(scope, session_clause(state, scope).await?);
     let result = state.es.search(empty_filter_body(&clauses)).await?;
     Ok(first_empty_field(&result, &clauses).map(|field| PreviewEmptyFilter {
         field: field.to_string(),
@@ -855,7 +866,7 @@ mod preview_tests {
     #[test]
     fn scope_filters_are_applied_to_the_query_and_the_period() {
         let scope = ReportScope { window: "7d".into(), ip: "203.0.113.5".into(), sensor: "suricata".into(), port: "22".into(), signature: "ET SCAN".into(), ..Default::default() };
-        let filters = scope_filters(&scope);
+        let filters = scope_filters(&scope, None);
         assert!(filters.contains(&json!({"range": {"@timestamp": {"gte": "now-7d"}}})));
         assert!(filters.contains(&json!({"term": {"source.ip": "203.0.113.5"}})));
         assert!(filters.contains(&json!({"term": {"event.sensor": "suricata"}})));
@@ -867,13 +878,13 @@ mod preview_tests {
         // No window: the same 30d fallback the query uses.
         let (from, to) = scope_period(&ReportScope::default(), now);
         assert_eq!(to - from, chrono::Duration::days(30));
-        assert!(scope_filters(&ReportScope::default()).contains(&json!({"range": {"@timestamp": {"gte": "now-30d"}}})));
+        assert!(scope_filters(&ReportScope::default(), None).contains(&json!({"range": {"@timestamp": {"gte": "now-30d"}}})));
     }
 
     #[test]
     fn the_first_cumulative_step_with_no_events_names_the_field() {
         let scope = ReportScope { window: "24h".into(), ip: "203.0.113.5".into(), port: "22".into(), ..Default::default() };
-        let clauses = scope_clauses(&scope);
+        let clauses = scope_clauses(&scope, None);
         assert_eq!(clauses.iter().map(|(f, _)| *f).collect::<Vec<_>>(), ["window", "ip", "port"]);
         let body = empty_filter_body(&clauses);
         assert_eq!(body["aggs"]["steps"]["filters"]["filters"].as_object().unwrap().len(), 3);

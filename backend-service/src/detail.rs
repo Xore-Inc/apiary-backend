@@ -421,12 +421,12 @@ pub async fn cape_raw(
     security(("serviceToken" = [])),
 )]
 /// /api/v1/github-analysis/{sha} — one publication result, ported from
-/// github_analysis.go's githubAnalysisData. Adds two fields the producer
-/// scripts never write, computed here the same way Go's dashboard layer
-/// does: `requested_by` (looked up from the audit log — this tier has no
-/// session of its own, so "who submitted this" only exists as an audit
-/// trail) and `view_url` (a validated raw.githubusercontent.com link to
-/// the rendered PDF report, when one genuinely exists).
+/// github_analysis.go's githubAnalysisData. Adds one field the producer
+/// scripts never write: `requested_by` (looked up from the audit log — this
+/// tier has no session of its own, so "who submitted this" only exists as an
+/// audit trail). There is no link to the report or to the run: both are in a
+/// private archive for these old publications, so `report_pdf` only records
+/// that one existed and the stored run links are left out.
 pub async fn github_analysis_run(
     State(state): State<AppState>,
     Path(sha): Path<String>,
@@ -439,9 +439,31 @@ pub async fn github_analysis_run(
         .map_err(bad_gateway)?
         .ok_or((StatusCode::NOT_FOUND, "not found".to_string()))?;
     let mut result = doc["github_analysis"].clone();
+    drop_archived_run_links(&mut result);
     result["requested_by"] = json!(requester_for(&state, &sha));
-    result["view_url"] = github_analysis_pdf_url(&result).map_or(Value::Null, |url| json!(url));
     Ok(Json(result))
+}
+
+/// The repository the old publications ran in was replaced, so a stored link to
+/// one of its Actions runs leads nowhere. Other links, such as a scanner's own
+/// report page, stay.
+fn drop_archived_run_links(result: &mut Value) {
+    fn drop_dead(object: &mut Value, field: &str) {
+        let Some(map) = object.as_object_mut() else { return };
+        let dead = map
+            .get(field)
+            .and_then(Value::as_str)
+            .is_some_and(|url| url.to_ascii_lowercase().starts_with("https://github.com/xore/honeypot/actions/"));
+        if dead {
+            map.remove(field);
+        }
+    }
+    drop_dead(result, "run_url");
+    if let Some(scanners) = result.get_mut("scanners").and_then(Value::as_array_mut) {
+        for scanner in scanners {
+            drop_dead(scanner, "permalink");
+        }
+    }
 }
 
 /// Mirrors githubAnalysisRequester: the newest queued github_analysis.submit
@@ -461,29 +483,6 @@ fn requester_for(state: &AppState, sha: &str) -> String {
         return if username.is_empty() { event["actor_subject"].as_str().unwrap_or("").to_string() } else { username.to_string() };
     }
     String::new()
-}
-
-/// Mirrors githubAnalysisPDFURL: report_commit (falling back to commit)
-/// must be a real 40-hex-char sha, and report_pdf can't escape the
-/// repository via ".." or an absolute path — both are producer-controlled
-/// strings that become URL path segments, so validated the same way
-/// resolve_payload_path treats a worker-written filename before it
-/// becomes a filesystem path.
-fn github_analysis_pdf_url(row: &Value) -> Option<String> {
-    let commit = row["report_commit"]
-        .as_str()
-        .filter(|value| !value.is_empty())
-        .or_else(|| row["commit"].as_str().filter(|value| !value.is_empty()))?;
-    let report_pdf = row["report_pdf"].as_str().filter(|value| !value.is_empty())?;
-    if !commit_re().is_match(commit) || report_pdf.contains("..") || report_pdf.starts_with('/') {
-        return None;
-    }
-    Some(format!("https://raw.githubusercontent.com/Xore/honeypot/{commit}/{report_pdf}"))
-}
-
-fn commit_re() -> &'static regex::Regex {
-    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    RE.get_or_init(|| regex::Regex::new(r"^[0-9a-f]{40}$").expect("static commit pattern"))
 }
 
 /// CAPE's `CAPE.payloads` is a list of objects (name, cape_type, sha256, plus
@@ -513,14 +512,14 @@ fn cape_payload_lines(payloads: &Value) -> Vec<String> {
 
 /// `CAPE.configs` is a list of `{family: {key: value}}` extractions; the page
 /// takes one flat string-to-string map.
-fn cape_config_map(configs: &Value) -> Value {
+pub(crate) fn cape_config_map(configs: &Value) -> Value {
     let mut flat = serde_json::Map::new();
     let text = |value: &Value| -> String {
         let rendered = match value {
             Value::String(s) => s.clone(),
             other => other.to_string(),
         };
-        rendered.chars().take(500).collect()
+        crate::canary_values::blank_now(&rendered).chars().take(500).collect()
     };
     match configs {
         Value::Object(map) => {
@@ -1191,6 +1190,36 @@ mod attack_vector_tests {
         ]));
         assert_eq!(rows[1]["by_sensor"].as_array().unwrap().len(), 1);
         assert!(vector_rows(&json!({}), "protocols", "proto", &sensors).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod archived_run_link_tests {
+    use super::*;
+
+    #[test]
+    fn only_links_to_runs_of_the_replaced_repository_are_dropped() {
+        let mut result = json!({
+            "run_id": 7,
+            "run_url": "https://github.com/Xore/honeypot/actions/runs/7",
+            "scanners": [
+                {"source": "clamav", "permalink": "https://github.com/Xore/Honeypot/actions/runs/7"},
+                {"source": "virustotal", "permalink": "https://www.virustotal.com/gui/file/00"}
+            ]
+        });
+        drop_archived_run_links(&mut result);
+        assert_eq!(result, json!({
+            "run_id": 7,
+            "scanners": [
+                {"source": "clamav"},
+                {"source": "virustotal", "permalink": "https://www.virustotal.com/gui/file/00"}
+            ]
+        }));
+
+        // A record without scanners or links stays as it is.
+        let mut bare = json!({"status": "queued"});
+        drop_archived_run_links(&mut bare);
+        assert_eq!(bare, json!({"status": "queued"}));
     }
 }
 

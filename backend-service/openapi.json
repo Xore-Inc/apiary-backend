@@ -139,7 +139,7 @@
             }
           },
           {
-            "description": "Free-text Lucene query string.",
+            "description": "Free-text Lucene query string. A viewer's text finds whole words and values; parts of words need administrator rights.",
             "in": "query",
             "name": "q",
             "required": false,
@@ -148,7 +148,7 @@
             }
           },
           {
-            "description": "Keeps the alerts whose message or key contains this text, in any case. Plain text, not a Lucene query; the first 120 characters count.",
+            "description": "Keeps the alerts whose message or key contains this text, in any case. Plain text, not a Lucene query; the first 120 characters count. A viewer's text is the whole message or key.",
             "in": "query",
             "name": "text",
             "required": false,
@@ -266,7 +266,7 @@
                 }
               }
             },
-            "description": "A viewer: the search text names a field only an administrator reads."
+            "description": "A viewer: the search text names a field only an administrator reads, or asks for a part of a word (`*`, `?`, a regular expression, a fuzzy word, a comparison of texts); the text says which."
           },
           "410": {
             "content": {
@@ -287,6 +287,16 @@
               }
             },
             "description": "Elasticsearch (or a sibling it proxies) refused or failed the query."
+          },
+          "503": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "A viewer: the search took longer than 10 seconds, or too many viewers' searches are running; the text says which."
           }
         },
         "security": [
@@ -387,6 +397,94 @@
           }
         ],
         "summary": "Acknowledge every open alert of a window, or count them first.",
+        "tags": [
+          "stores"
+        ]
+      }
+    },
+    "/api/v1/alerts/{key}": {
+      "get": {
+        "operationId": "get_api_v1_alerts__key_",
+        "parameters": [
+          {
+            "description": "The alert's key, percent-encoded.",
+            "in": "path",
+            "name": "key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The IANA time zone the browser reports, used when the caller's time-zone preference is `browser`.",
+            "in": "query",
+            "name": "tz",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Success."
+          },
+          "400": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Rejected: the request was understood but its input is not acceptable."
+          },
+          "401": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          },
+          "404": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No such alert."
+          },
+          "502": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Elasticsearch (or a sibling it proxies) refused or failed the query."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "One alert with the events, sensor, session, addresses and files behind it.",
         "tags": [
           "stores"
         ]
@@ -1228,7 +1326,7 @@
             }
           },
           {
-            "description": "Free-text Lucene query string.",
+            "description": "Free-text Lucene query string. A viewer's text finds whole words and values; parts of words need administrator rights.",
             "in": "query",
             "name": "q",
             "required": false,
@@ -1292,7 +1390,7 @@
                 }
               }
             },
-            "description": "A viewer: the search text names a field only an administrator reads."
+            "description": "A viewer: the search text names a field only an administrator reads, or asks for a part of a word (`*`, `?`, a regular expression, a fuzzy word, a comparison of texts); the text says which."
           },
           "502": {
             "content": {
@@ -1303,6 +1401,16 @@
               }
             },
             "description": "Elasticsearch (or a sibling it proxies) refused or failed the query."
+          },
+          "503": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "A viewer: the search took longer than 10 seconds, or too many viewers' searches are running; the text says which."
           }
         },
         "security": [
@@ -1735,7 +1843,7 @@
             }
           },
           {
-            "description": "Free-text Lucene query string.",
+            "description": "Free-text Lucene query string. A viewer's text finds whole words and values; parts of words need administrator rights.",
             "in": "query",
             "name": "q",
             "required": false,
@@ -1799,7 +1907,7 @@
                 }
               }
             },
-            "description": "A viewer: the search text names a field only an administrator reads."
+            "description": "A viewer: the search text names a field only an administrator reads, or asks for a part of a word (`*`, `?`, a regular expression, a fuzzy word, a comparison of texts); the text says which."
           },
           "502": {
             "content": {
@@ -1810,6 +1918,16 @@
               }
             },
             "description": "Elasticsearch (or a sibling it proxies) refused or failed the query."
+          },
+          "503": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "A viewer: the search took longer than 10 seconds, or too many viewers' searches are running; the text says which."
           }
         },
         "security": [
@@ -3705,7 +3823,7 @@
             }
           },
           {
-            "description": "Free-text Lucene query string.",
+            "description": "Free-text Lucene query string. A viewer's text finds whole words and values; parts of words need administrator rights.",
             "in": "query",
             "name": "q",
             "required": false,
@@ -3769,7 +3887,7 @@
                 }
               }
             },
-            "description": "A viewer: the search text names a field only an administrator reads."
+            "description": "A viewer: the search text names a field only an administrator reads, or asks for a part of a word (`*`, `?`, a regular expression, a fuzzy word, a comparison of texts); the text says which."
           },
           "502": {
             "content": {
@@ -3780,6 +3898,16 @@
               }
             },
             "description": "Elasticsearch (or a sibling it proxies) refused or failed the query."
+          },
+          "503": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "A viewer: the search took longer than 10 seconds, or too many viewers' searches are running; the text says which."
           }
         },
         "security": [
@@ -4904,7 +5032,7 @@
             }
           },
           {
-            "description": "Only detections of this session.",
+            "description": "Only detections of this session: on its flows and in its time.",
             "in": "query",
             "name": "session_id",
             "required": false,
@@ -5526,7 +5654,7 @@
             }
           },
           {
-            "description": "Free-text query_string, passed to Elasticsearch as-is.",
+            "description": "Free-text query_string. A viewer's text finds whole words and values; parts of words need administrator rights.",
             "in": "query",
             "name": "q",
             "required": false,
@@ -5716,7 +5844,7 @@
                 }
               }
             },
-            "description": "A viewer: the search text names a field only an administrator reads."
+            "description": "A viewer: the search text names a field only an administrator reads, or asks for a part of a word (`*`, `?`, a regular expression, a fuzzy word, a comparison of texts); the text says which."
           },
           "502": {
             "content": {
@@ -5727,6 +5855,16 @@
               }
             },
             "description": "Elasticsearch (or a sibling it proxies) refused or failed the query."
+          },
+          "503": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "A viewer: the search took longer than 10 seconds, or too many viewers' searches are running; the text says which."
           }
         },
         "security": [
@@ -6088,7 +6226,7 @@
             }
           },
           {
-            "description": "Free-text query_string, passed to Elasticsearch as-is.",
+            "description": "Free-text query_string. A viewer's text finds whole words and values; parts of words need administrator rights.",
             "in": "query",
             "name": "q",
             "required": false,
@@ -6260,7 +6398,7 @@
                 }
               }
             },
-            "description": "A viewer: the search text names a field only an administrator reads."
+            "description": "A viewer: the search text names a field only an administrator reads, or asks for a part of a word (`*`, `?`, a regular expression, a fuzzy word, a comparison of texts); the text says which."
           },
           "502": {
             "content": {
@@ -6271,6 +6409,16 @@
               }
             },
             "description": "Elasticsearch (or a sibling it proxies) refused or failed the query."
+          },
+          "503": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "A viewer: the search took longer than 10 seconds, or too many viewers' searches are running; the text says which."
           }
         },
         "security": [
@@ -6406,7 +6554,7 @@
             }
           },
           {
-            "description": "Free-text query_string, passed to Elasticsearch as-is.",
+            "description": "Free-text query_string. A viewer's text finds whole words and values; parts of words need administrator rights.",
             "in": "query",
             "name": "q",
             "required": false,
@@ -6578,7 +6726,7 @@
                 }
               }
             },
-            "description": "A viewer: the search text names a field only an administrator reads."
+            "description": "A viewer: the search text names a field only an administrator reads, or asks for a part of a word (`*`, `?`, a regular expression, a fuzzy word, a comparison of texts); the text says which."
           },
           "502": {
             "content": {
@@ -6589,6 +6737,16 @@
               }
             },
             "description": "Elasticsearch (or a sibling it proxies) refused or failed the query."
+          },
+          "503": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "A viewer: the search took longer than 10 seconds, or too many viewers' searches are running; the text says which."
           }
         },
         "security": [
@@ -6724,7 +6882,7 @@
             }
           },
           {
-            "description": "Free-text query_string, passed to Elasticsearch as-is.",
+            "description": "Free-text query_string. A viewer's text finds whole words and values; parts of words need administrator rights.",
             "in": "query",
             "name": "q",
             "required": false,
@@ -6896,7 +7054,7 @@
                 }
               }
             },
-            "description": "A viewer: the search text names a field only an administrator reads."
+            "description": "A viewer: the search text names a field only an administrator reads, or asks for a part of a word (`*`, `?`, a regular expression, a fuzzy word, a comparison of texts); the text says which."
           },
           "502": {
             "content": {
@@ -6907,6 +7065,16 @@
               }
             },
             "description": "Elasticsearch (or a sibling it proxies) refused or failed the query."
+          },
+          "503": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "A viewer: the search took longer than 10 seconds, or too many viewers' searches are running; the text says which."
           }
         },
         "security": [
@@ -7119,7 +7287,7 @@
             }
           },
           {
-            "description": "Free-text query_string.",
+            "description": "Free-text query_string. A viewer's text finds whole words and values; parts of words need administrator rights.",
             "in": "query",
             "name": "q",
             "required": false,
@@ -7291,7 +7459,7 @@
                 }
               }
             },
-            "description": "A viewer: the search text names a field only an administrator reads."
+            "description": "A viewer: the search text names a field only an administrator reads, or asks for a part of a word (`*`, `?`, a regular expression, a fuzzy word, a comparison of texts); the text says which."
           },
           "404": {
             "content": {
@@ -7312,6 +7480,16 @@
               }
             },
             "description": "Elasticsearch (or a sibling it proxies) refused or failed the query."
+          },
+          "503": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "A viewer: the search took longer than 10 seconds, or too many viewers' searches are running; the text says which."
           }
         },
         "security": [
@@ -8923,7 +9101,7 @@
             }
           },
           {
-            "description": "Case-insensitive substring filter on the indicator value.",
+            "description": "Case-insensitive substring filter on the indicator value; for a viewer, whole words of it or the whole value.",
             "in": "query",
             "name": "q",
             "required": false,
@@ -8981,6 +9159,16 @@
             },
             "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
           },
+          "403": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "A viewer: the search text asks for a part of a word (`*`, `?`); the text says so."
+          },
           "502": {
             "content": {
               "text/plain": {
@@ -8990,6 +9178,16 @@
               }
             },
             "description": "Elasticsearch failed."
+          },
+          "503": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "A viewer: the search took longer than 10 seconds, or too many viewers' searches are running; the text says which."
           }
         },
         "security": [
@@ -10579,7 +10777,7 @@
             }
           },
           {
-            "description": "Free text, matched case-insensitively against the hash prefix, kind, kind code, platform, MIME type, source and analysis path. Not a Lucene query on this route.",
+            "description": "Free text, matched case-insensitively against the hash prefix, kind, kind code, platform, MIME type, source and analysis path. Not a Lucene query on this route. A viewer's text is a whole value.",
             "in": "query",
             "name": "q",
             "required": false,
@@ -10698,6 +10896,16 @@
             },
             "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
           },
+          "403": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "A viewer: the search text asks for a part of a word (`*`, `?`); the text says so."
+          },
           "410": {
             "content": {
               "text/plain": {
@@ -10717,6 +10925,16 @@
               }
             },
             "description": "Elasticsearch (or a sibling it proxies) refused or failed the query."
+          },
+          "503": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "A viewer: the search took longer than 10 seconds, or too many viewers' searches are running; the text says which."
           }
         },
         "security": [
@@ -10872,6 +11090,76 @@
           }
         ],
         "summary": "One page of the captured payloads, newest first, filtered and totalled here, with the filter options and every value formatted for the caller (apiary-dashboard#578).",
+        "tags": [
+          "stores"
+        ]
+      }
+    },
+    "/api/v1/payloads/signers/{fingerprint}": {
+      "get": {
+        "operationId": "get_api_v1_payloads_signers__fingerprint_",
+        "parameters": [
+          {
+            "description": "SHA-256 of the signer's certificate, 64 hex characters.",
+            "in": "path",
+            "name": "fingerprint",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-fA-F]{64}$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Success: `{fingerprint, total, truncated, payloads: [{sha256, integrity, claimed_signing_time, subject}]}`, newest analysis first, at most 200. No match is an empty list."
+          },
+          "400": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Rejected: the request was understood but its input is not acceptable."
+          },
+          "401": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          },
+          "502": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Elasticsearch (or a sibling it proxies) refused or failed the query."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "Payloads signed with one certificate, by its exact SHA-256 fingerprint (#4668).",
         "tags": [
           "stores"
         ]
@@ -11719,7 +12007,7 @@
         "operationId": "get_api_v1_payloads__id__delivery",
         "parameters": [
           {
-            "description": "Payload SHA-256 (honeypot.canonical_shasum).",
+            "description": "Payload SHA-256. Events that name the file by its MD5 (Dionaea) are found through the inventory.",
             "in": "path",
             "name": "id",
             "required": true,
@@ -12393,7 +12681,7 @@
             }
           },
           {
-            "description": "Free-text Lucene query string.",
+            "description": "Free-text Lucene query string. A viewer's text finds whole words and values; parts of words need administrator rights.",
             "in": "query",
             "name": "q",
             "required": false,
@@ -13736,6 +14024,16 @@
             },
             "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
           },
+          "403": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The report is for administrators."
+          },
           "404": {
             "content": {
               "text/plain": {
@@ -14692,7 +14990,7 @@
         "operationId": "get_api_v1_search",
         "parameters": [
           {
-            "description": "What to search for.",
+            "description": "What to search for. A viewer finds whole words and values; parts of words need administrator rights.",
             "in": "query",
             "name": "q",
             "required": false,
@@ -14730,6 +15028,16 @@
             },
             "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
           },
+          "403": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "A viewer: the search text asks for a part of a word (`*`, `?`); the text says so."
+          },
           "502": {
             "content": {
               "text/plain": {
@@ -14739,6 +15047,16 @@
               }
             },
             "description": "Elasticsearch (or a sibling it proxies) refused or failed the query."
+          },
+          "503": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "A viewer: the search took longer than 10 seconds, or too many viewers' searches are running; the text says which."
           }
         },
         "security": [
@@ -15344,7 +15662,7 @@
         "operationId": "get_api_v1_sessions__id_",
         "parameters": [
           {
-            "description": "Session id.",
+            "description": "The sensor's own session id, or the flow id (`session.id`) of a record.",
             "in": "path",
             "name": "id",
             "required": true,
@@ -15360,7 +15678,7 @@
                 "schema": {}
               }
             },
-            "description": "Success."
+            "description": "The session: its own events, and the network sensors' records of its flows from a minute before its first event to a minute after its last (#41). `several`: the id stands for several sessions (a flow that came back, a number a sensor gave twice), the page adds them up and `other_sessions` lists them; otherwise `other_sessions` {label, count, more, rows: [{id, href, sensor, ip, first, last, events}], other_events} are the other sessions on the same flows. `note`: a sentence to show at the top, or empty."
           },
           "400": {
             "content": {
@@ -16363,7 +16681,7 @@
             }
           },
           {
-            "description": "Free-text Lucene query string.",
+            "description": "Free-text Lucene query string. A viewer's text finds whole words and values; parts of words need administrator rights.",
             "in": "query",
             "name": "q",
             "required": false,
@@ -16481,7 +16799,7 @@
                 }
               }
             },
-            "description": "A viewer: the search text names a field only an administrator reads."
+            "description": "A viewer: the search text names a field only an administrator reads, or asks for a part of a word (`*`, `?`, a regular expression, a fuzzy word, a comparison of texts); the text says which."
           },
           "404": {
             "content": {
@@ -16512,6 +16830,16 @@
               }
             },
             "description": "Elasticsearch (or a sibling it proxies) refused or failed the query."
+          },
+          "503": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "A viewer: the search took longer than 10 seconds, or too many viewers' searches are running; the text says which."
           }
         },
         "security": [
@@ -16688,6 +17016,103 @@
           }
         ],
         "summary": "The topology page in one read (apiary-dashboard#578).",
+        "tags": [
+          "investigate"
+        ]
+      }
+    },
+    "/api/v1/trail/{kind}/{id}": {
+      "get": {
+        "operationId": "get_api_v1_trail__kind___id_",
+        "parameters": [
+          {
+            "description": "llm-analysis, ml-anomaly, detection, agent-campaign, campaign, attacker, file, session, event or source. An alert has its own route.",
+            "in": "path",
+            "name": "kind",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The record's id: the analysis id, a campaign's network, a file's SHA-256, an address and so on. Percent-encoded.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The IANA time zone the browser reports, used when the caller's time-zone preference is `browser`.",
+            "in": "query",
+            "name": "tz",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Success."
+          },
+          "400": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The id cannot be one of this kind."
+          },
+          "401": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          },
+          "404": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No such kind or record."
+          },
+          "502": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Elasticsearch (or a sibling it proxies) refused or failed the query."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "What one finding rests on, and every finding that names one event, session, address or file.",
         "tags": [
           "investigate"
         ]
@@ -21023,7 +21448,7 @@
         "operationId": "get_api_v1_workbench_targets",
         "parameters": [
           {
-            "description": "Free text, matched like the payload list's: hash prefix, kind, platform, MIME type, source, analysis path.",
+            "description": "Free text, matched like the payload list's: hash prefix, kind, platform, MIME type, source, analysis path. A viewer's text is a whole value.",
             "in": "query",
             "name": "q",
             "required": false,
@@ -21080,6 +21505,16 @@
             },
             "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
           },
+          "403": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "A viewer: the search text asks for a part of a word (`*`, `?`); the text says so."
+          },
           "502": {
             "content": {
               "text/plain": {
@@ -21089,6 +21524,16 @@
               }
             },
             "description": "Elasticsearch (or a sibling it proxies) refused or failed the query."
+          },
+          "503": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "A viewer: the search took longer than 10 seconds, or too many viewers' searches are running; the text says which."
           }
         },
         "security": [

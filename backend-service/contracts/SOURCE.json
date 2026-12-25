@@ -27,34 +27,34 @@
     "sha256": "c12dac96dc03cabedc7f6f7696a94573904415384706be4e4a241bb730a59e56"
   },
   "sensors/dnp3-function-codes.txt": {
-    "repo": "Xore-Inc/APIARY",
-    "path": "arcane/home/honeypot-dnp3/dnp3-honeypot/main.go",
+    "repo": "Xore-Inc/apiary-sensors",
+    "path": "addons/dnp3/images/dnp3-honeypot/main.go",
     "from": "applicationFunctionCodes = map",
     "to": "\n}\n",
     "why": "the severity table names only functions the sensor reports",
-    "commit": "7da4020f24d16a0aa56649fa002e2e7ba1b14a4a",
+    "commit": "da9f6ac6577609b99bbeeba565795c6fdae31802",
     "sha256": "4dcf6c9061443a300f8ad7b48ccee92b3269d8bb2e013ffcb9f17e3c4f320f7b"
   },
   "sensors/sensor-catalog.json": {
     "repo": "Xore-Inc/APIARY",
-    "path": "arcane/home/honeypot-dashboard/backend-service/src/generated/sensor-catalog.json",
+    "path": "modules/sensor-catalog.json",
     "why": "what each sensor is and which fields its events have; compiled into the backend",
-    "commit": "312c83cdd4250fdeeefe0bdc63842864b1c2aa56",
-    "sha256": "dcfa0d7244a8f82f09de6a7be55809cffa1890d01ffdd94f0eb86d5e10369113"
+    "commit": "50b2d49fe369434dbd3f27f4d93600b855cc985f",
+    "sha256": "4342284462baa6233ff375282962a84b52f931af0e5d9ef1259d00c9126d9d1a"
   },
   "elasticsearch/security.json": {
     "repo": "Xore-Inc/APIARY",
     "path": "ops/elasticsearch/security.json",
     "why": "the backend may only use indices its Elasticsearch role may open",
-    "commit": "9530320adad585dc70da83853183e26b9a5d2d96",
-    "sha256": "eea5e864b019ed3ced5893692f247665c7e300a476947d3224e50973ed233658"
+    "commit": "f5adf465a680666a76c2b4c42a437a26265b9c88",
+    "sha256": "de5ea989aeaaa1239e98f36bd8e20d33a9ab89f3d2e6fe44ca466d9c4849f7df"
   },
   "service-identity/issue-service-identity.sh": {
     "repo": "Xore-Inc/APIARY",
     "path": "scripts/service-identity/issue-service-identity.sh",
     "why": "what these scripts sign, the backend has to accept",
-    "commit": "7da4020f24d16a0aa56649fa002e2e7ba1b14a4a",
-    "sha256": "60ecb8f8bd03c410b79897788c57216ab09d5c09e1c9dfb20da01bbe34e0c69e"
+    "commit": "50b2d49fe369434dbd3f27f4d93600b855cc985f",
+    "sha256": "9fc8b0b7fde8b4f0aeca1026b33fc060397c47e091ee83d0c334f576fe4ee76c"
   },
   "service-identity/mint-service-assertion.sh": {
     "repo": "Xore-Inc/APIARY",
@@ -67,28 +67,28 @@
     "repo": "Xore-Inc/apiary-analysis",
     "path": "contract/runs.json",
     "why": "where a run is asked for, what its states are called and where its result lies",
-    "commit": "254b2d2375d91d2b79e0e07eabc1c26ce844cf4a",
-    "sha256": "991457d28323bb9c46e1a7e64da62763aebd31c3fce7be284de9ef23ed78c32e"
+    "commit": "28a5885ad58fb2d24174f052cf87e680b566d381",
+    "sha256": "dbc620d7225ff8b9a134eabef4dce0d3f53ff041566f3fac34f7864629557ade"
   },
   "analysis/ghidra-result.schema.json": {
     "repo": "Xore-Inc/apiary-analysis",
     "path": "contract/ghidra-result.schema.json",
     "why": "the run and sample pages read these fields of a Ghidra result",
-    "commit": "89eb11ce8a754c067f79a0b5376cd780c6e2f619",
-    "sha256": "6d82c36ebc1573d582daf40ef42bc08d8c7389c3c6e6ba995db6757d970a334a"
+    "commit": "28a5885ad58fb2d24174f052cf87e680b566d381",
+    "sha256": "aad0c9a7cf553d23ba50736ec5fa2cb621cf9f5634d7534b34b169c9876baf82"
   },
   "analysis/revdeck-result.schema.json": {
     "repo": "Xore-Inc/apiary-analysis",
     "path": "contract/revdeck-result.schema.json",
     "why": "the run and sample pages read these fields of a Rev-Deck result",
-    "commit": "89eb11ce8a754c067f79a0b5376cd780c6e2f619",
-    "sha256": "a6ca1917c630dad735441ef1b19f82d63a229af04c210edd6197906a937d6f5b"
+    "commit": "28a5885ad58fb2d24174f052cf87e680b566d381",
+    "sha256": "834f60f0964bd13669a6249fc9678b6cf5e4d9899da2d07cfbd927fc7d05c5f2"
   },
   "analysis/statictools-result.schema.json": {
     "repo": "Xore-Inc/apiary-analysis",
     "path": "contract/statictools-result.schema.json",
     "why": "the run and sample pages read these fields of a static tools result",
-    "commit": "89eb11ce8a754c067f79a0b5376cd780c6e2f619",
-    "sha256": "cbb7b61306fe7749f6b74e3f2fe08bd50278e0f56a3364da285bba6f83173748"
+    "commit": "28a5885ad58fb2d24174f052cf87e680b566d381",
+    "sha256": "cc51a0cd389a3b91a262a796815665a1985fac0dfa36ba119f8ac7b9837c6b3c"
   }
 }
