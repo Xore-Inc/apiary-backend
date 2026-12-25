@@ -153,11 +153,12 @@ pub async fn get(
         return Err((StatusCode::BAD_REQUEST, "invalid session id".into()));
     }
 
+    let session = crate::session_scope::resolve(&state, &session_id).await.map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
     let event_body = json!({
         "size": 1,
         "sort": [{"@timestamp": {"order": "desc"}}],
         "query": {"bool": {"filter": [
-            {"term": {"honeypot.session_id": session_id}},
+            session.clause(),
             {"term": {"honeypot.event": "mail-body"}}
         ]}}
     });
