@@ -56,7 +56,11 @@ async fn elasticsearch(Shared(store): Shared<Arc<Store>>, request: Request) -> a
     let analysis = |id: &str, at: &str| json!({"_id": id, "_source": {"@timestamp": at, "analysis_id": id, "doc_type": "session", "session_id": "0123456789ab", "src_ip": "192.0.2.7",
         "summary": "The session downloads a program.", "intent": "payload-deployment", "severity": "high", "model_severity": "high", "model": "m"}});
     Json(if path.starts_with("/dashboard-alert-state-v1/") {
-        assert!(body["query"].to_string().contains(r#""must_not":[{"exists":{"field":"RefsVersion"}}]"#) && body["query"].to_string().contains(r#"[{"term":{"LookedUpFor":""}},{"range":{"LastSeen":{"lt":"now-1h"}}}]"#));
+        let [new, left] = [0, 1].map(|part| &body["query"]["bool"]["should"][part]["bool"]);
+        assert_eq!((&new["must_not"], &left["filter"][0]), (&json!([{"exists": {"field": "RefsVersion"}}]), &json!({"term": {"LookedUpFor": ""}})));
+        // The client sends the time instead of `now-1h`.
+        let before: chrono::DateTime<chrono::Utc> = left["filter"][1]["range"]["LastSeen"]["lt"].as_str().unwrap().parse().unwrap();
+        assert!((60..=62).contains(&(chrono::Utc::now() - before).num_minutes()), "{before}");
         let after = body["search_after"][1].as_str().unwrap_or("").to_string();
         let rows = alerts.iter().filter(|(key, (doc, _))| (doc["RefsVersion"].is_null() || doc["LookedUpFor"] == "") && **key > after);
         // Two a page, so that the walk has to turn it.
