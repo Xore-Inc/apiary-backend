@@ -8,17 +8,18 @@
 //! `missing` and leaves the rest of the answer as it is.
 
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
-    Json,
+    Extension, Json,
 };
 use futures::future::join_all;
 use serde_json::{json, Value};
 
-use crate::alert_detail::{described, stored_events};
+use crate::alert_detail::{described, stored_events, Zone};
 use crate::alert_findings as findings;
 use crate::events::{attacker_ip, suricata_noise_exclusion};
 use crate::finding::{is_sha256, page, shorten, EventFilter, EventRef, Finding, Missing, Part, RecordKind};
+use crate::trust::VerifiedActor;
 use crate::AppState;
 
 const ROWS: u64 = 20;
@@ -42,10 +43,11 @@ fn strings(value: &Value) -> Vec<&str> {
     get,
     path = "/api/v1/trail/{kind}/{id}",
     summary = "What one finding rests on, and every finding that names one event, session, address or file.",
-    description = "The fields of GET /api/v1/alerts/{key} (without those of an alert's state), plus `id` and `found_by: {alerts, detections, analyses, anomalies, agent_campaigns, campaigns, attackers}`. Each part of `found_by` that applies to the kind is `{count, more, rows: [{id, title, severity, at, href}]}`, newest first, at most 20 rows; `more` says that there are more than `count`. A part that could not be read is left out and named in `missing`.",
+    description = "The fields of GET /api/v1/alerts/{key} (without those of an alert's state), plus `id` and `found_by: {alerts, detections, analyses, anomalies, agent_campaigns, campaigns, attackers}`. Each part of `found_by` that applies to the kind is `{count, more, rows: [{id, title, severity, at, href, through}]}`, newest first, at most 20 rows; `more` says that there are more than `count`, and `through` how a row is related when it does not name the record itself. `severity` is empty where a record has none. A part that could not be read is left out and named in `missing`.",
     params(
         ("kind" = inline(String), Path, description = "llm-analysis, ml-anomaly, detection, agent-campaign, campaign, attacker, file, session, event or source. An alert has its own route."),
         ("id" = inline(String), Path, description = "The record's id: the analysis id, a campaign's network, a file's SHA-256, an address and so on. Percent-encoded."),
+        ("tz" = inline(Option<String>), Query, description = "The IANA time zone the browser reports, used when the caller's time-zone preference is `browser`."),
     ),
     responses(
         (status = 200, description = "Success.", body = inline(serde_json::Value), content_type = "application/json"),
@@ -55,9 +57,16 @@ fn strings(value: &Value) -> Vec<&str> {
     ),
     security(("serviceToken" = [])),
 )]
-pub async fn trail(State(state): State<AppState>, Path((kind, id)): Path<(String, String)>) -> Result<Json<Value>, Failed> {
+pub async fn trail(
+    State(state): State<AppState>,
+    verified: Option<Extension<VerifiedActor>>,
+    Path((kind, id)): Path<(String, String)>,
+    Query(zone): Query<Zone>,
+) -> Result<Json<Value>, Failed> {
     let Some(kind) = RecordKind::of_name(&kind) else { return Err((StatusCode::NOT_FOUND, "no such kind".into())) };
-    let id = id.trim().to_string();
+    let id = id.trim();
+    // The stores write checksums in lower case.
+    let id = if kind == RecordKind::File { id.to_ascii_lowercase() } else { id.to_string() };
     let fits = match kind {
         RecordKind::Source => id.parse::<std::net::IpAddr>().is_ok(),
         RecordKind::File => is_sha256(&id) || (id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())),
@@ -68,12 +77,14 @@ pub async fn trail(State(state): State<AppState>, Path((kind, id)): Path<(String
     }
     let (record, names) = forward(&state, kind, &id).await.map_err(bad_gateway)?;
     let Some(record) = record else { return Err((StatusCode::NOT_FOUND, "no such record".into())) };
-    let (stored, (found_by, mut unread)) = tokio::join!(stored_events(&state, &record), back(&state, kind, &names));
+    let subject = verified.as_ref().map(|Extension(actor)| actor.subject.as_str());
+    let (stored, (found_by, mut unread), time) =
+        tokio::join!(stored_events(&state, &record), back(&state, kind, &names), crate::preferences::time_display(&state, subject, zone.tz.as_deref()));
     let record = match &stored {
         Some(stored) => with_event_details(record, stored.values()),
         None => record,
     };
-    let mut body = described(&explained(record), stored);
+    let mut body = described(&explained(record), stored, &time);
     body["id"] = json!(id);
     body["found_by"] = found_by;
     if let Some(missing) = body["missing"].as_array_mut() {
@@ -82,9 +93,23 @@ pub async fn trail(State(state): State<AppState>, Path((kind, id)): Path<(String
     Ok(Json(body))
 }
 
-/// The record as a finding, and the names it goes by in the other stores.
-async fn forward(state: &AppState, kind: RecordKind, id: &str) -> anyhow::Result<(Option<Record>, Vec<String>)> {
-    let own = vec![id.to_string()];
+/// What a record is known by in the other stores.
+#[derive(Default)]
+struct Names {
+    /// The record's own names.
+    own: Vec<String>,
+    /// What the network sensors and the rules call a session.
+    flows: Vec<String>,
+    /// Around the first and last event of a session. A flow's name comes back when
+    /// the same two ports meet again, so it only counts between these.
+    span: Option<(String, String)>,
+    /// The session of an event.
+    session: Vec<String>,
+}
+
+/// The record as a finding, and what it is known by.
+async fn forward(state: &AppState, kind: RecordKind, id: &str) -> anyhow::Result<(Option<Record>, Names)> {
+    let own = Names { own: vec![id.to_string()], ..Default::default() };
     let one = |index: &'static str, query: Value| async move {
         let body = json!({"size": 1, "timeout": "5s", "query": query, "sort": [{"@timestamp": {"order": "desc", "unmapped_type": "date"}}]});
         let mut answer = state.es.search_index(&[index], body).await?;
@@ -120,7 +145,7 @@ async fn forward(state: &AppState, kind: RecordKind, id: &str) -> anyhow::Result
             let Some(source) = state.es.get_doc("campaigns-v1", id).await? else { return Ok((None, own)) };
             let why = format!("Its score is {}: {}.", source["score"], text(&source["explanation"]));
             let mut record = findings::campaign(&source, 0).as_kind(kind).says(format!("Attack campaign from {id}"), why);
-            match events_of(state, id).await {
+            match events_of(state, id, Some((text(&source["first"]), text(&source["last"])))).await {
                 Ok(answer) => {
                     for hit in answer["hits"]["hits"].as_array().into_iter().flatten() {
                         record = record.event(EventRef::from_hit(hit));
@@ -133,7 +158,7 @@ async fn forward(state: &AppState, kind: RecordKind, id: &str) -> anyhow::Result
                         record = record.found(Part::Sources);
                     }
                     if record.refs.events.is_empty() {
-                        record = record.missing(Part::Events, "No event of this network is stored any more.");
+                        record = record.missing(Part::Events, "No event of this campaign is stored any more.");
                     }
                 }
                 // Without its events the campaign is still worth showing.
@@ -147,26 +172,19 @@ async fn forward(state: &AppState, kind: RecordKind, id: &str) -> anyhow::Result
         RecordKind::Attacker => (state.es.get_doc("attackers-v1", id).await?.map(|source| attacker(id, &source)), own),
         RecordKind::File => {
             let names = crate::entity_details::file_names(state, id).await?;
-            let answer = events(findings::delivery_body(&names)).await?;
-            let sha256 = names.iter().find(|name| is_sha256(name)).map_or("", String::as_str);
+            let answer = events(findings::delivery_body(&names.all)).await?;
+            let sha256 = names.all.iter().find(|name| is_sha256(name)).map_or("", String::as_str);
             let record = Finding::new(kind, id)
                 .says("A captured file", "This is where the file came from and what the analyses say about it.")
                 .link(if sha256.is_empty() { String::new() } else { page::file(sha256) })
                 .file(sha256, "")
                 .missing_unless_set(Part::Files, "Only the MD5 of this file is known.");
-            (Some(findings::with_delivery(record, &names, &answer)), names)
+            (Some(findings::with_delivery(record, &names, &answer)), Names { own: names.all, ..Default::default() })
         }
         RecordKind::Session => {
             let answer = events(findings::session_events_body(id)).await?;
             if answer["hits"]["total"]["value"].as_u64().unwrap_or(0) == 0 {
                 return Ok((None, own));
-            }
-            // The network sensors and the rules know the session by its flow.
-            let mut names = own;
-            for flow in findings::bucket_keys(&answer, "flows") {
-                if !names.contains(&flow) {
-                    names.push(flow);
-                }
             }
             let record = Finding::new(kind, id)
                 .says("A recorded session", "Everything one connection did, from its first event to its last.")
@@ -174,14 +192,27 @@ async fn forward(state: &AppState, kind: RecordKind, id: &str) -> anyhow::Result
                 .session(id)
                 .filter(EventFilter { session: id.into(), ..Default::default() })
                 .missing(Part::Sources, "The events of this session name no public address.");
-            (Some(findings::with_session_events(record, &answer)), names)
+            let record = findings::with_session_events(record, &answer);
+            let flows = findings::bucket_keys(&answer, "flows");
+            let reused = record.refs.sensors.iter().any(|sensor| findings::REUSED_IDS.contains(&sensor.as_str())) && flows.len() > 1;
+            if reused || record.refs.sources.len() > 1 {
+                let why = "The sensor used this id for several connections, so these events do not belong together. Each event names its own connection.";
+                return Ok((Some(record.says("Several sessions with one id", why)), own));
+            }
+            let at = |name: &str| text(&answer["aggregations"][name]["value_as_string"]).to_string();
+            // The network sensors see a connection a little before the sensor
+            // does, and report its end after it.
+            let around = |at: String, margin: &str| if at.is_empty() { at } else { format!("{at}||{margin}") };
+            (Some(record), Names { flows, span: Some((around(at("first"), "-1m"), around(at("last"), "+1m"))), ..own })
         }
         RecordKind::Event => {
             let answer = state.es.search(json!({"size": 1, "timeout": "5s", "query": {"ids": {"values": [id]}}})).await?;
-            (answer["hits"]["hits"].get(0).map(|hit| event(id, hit)), own)
+            let hit = answer["hits"]["hits"].get(0);
+            let session = hit.map(|hit| findings::session_of(&hit["_source"])).filter(|session| !session.is_empty());
+            (hit.map(|hit| event(id, hit)), Names { session: session.into_iter().map(String::from).collect(), ..own })
         }
         RecordKind::Source => {
-            let answer = events_of(state, id).await?;
+            let answer = events_of(state, id, None).await?;
             (Some(source(id, &answer)), own)
         }
     })
@@ -242,8 +273,8 @@ fn agent_campaign(id: &str, source: &Value) -> Record {
         .severity(text(&source["severity"]), "Fixed rules for agent activity, not verified")
         .link(page::record("agent-campaigns", id).unwrap_or_default())
         .counted(source["event_count"].as_u64().unwrap_or(events.len() as u64), "events of this activity")
-        .fact("First event", text(&source["start"]))
-        .fact("Last event", text(&source["end"]))
+        .fact_at("First event", text(&source["start"]))
+        .fact_at("Last event", text(&source["end"]))
         .fact("Linked by", strings(&source["correlation_identifiers"]).join(", "));
     for event in matched.iter().chain(&others) {
         record = record.event(EventRef { id: text(&event["event_id"]).into(), index: text(&event["source_index"]).into(), at: text(&event["timestamp"]).into(), sensor: String::new() });
@@ -263,8 +294,8 @@ fn attacker(id: &str, source: &Value) -> Record {
         )
         .link(page::record("attackers", id).unwrap_or_default())
         .counted(source["events"].as_u64().unwrap_or(0), "events from these addresses")
-        .fact("First event", text(&source["first"]))
-        .fact("Last event", text(&source["last"]))
+        .fact_at("First event", text(&source["first"]))
+        .fact_at("Last event", text(&source["last"]))
         .fact("Verdicts", strings(&source["verdicts"]).join(", "))
         .fact("ATT&CK", strings(&source["techniques"]).join(", "));
     // Newest last in the store.
@@ -297,18 +328,33 @@ fn event(id: &str, hit: &Value) -> Record {
         .counted(1, "event")
 }
 
-/// The newest events of an address, or of a network in CIDR notation.
-fn source_body(ip: &str) -> Value {
+/// The newest events of an address, or of a network in CIDR notation, if given
+/// between two times.
+fn source_body(ip: &str, span: Option<(&str, &str)>) -> Value {
+    let mut filter = vec![json!({"term": {"source.ip": ip}})];
+    filter.extend(span.map(|(first, last)| between(first, last)));
     let top = |field: &str| json!({"terms": {"field": field, "size": 10}});
     json!({
         "size": 10, "track_total_hits": true, "timeout": "5s", "sort": [{"@timestamp": {"order": "desc"}}], "_source": ["@timestamp", "event.sensor"],
-        "query": {"bool": {"filter": [{"term": {"source.ip": ip}}], "must_not": suricata_noise_exclusion()}},
-        "aggs": {"sensors": top("event.sensor"), "sessions": top("honeypot.session"), "flow_sessions": findings::flow_sessions(), "sources": top("source.ip"), "first": {"min": {"field": "@timestamp"}}, "last": {"max": {"field": "@timestamp"}}}
+        "query": {"bool": {"filter": filter, "must_not": suricata_noise_exclusion()}},
+        "aggs": {"sensors": top("event.sensor"), "sessions": findings::own_sessions(), "flow_sessions": findings::flow_sessions(), "sources": top("source.ip"), "first": {"min": {"field": "@timestamp"}}, "last": {"max": {"field": "@timestamp"}}}
     })
 }
 
-async fn events_of(state: &AppState, ip: &str) -> anyhow::Result<Value> {
-    let answer = state.es.search(source_body(ip)).await?;
+/// Events from the first time to the last, both included. A time that the
+/// record does not have is no limit.
+fn between(first: &str, last: &str) -> Value {
+    let mut range = json!({});
+    for (end, at) in [("gte", first), ("lte", last)] {
+        if !at.is_empty() {
+            range[end] = json!(at);
+        }
+    }
+    json!({"range": {"@timestamp": range}})
+}
+
+async fn events_of(state: &AppState, ip: &str, span: Option<(&str, &str)>) -> anyhow::Result<Value> {
+    let answer = state.es.search(source_body(ip, span)).await?;
     // Half an answer would show too few events as if they were all.
     anyhow::ensure!(crate::es::shards_failed(&answer) == 0 && answer["timed_out"] != json!(true), "the events were only partly read");
     Ok(answer)
@@ -321,8 +367,8 @@ fn source(ip: &str, answer: &Value) -> Record {
         .source(ip)
         .filter(EventFilter { ip: ip.into(), ..Default::default() })
         .counted(answer["hits"]["total"]["value"].as_u64().unwrap_or(0), "events from this address")
-        .fact("First event", text(&answer["aggregations"]["first"]["value_as_string"]))
-        .fact("Last event", text(&answer["aggregations"]["last"]["value_as_string"]))
+        .fact_at("First event", text(&answer["aggregations"]["first"]["value_as_string"]))
+        .fact_at("Last event", text(&answer["aggregations"]["last"]["value_as_string"]))
         .missing_unless_set(Part::Sources, "This is one of our own addresses.")
         .missing_unless_set(Part::Facts, "No event of this address is stored.");
     for hit in answer["hits"]["hits"].as_array().into_iter().flatten() {
@@ -349,7 +395,8 @@ fn with_event_details<'a>(mut record: Record, hits: impl Iterator<Item = &'a Val
         // A sensor's own id and the flow's are two names of one session. The
         // first is the one its page is known by.
         let names = [&source["honeypot"]["session"], &source["honeypot"]["session_id"], &source["session"]["id"]].map(text);
-        if let Some(name) = names.into_iter().find(|name| !name.is_empty()) {
+        let name = findings::session_of(source);
+        if !name.is_empty() {
             record.refs.sessions.retain(|known| known == name || !names.contains(&known.as_str()));
             record = record.session(name);
         }
@@ -444,19 +491,41 @@ fn attackers(query: Value) -> Search {
     } }
 }
 
-/// The searches that lead back to a record, by the names it goes by.
-fn searches(kind: RecordKind, names: &[String]) -> Vec<Search> {
+const THROUGH_SESSION: &str = "through its session";
+
+/// Findings that name an event itself, and those that name its session. The
+/// second are marked: they may be about another event of it.
+fn named_or_through(event: Value, session: Value) -> Value {
+    let marked = |query: Value, mark: &str| json!({"bool": {"filter": [query], "_name": mark}});
+    json!({"bool": {"should": [marked(event, "event"), marked(session, THROUGH_SESSION)], "minimum_should_match": 1}})
+}
+
+/// How a hit is related to the record, if it does not name the record itself.
+fn through(hit: &Value) -> &'static str {
+    match strings(&hit["matched_queries"]).as_slice() {
+        [THROUGH_SESSION] => THROUGH_SESSION,
+        _ => "",
+    }
+}
+
+/// The searches that lead back to a record, by what it is known by.
+fn searches(kind: RecordKind, known: &Names) -> Vec<Search> {
+    let names = &known.own;
     let field = |name: &str| json!({"terms": {name: names}});
     let marked = |mark: &str| names.iter().map(|name| format!("{mark}:{name}")).collect::<Vec<_>>();
     // An alert from before references were stored has the record in its key.
-    let raised = |prefixes: &[&str]| {
+    // Two stores can use the same id, a file's checksum, for their records.
+    let raised = |store: &str, prefixes: &[&str]| {
         let keys: Vec<String> = prefixes.iter().flat_map(|prefix| names.iter().map(move |name| format!("{prefix}{name}"))).collect();
-        alerts(json!({"bool": {"should": [field("Refs.records.id"), {"ids": {"values": keys}}], "minimum_should_match": 1}}))
+        alerts(json!({"bool": {"should": [{"bool": {"filter": [field("Refs.records.id"), {"term": {"Refs.records.store": store}}]}}, {"ids": {"values": keys}}], "minimum_should_match": 1}}))
     };
     match kind {
-        RecordKind::LlmAnalysis => vec![raised(&["llm-analysis:flagged:"])],
-        RecordKind::MlAnomaly | RecordKind::Detection | RecordKind::AgentCampaign | RecordKind::Attacker => vec![raised(&[])],
-        RecordKind::Campaign => vec![raised(&["campaign:"])],
+        RecordKind::LlmAnalysis => vec![raised("llm-analysis", &["llm-analysis:flagged:"])],
+        RecordKind::MlAnomaly => vec![raised("ml-anomalies", &[])],
+        RecordKind::Detection => vec![raised("detections", &[])],
+        RecordKind::AgentCampaign => vec![raised("agent-campaigns", &[])],
+        RecordKind::Attacker => vec![raised("attackers", &[])],
+        RecordKind::Campaign => vec![raised("campaigns", &["campaign:"])],
         RecordKind::File => vec![
             alerts(json!({"bool": {"should": [
                 field("Refs.files.sha256"), field("Refs.files.md5"),
@@ -467,12 +536,18 @@ fn searches(kind: RecordKind, names: &[String]) -> Vec<Search> {
         ],
         RecordKind::Session => vec![
             alerts(field("Refs.sessions")),
-            detections(field("session.id")),
+            detections({
+                let ids: Vec<&String> = names.iter().chain(known.flows.iter().filter(|flow| !names.contains(flow))).collect();
+                let mut filter = vec![json!({"terms": {"session.id": ids}})];
+                filter.extend(known.span.as_ref().map(|(first, last)| between(first, last)));
+                json!({"bool": {"filter": filter}})
+            }),
             analyses(field("session_id")),
             agent_campaigns(exact("correlation_identifiers", &marked("session"))),
         ],
         RecordKind::Event => vec![
-            alerts(field("Refs.events.id")),
+            alerts(named_or_through(field("Refs.events.id"), json!({"terms": {"Refs.sessions": known.session}}))),
+            analyses(named_or_through(json!({"match_none": {}}), json!({"terms": {"session_id": known.session}}))),
             detections(field("event.id")),
             anomalies(field("source_event_id")),
             agent_campaigns(exact("events.event_id", names)),
@@ -494,7 +569,7 @@ fn searches(kind: RecordKind, names: &[String]) -> Vec<Search> {
 
 /// The findings that name the record, and a reason for each part that could
 /// not be read.
-async fn back(state: &AppState, kind: RecordKind, names: &[String]) -> (Value, Vec<Value>) {
+async fn back(state: &AppState, kind: RecordKind, names: &Names) -> (Value, Vec<Value>) {
     let answers = join_all(searches(kind, names).into_iter().map(|search| async move {
         let body = json!({
             "size": ROWS, "timeout": "5s", "track_total_hits": 10_000, "query": search.query,
@@ -512,7 +587,11 @@ async fn back(state: &AppState, kind: RecordKind, names: &[String]) -> (Value, V
                 found[part] = json!({
                     "count": answer["hits"]["total"]["value"].as_u64().unwrap_or(0),
                     "more": answer["hits"]["total"]["relation"] == json!("gte"),
-                    "rows": hits.iter().map(|hit| row(text(&hit["_id"]), &hit["_source"])).collect::<Vec<_>>(),
+                    "rows": hits.iter().map(|hit| {
+                        let mut row = row(text(&hit["_id"]), &hit["_source"]);
+                        row["through"] = json!(through(hit));
+                        row
+                    }).collect::<Vec<_>>(),
                 });
             }
             other => {

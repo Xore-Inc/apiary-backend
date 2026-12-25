@@ -75,6 +75,9 @@ pub enum Part {
 }
 
 impl Part {
+    pub const ALL: &'static [Part] =
+        &[Part::Events, Part::Sensors, Part::Sessions, Part::Sources, Part::Networks, Part::Files, Part::Records, Part::Facts];
+
     pub fn name(self) -> &'static str {
         match self {
             Part::Events => "events",
@@ -108,7 +111,10 @@ pub trait Kind: Copy {
     fn name(self) -> &'static str;
     fn label(self) -> &'static str;
     /// The severity of a finding that has none of its own.
+    /// Empty for a kind of record: one without a level of its own has none.
     fn severity(self) -> &'static str;
+    /// The finding is about one captured file, and its events delivered it.
+    fn is_about_a_file(self) -> bool;
     fn needs(self) -> &'static [Part];
 }
 
@@ -121,6 +127,12 @@ impl Kind for AlertKind {
     }
     fn severity(self) -> &'static str {
         self.spec().severity
+    }
+    fn is_about_a_file(self) -> bool {
+        matches!(
+            self,
+            AlertKind::Yara | AlertKind::SandboxRisk | AlertKind::LlmFlagged | AlertKind::GhidraError | AlertKind::GhidraFlagged | AlertKind::GithubVerdict
+        )
     }
     fn needs(self) -> &'static [Part] {
         self.spec().needs
@@ -191,7 +203,10 @@ impl Kind for RecordKind {
         }
     }
     fn severity(self) -> &'static str {
-        "info"
+        ""
+    }
+    fn is_about_a_file(self) -> bool {
+        matches!(self, RecordKind::File | RecordKind::LlmAnalysis)
     }
     fn needs(self) -> &'static [Part] {
         match self {
@@ -289,6 +304,12 @@ impl AlertKind {
         }
     }
 
+    /// The alert stands for something that happened, so what its earlier
+    /// observations found stays. Other kinds describe the present state.
+    pub fn keeps_evidence(self) -> bool {
+        self.is_about_a_file() || self == AlertKind::OtCommand
+    }
+
     /// The kind and the subject an alert key names.
     pub fn of_key(key: &str) -> Option<(AlertKind, &str)> {
         Self::ALL.iter().find_map(|kind| {
@@ -335,6 +356,9 @@ pub struct RecordRef {
 pub struct Fact {
     pub label: String,
     pub value: String,
+    /// The value is a time, to be written in the reader's own zone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub time: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -430,6 +454,8 @@ fn push<T: PartialEq>(list: &mut Vec<T>, item: T, max: usize) {
     }
 }
 
+const FIXED: &str = "Fixed for this kind";
+
 impl<K: Kind> Finding<K> {
     pub fn new(kind: K, subject: &str) -> Self {
         Finding {
@@ -438,7 +464,7 @@ impl<K: Kind> Finding<K> {
             title: String::new(),
             reason: String::new(),
             severity: kind.severity().to_string(),
-            severity_from: "Fixed for this kind".into(),
+            severity_from: if kind.severity().is_empty() { String::new() } else { FIXED.into() },
             link: String::new(),
             event_count: None,
             event_count_of: String::new(),
@@ -449,22 +475,17 @@ impl<K: Kind> Finding<K> {
         }
     }
 
-    /// Asks for a look-up, once for each `version` of what the finding is
-    /// built on.
-    pub fn to_look_up(mut self, version: &str) -> Self {
-        self.looked_up_for = format!("{REFS_VERSION} {version}");
-        self
-    }
-
     /// The same finding as one of another kind.
     pub fn as_kind<L: Kind>(self, kind: L) -> Finding<L> {
+        let own = Finding::new(kind, "");
+        let (severity, severity_from) = if self.severity_from == FIXED { (own.severity, own.severity_from) } else { (self.severity, self.severity_from) };
         Finding {
             kind,
             subject: self.subject,
             title: self.title,
             reason: self.reason,
-            severity: self.severity,
-            severity_from: self.severity_from,
+            severity,
+            severity_from,
             link: self.link,
             event_count: self.event_count,
             event_count_of: self.event_count_of,
@@ -473,12 +494,6 @@ impl<K: Kind> Finding<K> {
             looked_up: self.looked_up,
             text_moves: self.text_moves,
         }
-    }
-
-    /// Takes back what was said to be missing.
-    pub fn found(mut self, part: Part) -> Self {
-        self.refs.missing.retain(|missing| missing.what != part.name());
-        self
     }
 
     pub fn says(mut self, title: impl AsRef<str>, reason: impl AsRef<str>) -> Self {
@@ -512,7 +527,7 @@ impl<K: Kind> Finding<K> {
     }
 
     pub fn event(mut self, event: EventRef) -> Self {
-        if !event.id.is_empty() {
+        if !event.id.is_empty() && !self.refs.events.iter().any(|known| known.id == event.id) {
             push(&mut self.refs.events, event, MAX_EVENTS);
         }
         self
@@ -577,8 +592,29 @@ impl<K: Kind> Finding<K> {
     pub fn fact(mut self, label: &str, value: impl std::fmt::Display) -> Self {
         let value = shorten(&value.to_string(), MAX_FACT_CHARS);
         if !value.is_empty() {
-            push(&mut self.refs.facts, Fact { label: label.into(), value }, MAX_FACTS);
+            push(&mut self.refs.facts, Fact { label: label.into(), value, time: false }, MAX_FACTS);
         }
+        self
+    }
+
+    /// A fact that is a time, as the record holds it (RFC 3339).
+    pub fn fact_at(mut self, label: &str, at: &str) -> Self {
+        if !at.is_empty() {
+            push(&mut self.refs.facts, Fact { label: label.into(), value: at.into(), time: true }, MAX_FACTS);
+        }
+        self
+    }
+
+    /// Asks for a look-up, once for each `version` of what the finding is
+    /// built on.
+    pub fn to_look_up(mut self, version: &str) -> Self {
+        self.looked_up_for = format!("{REFS_VERSION} {version}");
+        self
+    }
+
+    /// Takes back what was said to be missing.
+    pub fn found(mut self, part: Part) -> Self {
+        self.refs.missing.retain(|missing| missing.what != part.name());
         self
     }
 
@@ -607,7 +643,58 @@ impl<K: Kind> Finding<K> {
         }
     }
 
-    /// The alert in one text, for the webhook and the readers of `Message`.
+    /// This finding with what `old`, the stored one of the same alert, knows
+    /// beyond it. Events expire and a check sees only its last minutes: what an
+    /// alert once named stays named, and its count never falls.
+    pub fn keeping(mut self, old: &Self) -> Self {
+        let shrunk = self.event_count < old.event_count;
+        if shrunk {
+            self.event_count = old.event_count;
+            self.event_count_of = old.event_count_of.clone();
+        }
+        for event in &old.refs.events {
+            self = self.event(event.clone());
+        }
+        for sensor in &old.refs.sensors {
+            self = self.sensor(sensor);
+        }
+        for session in &old.refs.sessions {
+            self = self.session(session);
+        }
+        for ip in &old.refs.sources {
+            self = self.source(ip);
+        }
+        for file in &mut self.refs.files {
+            if let Some(known) = old.refs.files.iter().find(|known| known.sha256 == file.sha256).filter(|_| file.md5.is_empty()) {
+                file.md5 = known.md5.clone();
+            }
+        }
+        for fact in &old.refs.facts {
+            match self.refs.facts.iter_mut().find(|known| known.label == fact.label) {
+                None => push(&mut self.refs.facts, fact.clone(), MAX_FACTS),
+                Some(known) if fact.time && fact.label.starts_with("First") => known.value = fact.value.clone().min(known.value.clone()),
+                Some(known) if fact.time && fact.label.starts_with("Last") => known.value = fact.value.clone().max(known.value.clone()),
+                Some(known) if shrunk && fact.label == "Commands" => *known = fact.clone(),
+                Some(_) => {}
+            }
+        }
+        let kept: Vec<Missing> = std::mem::take(&mut self.refs.missing);
+        let old_reasons = old.refs.missing.iter().filter(|missing| !kept.iter().any(|known| known.what == missing.what)).cloned().collect::<Vec<_>>();
+        self.refs.missing = kept.into_iter().chain(old_reasons).filter(|missing| !Part::ALL.iter().any(|part| part.name() == missing.what && self.has(*part))).collect();
+        self.sensor_in_title()
+    }
+
+    /// Names the sensor in the title of a session's finding.
+    pub fn sensor_in_title(mut self) -> Self {
+        if let [sensor] = self.refs.sensors.as_slice() {
+            self.title = self.title.replacen(" in a session", &format!(" in a {sensor} session"), 1);
+        }
+        self
+    }
+
+    /// Title and reason in one text, for the webhook. The stored `Message` is
+    /// the title alone: a page that searches it for addresses must not find
+    /// those a summary mentions.
     pub fn message(&self) -> String {
         match (self.title.is_empty(), self.reason.is_empty()) {
             (false, false) => format!("{}. {}", self.title.trim_end_matches('.'), self.reason),
@@ -631,7 +718,8 @@ impl<K: Kind> Finding<K> {
         if has_internal_id(&self.title) {
             found.push(format!("the title holds an internal id: {}", self.title));
         }
-        if !SEVERITIES.contains(&self.severity.as_str()) || self.severity_from.is_empty() {
+        let none = self.severity.is_empty() && self.severity_from.is_empty() && self.kind.severity().is_empty();
+        if !none && (!SEVERITIES.contains(&self.severity.as_str()) || self.severity_from.is_empty()) {
             found.push("the severity has no value or no origin".into());
         }
         if self.event_count.is_some() && self.event_count_of.is_empty() {
@@ -670,7 +758,8 @@ impl Finding {
             "EventCountOf": self.event_count_of,
             "Refs": self.refs,
             "RefsVersion": REFS_VERSION,
-            "LookedUpFor": if self.looked_up { self.looked_up_for.as_str() } else { "" },
+            // Null: nothing to look up. Empty: not looked up yet.
+            "LookedUpFor": (!self.looked_up_for.is_empty()).then_some(if self.looked_up { self.looked_up_for.as_str() } else { "" }),
         })
     }
 
@@ -770,6 +859,7 @@ pub fn alert_mapping() -> Value {
         "EventCountOf": {"type": "keyword", "index": false, "doc_values": false},
         "RefsVersion": {"type": "integer"},
         "LookedUpFor": keyword,
+        "LinkBefore": {"type": "keyword", "index": false},
         "Refs": {"properties": {
             "events": {"properties": {"id": keyword, "index": keyword, "at": {"type": "date"}, "sensor": keyword}},
             "sensors": keyword,
