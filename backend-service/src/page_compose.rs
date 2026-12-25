@@ -513,7 +513,12 @@ pub async fn payload_delivery_page(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Answer {
-    let window = query(json!({"offset": 0, "size": 100, "shasum": id, "since": "365d"}));
+    let names = crate::entity_details::file_names(&state, &id)
+        .await
+        .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?
+        .all;
+    let window =
+        query(json!({"offset": 0, "size": 100, "shasum": names.join(","), "since": "365d"}));
     let (delivery, page) = tokio::join!(
         async {
             part(

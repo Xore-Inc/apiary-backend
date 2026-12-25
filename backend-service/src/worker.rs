@@ -441,7 +441,12 @@ struct Notifier {
     /// The alerts whose last look-up failed: they come after all others.
     slow: std::collections::HashSet<String>,
     look_up_limit: Duration,
+    /// Look-ups whose answer was not final yet: the version they were made
+    /// for, and when they are made again.
+    again: std::collections::HashMap<String, (String, std::time::Instant)>,
 }
+
+const LOOK_UP_AGAIN: Duration = Duration::from_secs(15 * 60);
 
 /// The time all look-ups of one pass get; the rest follows in the next ones.
 const LOOK_UPS_PER_PASS: Duration = Duration::from_secs(20);
@@ -507,7 +512,8 @@ impl Notifier {
             let notify = !mark_only && !acknowledged && cooled_down;
             // A look-up made for this version of the source stays: this pass
             // did not repeat it.
-            let stays = !finding.looked_up && !finding.looked_up_for.is_empty() && record["LookedUpFor"] == json!(finding.looked_up_for);
+            let waits = self.again.get(key).is_some_and(|(version, at)| *version == finding.looked_up_for && *at > std::time::Instant::now());
+            let stays = !finding.looked_up && !finding.looked_up_for.is_empty() && (waits || record["LookedUpFor"] == json!(finding.looked_up_for));
             let known = Finding::from_stored(&record);
             let shown = match known.as_ref() {
                 Some(known) if finding.kind.keeps_evidence() && !stays => finding.clone().keeping(known),
@@ -518,6 +524,10 @@ impl Notifier {
             record["Link"] = json!(shown.link);
             if !stays && self.fields_ready {
                 store_finding(&mut record, &shown);
+            } else if finding.text_moves {
+                record["Message"] = json!(finding.title);
+                record["Title"] = json!(finding.title);
+                record["Reason"] = json!(finding.reason);
             }
             record["LastSeen"] = json!(now);
             record["Count"] = json!(record["Count"].as_u64().unwrap_or(0) + 1);
@@ -570,6 +580,11 @@ impl Notifier {
             let error = match tokio::time::timeout(self.look_up_limit, findings::look_up(&self.state, finding)).await {
                 Ok(Ok(complete)) => {
                     self.slow.remove(&key);
+                    if complete.looked_up {
+                        self.again.remove(&key);
+                    } else {
+                        self.again.insert(key, (complete.looked_up_for.clone(), std::time::Instant::now() + LOOK_UP_AGAIN));
+                    }
                     self.complete(&complete).await;
                     continue;
                 }
@@ -717,9 +732,11 @@ impl Notifier {
             }
         }
 
+        let mut failed_jobs = Vec::new();
         let (mut merged_state, mut counts, mut any_ok) = (String::new(), (0i64, 0i64, 0i64, 0i64), false);
         for dir in &results_dirs {
-            let Some((state, c)) = read_sandbox_queue_file(dir).await else { continue };
+            let Some((state, c, failed)) = read_sandbox_queue_file(dir).await else { continue };
+            failed_jobs.extend(failed);
             if !any_ok {
                 merged_state = state;
                 counts = c;
@@ -750,7 +767,7 @@ impl Notifier {
             self.observe(findings::worker_stopped(AlertKind::SandboxWorker, "The sandbox", why, counts.0, counts.1), mark_only).await;
         }
         if counts.3 > 0 {
-            self.observe(findings::queue_failed(AlertKind::SandboxFailed, "the sandbox", counts.3), mark_only).await;
+            self.observe(findings::sandbox_failed(counts.3, &failed_jobs), mark_only).await;
         }
     }
 
@@ -808,6 +825,7 @@ impl Notifier {
                     "ghidra alert scan hit its size cap this cycle, older samples may be skipped"
                 );
             }
+            let mut found = Vec::new();
             for hit in hits {
                 let g = &hit["_source"]["ghidra"];
                 let sha = g["sha256"].as_str().unwrap_or("").to_string();
@@ -815,7 +833,7 @@ impl Notifier {
                     continue;
                 }
                 if g["exit_status"].as_str() == Some("error") {
-                    self.observe(findings::ghidra_error(g), mark_only).await;
+                    found.push(findings::ghidra_error(g));
                     continue;
                 }
                 let risk_level = g["ai_triage"]["risk_level"].as_str().unwrap_or("").to_lowercase();
@@ -825,7 +843,10 @@ impl Notifier {
                 if !risky && !crypto {
                     continue;
                 }
-                self.observe(findings::ghidra_flagged(g, risky), mark_only).await;
+                found.push(findings::ghidra_flagged(g, risky));
+            }
+            for finding in found {
+                self.observe(finding, mark_only).await;
             }
         }
     }
@@ -908,6 +929,7 @@ impl Notifier {
                     "github-analysis alert scan hit its size cap this cycle, older samples may be skipped"
                 );
             }
+            let mut found = Vec::new();
             for hit in hits {
                 let g = &hit["_source"]["github_analysis"];
                 let sha = g["sha256"].as_str().unwrap_or("").to_string();
@@ -915,7 +937,10 @@ impl Notifier {
                 if sha.is_empty() || malicious < threshold {
                     continue;
                 }
-                self.observe(findings::github_verdict(g, threshold), mark_only).await;
+                found.push(findings::github_verdict(g, threshold));
+            }
+            for finding in found {
+                self.observe(finding, mark_only).await;
             }
         }
     }
@@ -1142,18 +1167,21 @@ impl Notifier {
         {
             let now = chrono::Utc::now();
             let now_ms = now.timestamp_millis();
-            let mut days = Vec::new();
+            let (mut days, mut silent) = (Vec::new(), Vec::new());
             for bucket in result["aggregations"]["sensors"]["buckets"].as_array().cloned().unwrap_or_default() {
                 let name = bucket["key"].as_str().unwrap_or("").to_string();
                 let last_ms = bucket["last"]["value"].as_f64().unwrap_or(0.0) as i64;
                 let age_min = ((now_ms - last_ms) / 60000).max(0);
                 if age_min >= STALE_MINUTES {
                     let last = bucket["last"]["value_as_string"].as_str().unwrap_or("");
-                    self.observe(findings::sensor_stale(&name, last, age_min as u64, STALE_MINUTES as u64), mark_only).await;
+                    silent.push(findings::sensor_stale(&name, last, age_min as u64, STALE_MINUTES as u64));
                 }
                 let recent = bucket["last24h"]["doc_count"].as_u64().unwrap_or(0);
                 let before = bucket["doc_count"].as_u64().unwrap_or(0).saturating_sub(recent);
                 days.push(findings::SensorDays { sensor: name, last: recent, before });
+            }
+            for finding in silent {
+                self.observe(finding, mark_only).await;
             }
             let last = result["aggregations"]["last24h"]["doc_count"].as_i64().unwrap_or(0);
             let prev = result["aggregations"]["prev24h"]["doc_count"].as_i64().unwrap_or(0);
@@ -1206,13 +1234,17 @@ impl Notifier {
                     "yara alert scan hit its size cap this cycle, older matches may be skipped"
                 );
             }
+            let mut found = Vec::new();
             for hit in hits {
                 let yara = &hit["_source"]["yara"];
                 let matched = yara["matches"].as_array().is_some_and(|rules| rules.iter().any(Value::is_string));
                 if !matched || yara["sha256"].as_str().unwrap_or("").is_empty() {
                     continue;
                 }
-                self.observe(findings::yara(yara), mark_only).await;
+                found.push(findings::yara(yara));
+            }
+            for finding in found {
+                self.observe(finding, mark_only).await;
             }
         }
     }
@@ -1239,13 +1271,17 @@ impl Notifier {
                     "sandbox alert scan hit its size cap this cycle, older high-risk jobs may be skipped"
                 );
             }
+            let mut found = Vec::new();
             for hit in hits {
                 let source = &hit["_source"];
                 let job = source["sandbox"]["job"].as_str().or(source["job"].as_str()).unwrap_or("");
                 if job.is_empty() {
                     continue;
                 }
-                self.observe(findings::sandbox_risk(source, risk_threshold), mark_only).await;
+                found.push(findings::sandbox_risk(source, risk_threshold));
+            }
+            for finding in found {
+                self.observe(finding, mark_only).await;
             }
         }
     }
@@ -1282,6 +1318,7 @@ impl Notifier {
     async fn pass(&mut self, mark_only: bool) {
         self.messages.clear();
         self.to_look_up.clear();
+        self.again.retain(|_, (_, at)| *at > std::time::Instant::now());
         if !self.fields_ready {
             match self.state.es.add_fields(ALERT_INDEX, &crate::finding::alert_mapping()).await {
                 Ok(()) => self.fields_ready = true,
@@ -1386,8 +1423,9 @@ fn sandbox_state_rank(state: &str) -> u8 {
 /// readSandboxQueueFile). None on missing/oversized/corrupt file — the
 /// caller's merge just skips that backend, same observable effect as Go's
 /// ok=false path (which never contributes to the "stale"/"error" alert
-/// either way). Returns (worker_state, (queued, running, completed, failed)).
-async fn read_sandbox_queue_file(dir: &str) -> Option<(String, (i64, i64, i64, i64))> {
+/// either way). Returns (worker_state, (queued, running, completed, failed),
+/// the failed jobs it lists).
+async fn read_sandbox_queue_file(dir: &str) -> Option<(String, (i64, i64, i64, i64), Vec<Value>)> {
     let path = Path::new(dir).join("status.json");
     let body = tokio::fs::read(&path).await.ok()?;
     if body.len() > 256 * 1024 {
@@ -1410,7 +1448,8 @@ async fn read_sandbox_queue_file(dir: &str) -> Option<(String, (i64, i64, i64, i
             }
         }
     }
-    Some((state, counts))
+    let failed = value["jobs"].as_array().into_iter().flatten().filter(|job| job["state"] == "failed").cloned().collect();
+    Some((state, counts, failed))
 }
 
 async fn recent_validator_failure(path: &Path) -> bool {
@@ -1658,6 +1697,7 @@ async fn alert_notifier_loop(state: AppState) {
         fields_ready: false,
         to_look_up: Vec::new(),
         slow: Default::default(),
+        again: Default::default(),
         look_up_limit: findings::LOOK_UP_LIMIT,
     };
     // Baseline pass: mark existing conditions without paging about
@@ -1686,6 +1726,7 @@ pub(crate) async fn notifier_passes(state: &AppState, passes: usize) {
         fields_ready: false,
         to_look_up: Vec::new(),
         slow: Default::default(),
+        again: Default::default(),
         look_up_limit: Duration::from_millis(500),
     };
     for _ in 0..passes {

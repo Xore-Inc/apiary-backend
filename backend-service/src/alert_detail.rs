@@ -32,7 +32,7 @@ fn bad_gateway(error: anyhow::Error) -> Failed {
     get,
     path = "/api/v1/alerts/{key}",
     summary = "One alert with the events, sensor, session, addresses and files behind it.",
-    description = "`{key, kind, label, title, reason, severity, severity_from, first_seen, last_seen, last_notified, checked, acknowledged, href, events: {count, count_of, more, rows, href}, counts: {sensors, sessions, sources, networks, files, records, rules, facts}, sensors: [{name, href}], sessions: [{id, href}], sources: [{address, href}], networks: [{cidr, href}], files: [{sha256, md5, href}], records: [{store, id, href}], rules: [name], facts: [{label, value, at?}], missing: [{what, why}]}`. `events.count` counts events and is null when nothing was counted; `events.more` says that `rows` names fewer. The lists hold at most 10 to 20 entries: each part of `counts` is `{count, more}`, and `count` is null when there are more than the list names but nobody counted them. `checked` is how often the worker has seen the condition. A fact with `at` is a time: `value` is written in the reader's zone, `at` is RFC 3339. A row of `events.rows` is a row of the events list with `index`, `href` and `stored`; a row that is no longer stored has only what the alert kept. `missing` says why a reference is empty. An `href` names one page and is empty when there is none, or when the caller may not open it.",
+    description = "`{key, kind, label, title, reason, severity, severity_from, first_seen, last_seen, last_notified, checked, acknowledged, href, events: {count, count_of, more, rows, href}, counts: {sensors, sessions, sources, networks, files, records, rules, facts}, sensors: [{name, href}], sessions: [{id, href}], sources: [{address, href}], networks: [{cidr, href}], files: [{sha256, md5, href}], records: [{store, id, href}], rules: [name], facts: [{label, value, at?}], missing: [{what, why}]}`. `events.count` counts events and is null when nothing was counted; `events.more` says that `rows` names fewer. The lists hold at most 10 to 20 entries: each part of `counts` is `{count, more}`, and `count` is null when there are more than the list names but nobody counted them. `checked` is how often the worker has seen the condition. A fact with `at` is a time: `value` is written in the reader's zone, `at` is RFC 3339. A row of `events.rows` is a row of the events list with `index`, `href`, `stored` and `note` (`after this run`, `first delivery` or empty); a row that is no longer stored has only what the alert kept. `missing` says why a reference is empty. An `href` names one page and is empty when there is none, or when the caller may not open it.",
     params(
         ("key" = inline(String), Path, description = "The alert's key, percent-encoded."),
         ("tz" = inline(Option<String>), Query, description = "The IANA time zone the browser reports, used when the caller's time-zone preference is `browser`."),
@@ -60,7 +60,7 @@ pub async fn detail(
         // The worker has not come to it yet.
         Some(finding) if record["LookedUpFor"] == "" => Some(looked_up_now(&state, finding).await),
         Some(finding) => Some(finding),
-        None => of_old_alert(&state, &key, text("Message"), text("Link")).await,
+        None => of_old_alert(&state, &key, text("Message"), text("Link"), text("FirstSeen")).await,
     };
     let mut body = match finding {
         Some(finding) => {
@@ -133,6 +133,7 @@ fn described(finding: &Finding, stored: Option<HashMap<String, Value>>, time: &T
             };
             row["index"] = json!(hit.and_then(|hit| hit["_index"].as_str()).unwrap_or(&event.index));
             row["stored"] = json!(hit.is_some());
+            row["note"] = json!(finding.event_note(event));
             row["href"] = json!(if hit.is_some() { page::event(&event.id) } else { String::new() });
             row
         })
@@ -143,9 +144,10 @@ fn described(finding: &Finding, stored: Option<HashMap<String, Value>>, time: &T
     } else if gone > 0 {
         say(if gone == rows.len() { "These events are no longer stored. The rows show what the alert kept." } else { "Some of these events are no longer stored." });
     }
-    // A session or file whose events are gone has an empty page.
+    // A session whose events are gone has an empty page. (A file has its own,
+    // and newer deliveries.)
     let reachable = stored.is_none() || match rows.len() {
-        0 => !refs.query.is_empty() || (finding.kind.of_a_file() && !refs.files.is_empty()),
+        0 => !refs.query.is_empty(),
         all => gone < all,
     };
     if !reachable && !refs.sessions.is_empty() {
@@ -192,7 +194,7 @@ fn all_events(finding: &Finding, reachable: bool) -> String {
         if reachable { page::session(&filter.session) } else { String::new() }
     } else if !filter.cidr.is_empty() {
         page::network(&filter.cidr)
-    } else if let Some(file) = refs.files.first().filter(|_| reachable && finding.kind.of_a_file()) {
+    } else if let Some(file) = refs.files.first().filter(|_| finding.event_count.is_some() && finding.kind.of_a_file()) {
         format!("{}/delivered-by", page::file(&file.sha256))
     } else {
         events_page(filter)

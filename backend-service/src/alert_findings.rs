@@ -10,6 +10,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use crate::events::{any_of, suricata_noise_exclusion, SESSION_FIELDS};
+use crate::entity_details::FileNames;
 use crate::finding::{is_sha256, page, AlertKind, EventFilter, EventRef, Finding, Part};
 use crate::payload_seen::PayloadCaptureHealth;
 use crate::session_scope::session_of;
@@ -80,12 +81,16 @@ pub fn campaign(source: &Value, threshold: u64) -> Finding {
 
 pub fn sensor_stale(sensor: &str, last: &str, age_minutes: u64, limit_minutes: u64) -> Finding {
     let age = span(age_minutes * 60);
-    Finding::new(AlertKind::SensorStale, sensor)
+    let mut finding = Finding::new(AlertKind::SensorStale, sensor)
         .says(format!("No events from {sensor} for {age}"), format!("Its last event is {age} old. A sensor is reported after {limit_minutes} minutes."))
         .link(page::sensor(sensor))
         .sensor(sensor)
         .filter(EventFilter { sensor: sensor.into(), ..Default::default() })
         .fact_at("Last event", last)
+        .to_look_up(last);
+    // The age grows with every pass; the last event stays the same one.
+    finding.text_moves = true;
+    finding
 }
 
 /// One sensor's events in the last 24 hours and in the 24 before.
@@ -146,6 +151,13 @@ fn file(kind: AlertKind, subject: &str, sha256: &str) -> Finding {
         .missing_unless_set(Part::Files, "The record names no file.")
 }
 
+/// Asks for the events that delivered the finding's file, again when the
+/// record it is built on was written anew. `what` that record is, in a word:
+/// the deliveries before it are those it can be about.
+fn with_deliveries(finding: Finding, what: &str, version: &Value) -> Finding {
+    if finding.has(Part::Files) { finding.to_look_up(text(version)).made_by(what, text(version)) } else { finding }
+}
+
 pub fn yara(yara: &Value) -> Finding {
     let (sha, from) = (text(&yara["sha256"]), text(&yara["source"]));
     let rules = strings(&yara["matches"]);
@@ -170,7 +182,7 @@ pub fn yara(yara: &Value) -> Finding {
     for rule in rules {
         finding = finding.rule(rule);
     }
-    finding
+    with_deliveries(finding, "scan", &yara["scanned_at"])
 }
 
 pub fn sandbox_risk(source: &Value, threshold: u64) -> Finding {
@@ -179,7 +191,7 @@ pub fn sandbox_risk(source: &Value, threshold: u64) -> Finding {
     let score = source["risk_score"].as_f64().unwrap_or(0.0).round() as u64;
     // The dashboard's run page lives on the payload (#4041).
     let link = if sha.is_empty() { format!("/sandbox/{}", crate::services_control::urlencode(job)) } else { format!("{}/sandbox", page::file(sha)) };
-    file(AlertKind::SandboxRisk, job, sha)
+    let finding = file(AlertKind::SandboxRisk, job, sha)
         .says(
             "A file behaved dangerously in the sandbox",
             format!("The run's risk score of {score} reached the threshold of {threshold}."),
@@ -190,11 +202,12 @@ pub fn sandbox_risk(source: &Value, threshold: u64) -> Finding {
         .fact("Risk score", score)
         .fact("Family", text(&source["family"]))
         .fact("Platform", text(&source["platform"]))
-        .fact_at("Run finished", text(&source["@timestamp"]))
+        .fact_at("Run finished", text(&source["@timestamp"]));
+    with_deliveries(finding, "run", &source["@timestamp"])
 }
 
 /// An analysis of the language model. A session's events are looked up
-/// afterwards ([`look_up`]); an analysed file has none of its own.
+/// afterwards ([`look_up`]), for a file those that delivered it.
 pub fn llm_flagged(source: &Value) -> Finding {
     let id = text(&source["analysis_id"]);
     let (session, ip, sha) = (text(&source["session_id"]), text(&source["src_ip"]), text(&source["payload_sha256"]));
@@ -224,12 +237,13 @@ pub fn llm_flagged(source: &Value) -> Finding {
     if session.is_empty() {
         finding = finding.says(format!("{intent} in a captured file"), found);
         let on_file = if is_sha256(sha) { ON_THE_FILE_PAGE } else { "The analysis names neither a session nor a file." };
-        return finding
+        finding = finding
             .file(sha, "")
             .missing(Part::Sessions, "The analysis is about a file, not about a session.")
             .missing(Part::Sensors, on_file)
             .missing(Part::Events, on_file)
             .missing_unless_set(Part::Sources, on_file);
+        return with_deliveries(finding, "analysis", &source["@timestamp"]);
     }
     let from = finding.refs.sources.first().map(|ip| format!(" from {ip}")).unwrap_or_default();
     finding = finding
@@ -265,21 +279,148 @@ fn session_events_body(session: &str) -> Value {
 pub const LOOK_UP_LIMIT: Duration = Duration::from_secs(5);
 const SEARCH_TIMEOUT: &str = "5s";
 
-/// Adds what the stored events say about the finding's session or control
-/// commands. An error leaves the finding to be looked up on a later pass.
+/// How long an empty answer about a new file is asked for again: its entry in
+/// the inventory, and with it the name the events use, can come later.
+const FILE_SETTLES: chrono::Duration = chrono::Duration::hours(6);
+
+/// Adds what the stored events say about the finding's session, file, control
+/// commands or silent sensor. An error leaves the finding to be looked up on a
+/// later pass, and so does an answer that is not final (`looked_up`).
 pub async fn look_up(state: &AppState, finding: Finding) -> anyhow::Result<Finding> {
     let whole = |answer: Value| {
         anyhow::ensure!(crate::es::shards_failed(&answer) == 0 && answer["timed_out"] != json!(true), "the events were only partly read");
         Ok(answer)
     };
-    if finding.kind == AlertKind::OtCommand {
-        let filter = &finding.refs.query;
-        let answer = whole(state.es.search_index(&["honeypot-v2-*", "suricata-v2-*"], ot_events_body(&filter.ip, &filter.sensor)).await?)?;
-        return Ok(with_ot_events(finding, &answer));
+    let filter = &finding.refs.query;
+    match finding.kind {
+        AlertKind::OtCommand => {
+            let answer = whole(state.es.search_index(&["honeypot-v2-*", "suricata-v2-*"], ot_events_body(&filter.ip, &filter.sensor)).await?)?;
+            return Ok(with_ot_events(finding, &answer));
+        }
+        AlertKind::SensorStale => {
+            let body = json!({"size": 1, "timeout": SEARCH_TIMEOUT, "track_total_hits": false, "sort": [{"@timestamp": {"order": "desc"}}], "_source": ["@timestamp", "event.sensor"],
+                "query": {"bool": {"filter": [{"term": {"event.sensor": finding.subject}}, {"range": {"@timestamp": {"gte": "now-49h"}}}],
+                                   "must_not": [crate::es::internal_probe_exclusion()]}}});
+            let answer = whole(state.es.search_index(&["honeypot-v2-*", "suricata-v2-*"], body).await?)?;
+            return Ok(with_last_event(finding, &answer));
+        }
+        _ => {}
     }
-    let Some(session) = finding.refs.sessions.first().cloned() else { return Ok(finding) };
-    let answer = whole(state.es.search_index(&["honeypot-v2-*"], session_events_body(&session)).await?)?;
-    Ok(with_session_events(finding, &answer))
+    if let Some(session) = finding.refs.sessions.first().filter(|_| !filter.session.is_empty()).cloned() {
+        let answer = whole(state.es.search_index(&["honeypot-v2-*"], session_events_body(&session)).await?)?;
+        return Ok(with_session_events(finding, &answer));
+    }
+    let Some(file) = finding.refs.files.first().cloned() else { return Ok(finding) };
+    let names = crate::entity_details::file_names(state, &file.sha256).await?;
+    let answer = whole(state.es.search_index(&["honeypot-v2-*"], delivery_body(&names.all, finding.refs.made_by.as_ref().map(|made| made.at.as_str()))).await?)?;
+    let settled = is_older(&finding.looked_up_for, FILE_SETTLES);
+    let mut finding = with_delivery(finding, &names, &answer);
+    finding.looked_up = settled || (names.known && finding.event_count.is_some());
+    Ok(finding)
+}
+
+/// Whether the version of a look-up (`<number> <time>`) is older than this. A
+/// version without a time is as old as it gets.
+fn is_older(version: &str, age: chrono::Duration) -> bool {
+    let time = version.split_once(' ').and_then(|(_, time)| chrono::DateTime::parse_from_rfc3339(time).ok());
+    time.is_none_or(|time| chrono::Utc::now().signed_duration_since(time) > age)
+}
+
+fn with_last_event(mut finding: Finding, answer: &Value) -> Finding {
+    finding.looked_up = true;
+    match answer["hits"]["hits"].as_array().and_then(|hits| hits.first()) {
+        Some(hit) => finding.event(EventRef::from_hit(hit)),
+        None => finding,
+    }
+}
+
+/// The events that delivered a file, by any of its names: the newest up to the
+/// time of the finding's record, for one of those led to it, some later ones,
+/// and the first of all.
+fn delivery_body(names: &[String], until: Option<&str>) -> Value {
+    let events = |size: u64, order: &str| json!({"top_hits": {"size": size, "sort": [{"@timestamp": {"order": order}}], "_source": ["@timestamp", "event.sensor"]}});
+    // The one whose event is the newest comes first.
+    let newest = |field: &str, size: u64| json!({"terms": {"field": field, "size": size, "order": {"last": "desc"}}, "aggs": {"last": {"max": {"field": "@timestamp"}}}});
+    let part = |range: Value, size: u64| {
+        json!({"filter": range, "aggs": {
+            "events": events(size, "desc"), "sensors": newest("event.sensor", 10), "sources": newest("source.ip", 20), "sessions": newest("honeypot.session", 10)
+        }})
+    };
+    let mut body = json!({
+        "size": 0,
+        "timeout": SEARCH_TIMEOUT,
+        "track_total_hits": true,
+        "query": {"bool": {"filter": [{"terms": {"honeypot.canonical_shasum": names}}], "must_not": suricata_noise_exclusion()}},
+        "aggs": {
+            "first": {"min": {"field": "@timestamp"}},
+            "last": {"max": {"field": "@timestamp"}},
+            "earliest": events(1, "asc"),
+            "sensors_count": count_of("event.sensor"),
+            "sources_count": count_of("source.ip"),
+            "sessions_count": count_of("honeypot.session"),
+            "before": part(until.map_or(json!({"match_all": {}}), |until| json!({"range": {"@timestamp": {"lte": until}}})), 10)
+        }
+    });
+    if let Some(until) = until {
+        body["aggs"]["after"] = part(json!({"range": {"@timestamp": {"gt": until}}}), 5);
+    }
+    body
+}
+
+fn bucket_keys(answer: &Value, name: &str) -> Vec<String> {
+    keys_of(&answer["aggregations"], name)
+}
+
+fn keys_of(aggs: &Value, name: &str) -> Vec<String> {
+    aggs[name]["buckets"].as_array().into_iter().flatten().filter_map(|bucket| bucket["key"].as_str().map(String::from)).collect()
+}
+
+fn with_delivery(mut finding: Finding, names: &FileNames, answer: &Value) -> Finding {
+    if let (Some(file), Some(md5)) = (finding.refs.files.first_mut(), names.all.iter().find(|name| name.len() == 32)) {
+        file.md5 = md5.clone();
+    }
+    let total = answer["hits"]["total"]["value"].as_u64().unwrap_or(0);
+    if total == 0 {
+        let why = if names.known {
+            "No stored event names this file. The events are only kept for some weeks, and a file that was uploaded by hand has none."
+        } else {
+            "No stored event names this file by the checksum known here. The file is not in the payload inventory, so an event that uses its other checksum is not found."
+        };
+        for part in [Part::Sensors, Part::Sources, Part::Events] {
+            finding = finding.missing(part, why);
+        }
+        return finding;
+    }
+    finding = finding.found(Part::Events).found(Part::Sensors).found(Part::Sources).found(Part::Sessions).counted(total, "events about deliveries of this file");
+    let aggs = &answer["aggregations"];
+    let hits = |list: &Value| list["hits"]["hits"].as_array().cloned().unwrap_or_default();
+    for part in [&aggs["before"], &aggs["after"]] {
+        for hit in hits(&part["events"]) {
+            finding = finding.event(EventRef::from_hit(&hit));
+        }
+        for sensor in keys_of(part, "sensors") {
+            finding = finding.sensor(&sensor);
+        }
+        for ip in keys_of(part, "sources") {
+            finding = finding.source(&ip);
+        }
+        for session in keys_of(part, "sessions") {
+            finding = finding.session(&session);
+        }
+    }
+    for hit in hits(&aggs["earliest"]) {
+        finding = finding.event(EventRef::from_hit(&hit));
+    }
+    for (part, listed) in [(Part::Sensors, finding.refs.sensors.len()), (Part::Sources, finding.refs.sources.len()), (Part::Sessions, finding.refs.sessions.len())] {
+        if let Some(all) = aggs[format!("{}_count", part.name())]["value"].as_u64().filter(|all| *all > listed as u64) {
+            finding = finding.in_all(part, all);
+        }
+    }
+    finding
+        .fact_at(crate::finding::FIRST_DELIVERY, text(&aggs["first"]["value_as_string"]))
+        .fact_at("Last delivery", text(&aggs["last"]["value_as_string"]))
+        .missing_unless_set(Part::Sessions, "The sensors that received this file record no session.")
+        .missing_unless_set(Part::Sources, "The events name no public address.")
 }
 
 /// Every stored control command of one address to one sensor, not only those
@@ -343,20 +484,17 @@ fn with_session_events(mut finding: Finding, answer: &Value) -> Finding {
         return finding.filter(EventFilter::default()).missing(Part::Events, GONE).missing(Part::Sensors, GONE);
     }
     let aggs = &answer["aggregations"];
-    let keys = |name: &str| -> Vec<String> {
-        aggs[name]["buckets"].as_array().into_iter().flatten().filter_map(|bucket| bucket["key"].as_str().map(String::from)).collect()
-    };
     let commands = aggs["commands"]["doc_count"].as_u64().unwrap_or(0);
     let hits = if commands > 0 { &aggs["commands"]["events"] } else { &aggs["events"] };
     finding = finding.counted(total, "events the sensor recorded in this session").fact("Commands", commands);
     for hit in hits["hits"]["hits"].as_array().into_iter().flatten() {
         finding = finding.event(EventRef::from_hit(hit));
     }
-    let sensors = keys("sensors");
+    let sensors = bucket_keys(answer, "sensors");
     for sensor in &sensors {
         finding = finding.sensor(sensor);
     }
-    for ip in keys("sources") {
+    for ip in bucket_keys(answer, "sources") {
         finding = finding.source(&ip);
     }
     for part in [Part::Sensors, Part::Sources] {
@@ -455,11 +593,27 @@ pub fn queue_failed(kind: AlertKind, what: &str, failed: i64) -> Finding {
         .missing(Part::Records, "The queue's status says how many failed, not which.")
 }
 
+/// The sandbox's failed jobs, with the files its status names.
+pub fn sandbox_failed(failed: i64, jobs: &[Value]) -> Finding {
+    let mut finding = queue_failed(AlertKind::SandboxFailed, "the sandbox", failed);
+    for job in jobs {
+        let sha = text(&job["sha256"]);
+        finding = finding.file(sha, "");
+        if is_sha256(sha) {
+            finding = finding.fact("Requested", format!("{} from {}", text(&job["requested_at"]), text(&job["source"])));
+        }
+    }
+    if finding.has(Part::Files) {
+        finding = finding.missing(Part::Records, "A failed job leaves no run to open. The files are named here.");
+    }
+    finding
+}
+
 pub fn payload_capture(row: &PayloadCaptureHealth) -> Finding {
     let sensor = row.sensor.as_str();
     // Zeek's extraction is a feed, not a sensor with a page.
     let link = if sensor.starts_with("zeek") { "/source-health".to_string() } else { page::sensor(sensor) };
-    Finding::new(AlertKind::PayloadCapture, sensor)
+    let mut finding = Finding::new(AlertKind::PayloadCapture, sensor)
         .says(
             format!("{} seen on {sensor} but not captured", plural(row.seen_not_captured, "download was", "downloads were")),
             "In the last 24 hours the sensor recorded these downloads, and no file arrived: the download failed, or the file is missing.",
@@ -469,17 +623,22 @@ pub fn payload_capture(row: &PayloadCaptureHealth) -> Finding {
         .missing(Part::Events, "The check compares the downloads of 24 hours with the stored files. The page of the sensor lists its events.")
         .fact("Not captured", row.seen_not_captured)
         .fact("Files seen", row.seen_24h)
-        .fact("Files captured", row.captured_24h)
-        .missing(Part::Files, "The check counts the missing files and does not store which they are.")
+        .fact("Files captured", row.captured_24h);
+    for hash in &row.missing {
+        // Dionaea names a file by its MD5, which is no file reference.
+        finding = if is_sha256(hash) { finding.file(hash, "") } else { finding.fact("Missing file (MD5)", hash) };
+    }
+    finding.missing_unless_set(Part::Files, if row.missing.is_empty() { "These downloads failed, so the files have no checksum." } else { "The sensor names these files by their MD5." })
 }
 
 pub fn ghidra_error(ghidra: &Value) -> Finding {
     let sha = text(&ghidra["sha256"]);
     let error = ghidra["error"].as_str().filter(|error| !error.is_empty()).unwrap_or("The result gives no reason.");
-    file(AlertKind::GhidraError, sha, sha)
+    let finding = file(AlertKind::GhidraError, sha, sha)
         .says("Ghidra could not analyse a file", error)
         .link(page::record("ghidra", sha).unwrap_or_default())
-        .record("ghidra", sha)
+        .record("ghidra", sha);
+    with_deliveries(finding, "analysis", &ghidra["completed_at"])
 }
 
 /// `risky` is the triage's own rating; otherwise only crypto constants spoke.
@@ -493,6 +652,7 @@ pub fn ghidra_flagged(ghidra: &Value, risky: bool) -> Finding {
         .fact("Family (guess)", text(&triage["family_guess"]))
         .fact("Crypto constants", count("findcrypt"))
         .fact("Imports", count("imports"));
+    let finding = with_deliveries(finding, "analysis", &ghidra["completed_at"]);
     if risky {
         let level = text(&triage["risk_level"]).to_lowercase();
         finding
@@ -506,7 +666,7 @@ pub fn ghidra_flagged(ghidra: &Value, risky: bool) -> Finding {
 pub fn github_verdict(github: &Value, threshold: i64) -> Finding {
     let sha = text(&github["sha256"]);
     let (malicious, total) = (github["verdict"]["malicious"].as_i64().unwrap_or(0), github["verdict"]["total"].as_i64().unwrap_or(0));
-    file(AlertKind::GithubVerdict, sha, sha)
+    let finding = file(AlertKind::GithubVerdict, sha, sha)
         .says(
             format!("{malicious} of {total} scanners call a file malicious"),
             format!("Reported from {threshold} scanners. The result is from the GitHub analysis."),
@@ -514,7 +674,8 @@ pub fn github_verdict(github: &Value, threshold: i64) -> Finding {
         .link(page::record("github-analysis", sha).unwrap_or_default())
         .record("github-analysis", sha)
         .fact("Family", text(&github["family"]))
-        .fact("Scanners", format!("{malicious} of {total}"))
+        .fact("Scanners", format!("{malicious} of {total}"));
+    with_deliveries(finding, "analysis", &github["completed_at"])
 }
 
 pub fn ingestion(state: &str) -> Finding {
@@ -605,11 +766,22 @@ fn from_key(kind: AlertKind, subject: &str, message: &str, link: &str) -> Findin
 }
 
 /// The finding of an old alert: read again from its analysis where the key
-/// names one that is still stored, otherwise from the key alone.
-pub async fn of_old_alert(state: &AppState, key: &str, message: &str, link: &str) -> Option<Finding> {
+/// names one that is still stored, otherwise from the key alone. `raised` is
+/// when the alert was first seen, soon after its record was written.
+pub async fn of_old_alert(state: &AppState, key: &str, message: &str, link: &str, raised: &str) -> Option<Finding> {
     let (kind, subject) = AlertKind::of_key(key)?;
     if kind != AlertKind::LlmFlagged {
-        return Some(from_key(kind, subject, message, link));
+        let finding = from_key(kind, subject, message, link).made_by("alert", raised);
+        if !finding.has(Part::Files) {
+            return Some(finding);
+        }
+        return Some(match look_up(state, finding.clone()).await {
+            Ok(finding) => finding,
+            Err(error) => {
+                tracing::warn!(%error, "the events of an old alert's file could not be read");
+                finding
+            }
+        });
     }
     let body = json!({"size": 1, "query": {"term": {"analysis_id": subject}}, "sort": [{"@timestamp": {"order": "desc", "unmapped_type": "date"}}]});
     let found = match state.es.search_index(&["llm-analysis"], body).await {

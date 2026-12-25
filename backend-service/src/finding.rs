@@ -19,12 +19,13 @@ use serde_json::{json, Value};
 use crate::services_control::urlencode;
 
 /// Raised when stored references have to be built again.
-pub const REFS_VERSION: u64 = 1;
+pub const REFS_VERSION: u64 = 2;
 
 const MAX_EVENTS: usize = 20;
 const MAX_FEW: usize = 10;
 const MAX_MANY: usize = 20;
 const MAX_FACTS: usize = 12;
+pub const FIRST_DELIVERY: &str = "First delivery";
 const RULES: &str = "rules";
 const MAX_FACT_CHARS: usize = 300;
 const MAX_TITLE_CHARS: usize = 160;
@@ -263,6 +264,22 @@ pub struct Missing {
     pub why: String,
 }
 
+/// The record a finding was made by, for one whose events are looked up apart
+/// from it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MadeBy {
+    /// In a word: scan, run, analysis.
+    pub what: String,
+    /// RFC 3339 in UTC, with milliseconds.
+    pub at: String,
+}
+
+/// A time as our stores write it, with a zone or, meaning UTC, without.
+pub fn moment(text: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    let zoned = chrono::DateTime::parse_from_rfc3339(text).map(|time| time.to_utc());
+    zoned.ok().or_else(|| text.parse::<chrono::NaiveDateTime>().ok().map(|time| time.and_utc()))
+}
+
 /// The filter that returns every event behind the alert; empty when none does.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -305,6 +322,8 @@ pub struct Refs {
     /// None: more than it names, but nobody counted them.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub counts: BTreeMap<String, Option<u64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub made_by: Option<MadeBy>,
 }
 
 #[derive(Clone, Debug)]
@@ -327,6 +346,9 @@ pub struct Finding {
     pub looked_up_for: String,
     /// Whether the look-up has been made.
     pub looked_up: bool,
+    /// Whether title and reason change from pass to pass, so that they are
+    /// written anew when the looked-up references stay.
+    pub text_moves: bool,
 }
 
 pub const SEVERITIES: &[&str] = &["critical", "high", "medium", "low", "info"];
@@ -383,6 +405,7 @@ impl Finding {
             refs: Refs::default(),
             looked_up_for: String::new(),
             looked_up: false,
+            text_moves: false,
         }
     }
 
@@ -534,6 +557,23 @@ impl Finding {
         Value::Object(counts)
     }
 
+    /// The record behind the finding and its time; nothing for a time that
+    /// cannot be read.
+    pub fn made_by(mut self, what: &str, at: &str) -> Finding {
+        self.refs.made_by = moment(at).map(|at| MadeBy { what: what.into(), at: at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true) });
+        self
+    }
+
+    /// What a reader has to know about the time of one of the events.
+    pub fn event_note(&self, event: &EventRef) -> String {
+        let at = moment(&event.at);
+        if let Some(made) = self.refs.made_by.as_ref().filter(|made| at.is_some() && at > moment(&made.at)) {
+            return format!("after this {}", made.what);
+        }
+        let first = self.refs.facts.iter().any(|fact| fact.label == FIRST_DELIVERY && fact.value == event.at);
+        if first && self.refs.events.len() > 1 { "first delivery".into() } else { String::new() }
+    }
+
     /// Takes back what was said to be missing.
     pub fn found(mut self, part: Part) -> Finding {
         self.refs.missing.retain(|missing| missing.what != part.name());
@@ -591,6 +631,7 @@ impl Finding {
                 file.md5 = known.md5.clone();
             }
         }
+        self.refs.made_by = self.refs.made_by.or_else(|| old.refs.made_by.clone());
         for (name, count) in &old.refs.counts {
             match (self.refs.counts.get(name).copied().flatten(), count) {
                 (None, _) => _ = self.refs.counts.insert(name.clone(), *count),
@@ -608,7 +649,8 @@ impl Finding {
             }
         }
         let kept: Vec<Missing> = std::mem::take(&mut self.refs.missing);
-        self.refs.missing = kept.into_iter().filter(|missing| !Part::ALL.iter().any(|part| part.name() == missing.what && self.has(*part))).collect();
+        let old_reasons = old.refs.missing.iter().filter(|missing| !kept.iter().any(|known| known.what == missing.what)).cloned().collect::<Vec<_>>();
+        self.refs.missing = kept.into_iter().chain(old_reasons).filter(|missing| !Part::ALL.iter().any(|part| part.name() == missing.what && self.has(*part))).collect();
         self.sensor_in_title()
     }
 
@@ -666,6 +708,7 @@ impl Finding {
             refs: serde_json::from_value(record["Refs"].clone()).ok()?,
             looked_up_for: text("LookedUpFor"),
             looked_up: !text("LookedUpFor").is_empty(),
+            text_moves: false,
         })
     }
 
@@ -797,7 +840,8 @@ pub fn alert_mapping() -> Value {
             "query": stored_only,
             "facts": stored_only,
             "missing": stored_only,
-            "counts": stored_only
+            "counts": stored_only,
+            "made_by": stored_only
         }}
     }})
 }

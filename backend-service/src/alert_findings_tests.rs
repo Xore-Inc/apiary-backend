@@ -31,6 +31,20 @@ fn session_events() -> Value {
     })
 }
 
+fn names(all: &[&str]) -> FileNames {
+    FileNames { all: all.iter().map(|name| name.to_string()).collect(), known: all.len() > 1 }
+}
+
+/// Dionaea's deliveries: an address, and no session.
+fn deliveries() -> Value {
+    let events = json!({"hits": {"hits": [{"_id": "d1", "_index": "honeypot-v2-x", "_source": {"@timestamp": "2026-12-24T15:20:31.654Z", "event": {"sensor": "dionaea"}}}]}});
+    json!({
+        "hits": {"total": {"value": 40}},
+        "aggregations": {"before": {"events": events, "sensors": {"buckets": [{"key": "dionaea"}]}, "sources": {"buckets": [{"key": "192.0.2.7"}, {"key": "10.8.0.1"}]}, "sessions": {"buckets": []}},
+                         "first": {"value_as_string": "2026-12-04T00:00:00.000Z"}, "last": {"value_as_string": "2026-12-24T15:20:31.654Z"}}
+    })
+}
+
 /// What the kind's check hands to its function. No wildcard arm: a new kind
 /// needs its example here.
 fn examples(kind: AlertKind) -> Vec<Finding> {
@@ -53,6 +67,8 @@ fn examples(kind: AlertKind) -> Vec<Finding> {
         }
         AlertKind::DeadLetters => vec![dead_letters(1), dead_letters(12)],
         AlertKind::Yara => vec![
+            with_delivery(yara(&json!({"sha256": SHA, "matches": ["Rule_A"]})), &names(&[SHA, &"c".repeat(32)]), &deliveries()),
+            with_delivery(yara(&json!({"sha256": SHA, "matches": ["Rule_A"]})), &names(&[SHA]), &json!({"hits": {"total": {"value": 0}}})),
             yara(&json!({"sha256": SHA, "matches": ["Rule_A", "Rule_B", "Rule_C"], "source": "dionaea", "scanned_at": "2026-12-24T10:00:00Z"})),
             yara(&json!({"sha256": SHA, "matches": ["Rule_A"]})),
         ],
@@ -87,11 +103,15 @@ fn examples(kind: AlertKind) -> Vec<Finding> {
         AlertKind::SandboxWorker | AlertKind::GhidraWorker | AlertKind::CapeWorker | AlertKind::GithubWorker => {
             vec![worker_stopped(kind, "The sandbox", "It reports an error.", 0, 0)]
         }
-        AlertKind::SandboxFailed | AlertKind::GhidraFailed | AlertKind::CapeFailed | AlertKind::GithubFailed => vec![queue_failed(kind, "the sandbox", 6)],
-        AlertKind::PayloadCapture => ["cowrie", "zeek-proxy-extract"]
+        AlertKind::SandboxFailed => vec![
+            sandbox_failed(1, &[json!({"sha256": SHA, "source": "cowrie", "requested_at": "2026-12-24T10:00:00Z", "state": "failed"})]),
+            sandbox_failed(6, &[]),
+        ],
+        AlertKind::GhidraFailed | AlertKind::CapeFailed | AlertKind::GithubFailed => vec![queue_failed(kind, "Ghidra", 6)],
+        AlertKind::PayloadCapture => [("cowrie", vec![]), ("cowrie", vec![SHA.to_string()]), ("dionaea", vec!["c".repeat(32)]), ("zeek-proxy-extract", vec![])]
             .into_iter()
-            .map(|sensor| {
-                payload_capture(&PayloadCaptureHealth { sensor: sensor.into(), seen_24h: 9, captured_24h: 4, truncated_24h: 0, seen_not_captured: 5, state: "gap".into() })
+            .map(|(sensor, missing)| {
+                payload_capture(&PayloadCaptureHealth { sensor: sensor.into(), seen_24h: 9, captured_24h: 4, truncated_24h: 0, seen_not_captured: 5, state: "gap".into(), missing: missing.clone() })
             })
             .collect(),
         AlertKind::GhidraError => vec![ghidra_error(&json!({"sha256": SHA, "error": "job completed but returned nothing"})), ghidra_error(&json!({"sha256": SHA}))],
@@ -182,6 +202,84 @@ fn a_password_in_a_command_is_not_stored() {
     let hit = json!({"_id": "o1", "_source": {"event": {"sensor": "conpot"}, "honeypot": {"canonical_command": "login password=hush-1"}}});
     let finding = ot_command("192.0.2.7", "conpot", &[&hit]);
     assert!(!finding.stored().to_string().contains("hush-1"), "{:?}", finding.refs.facts);
+}
+
+#[test]
+fn a_file_is_followed_to_who_delivered_it() {
+    let finding = with_delivery(yara(&json!({"sha256": SHA, "matches": ["Rule_A"]})), &names(&[SHA, &"c".repeat(32)]), &deliveries());
+    let refs = &finding.refs;
+    assert_eq!((refs.files[0].sha256.as_str(), refs.files[0].md5.as_str()), (SHA, "c".repeat(32).as_str()));
+    assert_eq!((refs.sensors.clone(), refs.sources.clone(), refs.events[0].id.as_str()), (vec!["dionaea".to_string()], vec!["192.0.2.7".to_string()], "d1"));
+    assert_eq!((finding.event_count, finding.event_count_of.as_str()), (Some(40), "events about deliveries of this file"));
+    assert_eq!(refs.missing.iter().map(|missing| missing.what.as_str()).collect::<Vec<_>>(), ["sessions"]);
+}
+
+/// An analysis of a file whose delivery names a session.
+#[test]
+fn a_file_with_a_session_is_not_said_to_have_none() {
+    let mut answer = deliveries();
+    answer["aggregations"]["before"]["sessions"]["buckets"] = json!([{"key": "0123456789ab"}]);
+    let finding = with_delivery(llm_flagged(&json!({"analysis_id": ANALYSIS, "payload_sha256": SHA})), &names(&[SHA]), &answer);
+    assert_eq!(finding.refs.sessions, ["0123456789ab"]);
+    assert!(!finding.refs.missing.iter().any(|missing| missing.what == "sessions"), "{:?}", finding.refs.missing);
+}
+
+/// A file that came again and again, before the sandbox ran it and after.
+#[tokio::test]
+async fn a_run_leads_to_the_deliveries_before_it() {
+    let md5 = "b".repeat(32);
+    let delivery = |id: &'static str, day: u32, ip: String, name: &str| {
+        ("honeypot-v2-2026.12.05", id, json!({"@timestamp": format!("2026-12-{day:02}T11:14:00.000Z"), "event": {"sensor": "dionaea"}, "source": {"ip": ip}, "honeypot": {"canonical_shasum": name}}))
+    };
+    let mut docs = vec![("dashboard-payload-inventory-v1", SHA, json!({"sha256": SHA, "md5": md5}))];
+    for (n, id) in ["b01", "b02", "b03", "b04", "b05", "b06", "b07", "b08", "b09", "b10", "b11", "b12"].into_iter().enumerate() {
+        docs.push(delivery(id, n as u32 + 1, "192.0.2.1".into(), &md5));
+    }
+    for (n, id) in ["a1", "a2", "a3", "a4", "a5", "a6", "a7"].into_iter().enumerate() {
+        docs.push(delivery(id, n as u32 + 14, format!("198.51.100.{n}"), &md5));
+    }
+    let state = crate::caller_limits_router_tests::state(&crate::test_store::serve(docs).await);
+    let run = json!({"sandbox": {"job": "linux-1"}, "risk_score": 65, "file": {"hash": {"sha256": SHA}}, "@timestamp": "2026-12-12T15:56:00+00:00"});
+    let finding = look_up(&state, sandbox_risk(&run, 50)).await.unwrap();
+    let events: Vec<(&str, String)> = finding.refs.events.iter().map(|event| (event.id.as_str(), finding.event_note(event))).collect();
+    let (before, rest) = events.split_at(10);
+    assert_eq!(before.iter().map(|(id, _)| *id).collect::<Vec<_>>(), ["b12", "b11", "b10", "b09", "b08", "b07", "b06", "b05", "b04", "b03"], "the newest before the run come first");
+    assert!(before.iter().all(|(_, note)| note.is_empty()));
+    assert_eq!(rest[..5].iter().map(|(id, note)| (*id, note.as_str())).collect::<Vec<_>>(), ["a7", "a6", "a5", "a4", "a3"].map(|id| (id, "after this run")));
+    assert_eq!(rest[5..].iter().map(|(id, note)| (*id, note.as_str())).collect::<Vec<_>>(), [("b01", "first delivery")]);
+    assert_eq!(finding.refs.sources[..2], ["192.0.2.1", "198.51.100.6"], "who delivered it before the run is named first");
+    assert_eq!((finding.event_count, &finding.list_counts()["sources"]), (Some(19), &json!({"count": 8, "more": false})));
+    // An old alert has only its own time.
+    let old = of_old_alert(&state, &format!("yara:{SHA}"), "m", "", "2026-12-03T12:00:00Z").await.unwrap();
+    assert_eq!((old.refs.events[0].id.as_str(), old.event_note(&old.refs.events[3])), ("b03", "after this alert".into()));
+}
+
+#[tokio::test]
+async fn a_file_that_came_from_many_sessions_says_how_many() {
+    let ids: Vec<&'static str> = (0..13).map(|n| &*Box::leak(format!("e{n:02}").into_boxed_str())).collect();
+    let docs = ids.iter().map(|id| ("honeypot-v2-2026.12.05", *id, json!({"@timestamp": "2026-12-05T11:14:00.000Z", "event": {"sensor": "cowrie"}, "source": {"ip": "192.0.2.1"}, "honeypot": {"canonical_shasum": SHA, "session": format!("s-{id}")}}))).collect();
+    let state = crate::caller_limits_router_tests::state(&crate::test_store::serve(docs).await);
+    let finding = look_up(&state, yara(&json!({"sha256": SHA, "matches": ["Rule_A"], "scanned_at": "2026-12-06T00:00:00.123456+00:00"}))).await.unwrap();
+    assert_eq!(finding.refs.sessions.len(), 10);
+    assert_eq!(finding.list_counts()["sessions"], json!({"count": 13, "more": true}));
+}
+
+/// Dionaea's events name a file by its MD5, the inventory by its SHA-256.
+#[tokio::test]
+async fn an_md5_finds_the_file_it_names() {
+    let md5 = "b".repeat(32);
+    let docs = vec![("dashboard-payload-inventory-v1", SHA, json!({"sha256": SHA, "md5": md5})), ("dashboard-payload-inventory-v1", "other", json!({"sha256": "other"}))];
+    let state = crate::caller_limits_router_tests::state(&crate::test_store::serve(docs).await);
+    let found = crate::entity_details::file_names(&state, &md5).await.unwrap();
+    assert_eq!((found.all, found.known), (vec![md5.clone(), SHA.to_string()], true));
+    let unknown = crate::entity_details::file_names(&state, &"d".repeat(32)).await.unwrap();
+    assert_eq!((unknown.all.len(), unknown.known), (1, false));
+}
+
+#[test]
+fn a_record_without_a_file_asks_for_no_look_up() {
+    assert!(sandbox_risk(&json!({"sandbox": {"job": "linux-1"}, "risk_score": 65}), 50).looked_up_for.is_empty());
+    assert!(llm_flagged(&json!({"analysis_id": ANALYSIS, "severity": "high"})).looked_up_for.is_empty());
 }
 
 #[test]
