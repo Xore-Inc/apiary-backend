@@ -97,7 +97,7 @@ fn planted() -> Vec<Value> {
         transport,
         event("sip", "dionaea", json!({"credentials": {"username": "marigold", "password": "hush-i"}, "data": {"from": {"uri": {"user": "marigold", "password": "hush-j"}}}})),
         event("firing", "canarytokens", json!({
-            "token": TOKEN_ID, "token_type": "web", "memo": "marigold", "manage_url": format!("https://canary.test/manage?token={TOKEN_ID}&auth=hush-k"),
+            "token": TOKEN_ID, "token_type": "web", "memo": "hush-note of the token", "manage_url": format!("https://canary.test/manage?token={TOKEN_ID}&auth=hush-k"),
             "additional_data": {"location": format!("https://canary.test/{TOKEN_ID}/x.gif")},
         })),
         json!({"_index": "attackers-v1", "_id": "identity", "sort": [1, "identity"], "_source": {
@@ -108,6 +108,46 @@ fn planted() -> Vec<Value> {
     .into_iter()
     .chain(elsewhere())
     .collect()
+}
+
+/// One record of each store a finding is read from. They name the firing and
+/// the login, and their free texts name a token.
+fn findings() -> Vec<Value> {
+    let url = format!("https://canary.test/x/{VEILED}/a.gif");
+    let record = |index: &str, id: &str, fields: Value| {
+        let mut source = json!({"@timestamp": "2026-12-01T10:00:00.000Z", "note": "marigold"});
+        source.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+        json!({"_index": index, "_id": id, "_source": source, "sort": [1, id]})
+    };
+    vec![
+        record("llm-analysis", "session-analysis", json!({"analysis_id": "analysis", "doc_type": "session", "session_id": "s-login", "src_ip": "192.0.2.7", "severity": "high",
+            "summary": format!("marigold sets the password to typed-word and fetches {url}"), "intent": "payload-deployment", "event_ids": ["firing", "login"], "iocs": [url]})),
+        record("apiary-detections-v1", "detection", json!({"rule": {"id": "rule", "title": format!("marigold {url}"), "description": format!("marigold {VEILED}.{ZONE}"), "level": "high"},
+            "event": {"id": "firing", "index": "honeypot-v2-2026.12.01", "sensor": "canarytokens"}, "source": {"ip": "192.0.2.7"}})),
+        record("agent-intrusion-campaigns", "agent", json!({"start": "2026-12-01T10:00:00.000Z", "end": "2026-12-01T10:00:00.000Z", "severity": "high", "matched_categories": ["marigold"],
+            "correlation_identifiers": ["ip:192.0.2.7", format!("token:{TOKEN_ID}")], "event_count": 2,
+            "events": [{"event_id": "firing", "matched_rules": [{"rule": "marigold", "reason": format!("marigold {url}")}]}, {"event_id": "login"}]})),
+        record("ml-anomalies", "anomaly", json!({"source_event_id": "firing", "src_ip": "192.0.2.7", "sensor": "canarytokens", "severity": "high", "explanation": format!("marigold {url}")})),
+        record("campaigns-v1", "192.0.2.0/24", json!({"cidr": "192.0.2.0/24", "score": 71, "events": 2, "unique_ips": 1, "sensors": ["canarytokens"], "explanation": format!("marigold {VEILED}.{ZONE}"),
+            "first": "2026-12-01T00:00:00.000Z", "last": "2026-12-02T00:00:00.000Z"})),
+        record("dashboard-alert-state-v1", "llm-analysis:flagged:analysis", json!({"Key": "llm-analysis:flagged:analysis", "Kind": "llm-analysis.flagged", "Message": format!("marigold {url}"),
+            "Title": format!("marigold {url}"), "Reason": format!("marigold {VEILED}.{ZONE}"), "Severity": "high", "SeverityFrom": "marigold", "Link": "/llm-analysis/analysis", "LookedUpFor": "1 x",
+            "FirstSeen": "2026-12-01T10:00:00.000Z", "LastSeen": "2026-12-01T10:00:00.000Z", "Count": 1, "Acknowledged": false, "EventCount": 2, "EventCountOf": "events",
+            "Refs": {"events": [{"id": "firing", "index": "x", "at": "2026-12-01T10:00:00.000Z", "sensor": "canarytokens"}, {"id": "login", "index": "x", "at": "2026-12-01T10:00:00.000Z", "sensor": "cowrie"}],
+                "sensors": ["canarytokens"], "sources": ["192.0.2.7"], "sessions": ["s-login"], "records": [{"store": "llm-analysis", "id": "analysis"}],
+                "facts": [{"label": "marigold", "value": format!("marigold {url}")}]}})),
+    ]
+}
+
+/// The documents a request to this path finds: the finding of the store it
+/// asks first, then every planted one. A search for ids finds those.
+fn asked_for(path: &str, query: &Value, planted: &[Value]) -> Vec<Value> {
+    let index = path.trim_start_matches('/').split('/').next().unwrap_or("");
+    let own = findings().into_iter().filter(|doc| doc["_index"] == index);
+    let all: Vec<Value> = own.chain(planted.iter().cloned()).collect();
+    let Some(ids) = query["ids"]["values"].as_array().or_else(|| query["bool"]["filter"][0]["ids"]["values"].as_array()) else { return all };
+    let named: Vec<Value> = all.iter().filter(|doc| ids.contains(&doc["_id"])).cloned().collect();
+    if named.is_empty() { all } else { named }
 }
 
 /// The values a document holds in an indexed field.
@@ -230,7 +270,7 @@ async fn stub(asked: Asked) -> String {
         asked.lock().unwrap().push((uri.path().to_string(), body.clone()));
         let planted = planted();
         let search = |asked: &Value| {
-            let docs = narrowed(&planted, &asked["query"]);
+            let docs = narrowed(&asked_for(uri.path(), &asked["query"], &planted), &asked["query"]);
             let hits = json!({"total": {"value": docs.len(), "relation": "eq"}, "max_score": 1, "hits": docs});
             json!({"took": 1, "_scroll_id": "scroll", "timed_out": false, "_shards": {"total": 1, "successful": 1, "failed": 0}, "pit_id": "pit", "status": 200,
                 "hits": hits, "aggregations": aggregations(asked.get("aggs").unwrap_or(&asked["aggregations"]), &docs)})
@@ -273,7 +313,8 @@ async fn stub(asked: Asked) -> String {
         } else if path.contains("/_doc/") || path.contains("/_source/") {
             // The document whose id is asked for, or else the decoy's request.
             let id = path.rsplit('/').next().unwrap_or("");
-            let mut doc = planted.iter().find(|doc| doc["_id"] == id).unwrap_or(&planted[1]).clone();
+            let own = findings().into_iter().find(|doc| path.starts_with(&format!("/{}/", doc["_index"].as_str().unwrap_or(""))));
+            let mut doc = own.unwrap_or_else(|| planted.iter().find(|doc| doc["_id"] == id).unwrap_or(&planted[1]).clone());
             doc["found"] = json!(true);
             (doc["_seq_no"], doc["_primary_term"]) = (json!(1), json!(1));
             doc
@@ -331,6 +372,7 @@ fn values(parameter: &str) -> Vec<String> {
     values.push("a".repeat(64));
     if parameter == "kind" {
         values.extend(["username", "password", "credential", "command", "domain", "url", "fingerprint", "sandbox", "cape"].map(String::from));
+        values.extend(crate::finding::RecordKind::ALL.iter().map(|kind| crate::finding::Kind::name(*kind).to_string()));
     }
     if parameter == "id" {
         values.extend(["ip:192.0.2.7", "sensor:cowrie", "ioc:username:marigold", "cluster:username:marigold", "session:s-login"].map(String::from));
@@ -510,13 +552,13 @@ async fn no_read_route_hands_a_viewer_what_a_stored_document_withholds() {
     for path in [
         "/api/v1/attackers/{id}/events", "/api/v1/attackers-graph", "/api/v1/charts/attacker-fusion", "/api/v1/ml-anomalies/page", "/api/v1/ml-anomalies/stats", "/api/v1/reporter-stats", "/api/v1/reports/definitions",
         "/api/v1/reports/definitions/{id}", "/api/v1/reports/history", "/api/v1/reports/page", "/api/v1/run-reports/{kind}/{id}/export/{name}",
-        "/api/v1/payloads/{hash}/raw", "/api/v1/export/events.csv",
+        "/api/v1/payloads/{hash}/raw", "/api/v1/export/events.csv", "/api/v1/alerts/{key}", "/api/v1/trail/{kind}/{id}",
     ] {
         assert!(answered.contains(path), "{path} did not answer 200: {answered:?}");
     }
     assert!(carried.len() >= 40, "only {} routes carried a document: {carried:?}", carried.len());
     // The grouped answers are read too: their rows are what the buckets hold.
-    for path in ["/api/v1/sensors/{sensor}/overview", "/api/v1/sensors/{sensor}/page", "/api/v1/overview/dashboard", "/api/v1/entities/{id}/related"] {
+    for path in ["/api/v1/sensors/{sensor}/overview", "/api/v1/sensors/{sensor}/page", "/api/v1/overview/dashboard", "/api/v1/entities/{id}/related", "/api/v1/alerts/{key}", "/api/v1/trail/{kind}/{id}"] {
         assert!(carried.contains(path), "{path} carries no document: {carried:?}");
     }
 }
@@ -559,6 +601,80 @@ async fn a_raw_document_says_where_something_is_hidden() {
         let (request, login) = read("admin").await;
         let stored = planted();
         assert_eq!((&request["honeypot"], &login["honeypot"]), (&stored[1]["_source"]["honeypot"], &stored[0]["_source"]["honeypot"]), "{address}");
+    }
+}
+
+/// A finding about a token's firing leads a viewer to the event, and says no
+/// more of it there than the event's own page: not the token, its note or its
+/// address, in no title, reason, fact or row of the way back.
+#[tokio::test]
+async fn a_finding_tells_a_viewer_no_more_than_its_event_does() {
+    let walk = Walk::new().await;
+    let mut addresses = vec!["/api/v1/alerts/llm-analysis:flagged:analysis".to_string()];
+    for kind in crate::finding::RecordKind::ALL {
+        use crate::finding::RecordKind::*;
+        let id = match kind {
+            LlmAnalysis => "analysis",
+            MlAnomaly => "anomaly",
+            Detection => "detection",
+            AgentCampaign => "agent",
+            Campaign => "192.0.2.0%2F24",
+            Attacker => "identity",
+            File => &"a".repeat(64),
+            Session => "s-login",
+            Event => "firing",
+            Source => "192.0.2.7",
+        };
+        addresses.push(format!("/api/v1/trail/{}/{id}", crate::finding::Kind::name(*kind)));
+    }
+    for address in addresses {
+        let (status, seen) = walk.get("viewer", &address).await;
+        assert_eq!(status, StatusCode::OK, "{address}: {seen}");
+        assert_eq!(names_a_token(&seen), None, "{address}: {seen}");
+        let (status, full) = walk.get("admin", &address).await;
+        assert_eq!(status, StatusCode::OK, "{address}: {full}");
+        assert!(names_a_token(&full).is_some(), "{address} holds nothing to hide, so this proves nothing: {full}");
+        let seen: Value = serde_json::from_str(&seen).unwrap();
+        for row in seen["events"]["rows"].as_array().unwrap().iter().filter(|row| row["sensor"] == "canarytokens") {
+            assert_eq!(row["detail"], crate::credential_view::FIRING_TEXT, "{address}: {row}");
+        }
+    }
+    let (_, seen) = walk.get("viewer", "/api/v1/trail/event/firing").await;
+    let seen: Value = serde_json::from_str(&seen).unwrap();
+    assert_eq!((&seen["events"]["rows"][0]["id"], &seen["reason"]), (&json!("firing"), &json!(crate::credential_view::FIRING_TEXT)));
+}
+
+/// A finding quotes other records: the text of an analysis, the line of an
+/// event. A viewer reads each of them here as in the record itself, no more.
+/// That includes a password typed as a command, which is not masked anywhere
+/// (see `credential_view`).
+#[tokio::test]
+async fn a_finding_quotes_a_record_as_a_viewer_reads_it_there() {
+    let walk = Walk::new().await;
+    let read = |address: &'static str| {
+        let walk = &walk;
+        async move {
+            let (status, text) = walk.get("viewer", address).await;
+            assert_eq!(status, StatusCode::OK, "{address}: {text}");
+            serde_json::from_str::<Value>(&text).unwrap()
+        }
+    };
+    let stored = read("/api/v1/store/llm-analysis/session-analysis").await;
+    let summary = stored["summary"].as_str().unwrap_or_else(|| panic!("{stored}"));
+    assert!(summary.contains("typed-word") && names_a_token(summary).is_none(), "{summary}");
+    assert_eq!(read("/api/v1/trail/llm-analysis/analysis").await["reason"], summary);
+    let event = read("/api/v1/trail/event/login").await;
+    assert_eq!(event["found_by"]["analyses"]["rows"][0]["title"], summary);
+
+    let list = read("/api/v1/events").await;
+    let rows = list["rows"].as_array().unwrap();
+    assert!(rows.len() > 5, "{list}");
+    for row in rows {
+        let id = row["id"].as_str().unwrap();
+        let (_, text) = walk.get("viewer", &format!("/api/v1/trail/event/{id}")).await;
+        let trail: Value = serde_json::from_str(&text).unwrap();
+        let here = &trail["events"]["rows"][0];
+        assert_eq!((&here["id"], &here["detail"], &here["record"]), (&row["id"], &row["detail"], &row["record"]), "{id}");
     }
 }
 

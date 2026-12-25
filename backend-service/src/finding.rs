@@ -110,6 +110,121 @@ pub struct Spec {
     pub needs: &'static [Part],
 }
 
+/// What a finding is one of: a kind of alert, or a kind of record.
+pub trait Kind: Copy {
+    fn name(self) -> &'static str;
+    fn label(self) -> &'static str;
+    /// The severity of a finding that has none of its own.
+    /// Empty for a kind of record: one without a level of its own has none.
+    fn severity(self) -> &'static str;
+    /// The finding is about one captured file, and its events delivered it.
+    fn is_about_a_file(self) -> bool;
+    fn needs(self) -> &'static [Part];
+}
+
+impl Kind for AlertKind {
+    fn name(self) -> &'static str {
+        self.spec().name
+    }
+    fn label(self) -> &'static str {
+        self.spec().label
+    }
+    fn severity(self) -> &'static str {
+        self.spec().severity
+    }
+    fn is_about_a_file(self) -> bool {
+        matches!(
+            self,
+            AlertKind::Yara | AlertKind::SandboxRisk | AlertKind::LlmFlagged | AlertKind::GhidraError | AlertKind::GhidraFlagged | AlertKind::GithubVerdict
+        )
+    }
+    fn needs(self) -> &'static [Part] {
+        self.spec().needs
+    }
+}
+
+/// The records a trail can start from (`trail.rs`), beside an alert.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordKind {
+    LlmAnalysis,
+    MlAnomaly,
+    Detection,
+    AgentCampaign,
+    Campaign,
+    Attacker,
+    File,
+    Session,
+    Event,
+    Source,
+}
+
+impl RecordKind {
+    pub const ALL: &'static [RecordKind] = &[
+        RecordKind::LlmAnalysis,
+        RecordKind::MlAnomaly,
+        RecordKind::Detection,
+        RecordKind::AgentCampaign,
+        RecordKind::Campaign,
+        RecordKind::Attacker,
+        RecordKind::File,
+        RecordKind::Session,
+        RecordKind::Event,
+        RecordKind::Source,
+    ];
+
+    pub fn of_name(name: &str) -> Option<RecordKind> {
+        Self::ALL.iter().copied().find(|kind| kind.name() == name)
+    }
+}
+
+impl Kind for RecordKind {
+    fn name(self) -> &'static str {
+        match self {
+            RecordKind::LlmAnalysis => "llm-analysis",
+            RecordKind::MlAnomaly => "ml-anomaly",
+            RecordKind::Detection => "detection",
+            RecordKind::AgentCampaign => "agent-campaign",
+            RecordKind::Campaign => "campaign",
+            RecordKind::Attacker => "attacker",
+            RecordKind::File => "file",
+            RecordKind::Session => "session",
+            RecordKind::Event => "event",
+            RecordKind::Source => "source",
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            RecordKind::LlmAnalysis => "Analysis of the language model",
+            RecordKind::MlAnomaly => "Statistical anomaly",
+            RecordKind::Detection => "Rule match",
+            RecordKind::AgentCampaign => "Agent activity",
+            RecordKind::Campaign => "Attack campaign",
+            RecordKind::Attacker => "Attacker",
+            RecordKind::File => "File",
+            RecordKind::Session => "Session",
+            RecordKind::Event => "Event",
+            RecordKind::Source => "Source address",
+        }
+    }
+    fn severity(self) -> &'static str {
+        ""
+    }
+    fn is_about_a_file(self) -> bool {
+        matches!(self, RecordKind::File | RecordKind::LlmAnalysis)
+    }
+    fn needs(self) -> &'static [Part] {
+        match self {
+            RecordKind::LlmAnalysis | RecordKind::MlAnomaly | RecordKind::Detection | RecordKind::AgentCampaign => {
+                &[Part::Events, Part::Sensors, Part::Sessions, Part::Sources, Part::Facts]
+            }
+            RecordKind::Campaign => &[Part::Networks, Part::Events, Part::Sensors, Part::Sources, Part::Facts],
+            RecordKind::Attacker | RecordKind::Session | RecordKind::Source => &[Part::Events, Part::Sensors, Part::Sources, Part::Facts],
+            RecordKind::File => &[Part::Files, Part::Events, Part::Sensors, Part::Sources],
+            RecordKind::Event => &[Part::Events, Part::Sensors, Part::Sessions, Part::Sources],
+        }
+    }
+}
+
 const FILE: &[Part] = &[Part::Files, Part::Records, Part::Events];
 const PLATFORM: &[Part] = &[Part::Facts, Part::Events];
 
@@ -193,18 +308,10 @@ impl AlertKind {
         }
     }
 
-    /// The alert is about one captured file, and its events delivered it.
-    pub fn of_a_file(self) -> bool {
-        matches!(
-            self,
-            AlertKind::Yara | AlertKind::SandboxRisk | AlertKind::LlmFlagged | AlertKind::GhidraError | AlertKind::GhidraFlagged | AlertKind::GithubVerdict
-        )
-    }
-
     /// The alert stands for something that happened, so what its earlier
     /// observations found stays. Other kinds describe the present state.
     pub fn keeps_evidence(self) -> bool {
-        self.of_a_file() || self == AlertKind::OtCommand
+        self.is_about_a_file() || self == AlertKind::OtCommand
     }
 
     /// The kind and the subject an alert key names.
@@ -327,8 +434,8 @@ pub struct Refs {
 }
 
 #[derive(Clone, Debug)]
-pub struct Finding {
-    pub kind: AlertKind,
+pub struct Finding<K = AlertKind> {
+    pub kind: K,
     /// What follows the kind's key; empty for a kind with one alert.
     pub subject: String,
     pub title: String,
@@ -390,15 +497,17 @@ fn list_count(counts: &BTreeMap<String, Option<u64>>, name: &str, listed: usize)
     json!({"count": count, "more": count.is_none_or(|count| count > listed)})
 }
 
-impl Finding {
-    pub fn new(kind: AlertKind, subject: &str) -> Finding {
+const FIXED: &str = "Fixed for this kind";
+
+impl<K: Kind> Finding<K> {
+    pub fn new(kind: K, subject: &str) -> Self {
         Finding {
             kind,
             subject: subject.to_string(),
             title: String::new(),
             reason: String::new(),
-            severity: kind.spec().severity.to_string(),
-            severity_from: "Fixed for this kind of alert".into(),
+            severity: kind.severity().to_string(),
+            severity_from: if kind.severity().is_empty() { String::new() } else { FIXED.into() },
             link: String::new(),
             event_count: None,
             event_count_of: String::new(),
@@ -409,19 +518,39 @@ impl Finding {
         }
     }
 
-    pub fn key(&self) -> String {
-        format!("{}{}", self.kind.spec().key, self.subject)
+    /// The same finding as one of another kind.
+    pub fn as_kind<L: Kind>(self, kind: L) -> Finding<L> {
+        let own = Finding::new(kind, "");
+        let (severity, severity_from) = if self.severity_from == FIXED { (own.severity, own.severity_from) } else { (self.severity, self.severity_from) };
+        Finding {
+            kind,
+            subject: self.subject,
+            title: self.title,
+            reason: self.reason,
+            severity,
+            severity_from,
+            link: self.link,
+            event_count: self.event_count,
+            event_count_of: self.event_count_of,
+            refs: self.refs,
+            looked_up_for: self.looked_up_for,
+            looked_up: self.looked_up,
+            text_moves: self.text_moves,
+        }
     }
 
-    pub fn says(mut self, title: impl AsRef<str>, reason: impl AsRef<str>) -> Finding {
+    pub fn says(mut self, title: impl AsRef<str>, reason: impl AsRef<str>) -> Self {
         self.title = shorten(title.as_ref(), MAX_TITLE_CHARS);
         self.reason = shorten(reason.as_ref(), MAX_REASON_CHARS);
         self
     }
 
     /// The finding's own severity. A word outside the scale is no severity.
-    pub fn severity(mut self, severity: &str, from: impl Into<String>) -> Finding {
-        let severity = severity.trim().to_lowercase();
+    pub fn severity(mut self, severity: &str, from: impl Into<String>) -> Self {
+        let severity = match severity.trim().to_lowercase().as_str() {
+            "informational" => "info".to_string(),
+            other => other.to_string(),
+        };
         if SEVERITIES.contains(&severity.as_str()) {
             self.severity = severity;
             self.severity_from = from.into();
@@ -429,32 +558,32 @@ impl Finding {
         self
     }
 
-    pub fn link(mut self, link: impl Into<String>) -> Finding {
+    pub fn link(mut self, link: impl Into<String>) -> Self {
         self.link = link.into();
         self
     }
 
-    pub fn counted(mut self, count: u64, of: &str) -> Finding {
+    pub fn counted(mut self, count: u64, of: &str) -> Self {
         self.event_count = Some(count);
         self.event_count_of = of.to_string();
         self
     }
 
-    pub fn event(mut self, event: EventRef) -> Finding {
+    pub fn event(mut self, event: EventRef) -> Self {
         if !event.id.is_empty() && !self.refs.events.iter().any(|known| known.id == event.id) {
             push(&mut self.refs.events, &mut self.refs.counts, Part::Events.name(), event, MAX_EVENTS);
         }
         self
     }
 
-    pub fn sensor(mut self, sensor: &str) -> Finding {
+    pub fn sensor(mut self, sensor: &str) -> Self {
         if !sensor.is_empty() {
             push(&mut self.refs.sensors, &mut self.refs.counts, Part::Sensors.name(), sensor.to_string(), MAX_FEW);
         }
         self
     }
 
-    pub fn session(mut self, session: &str) -> Finding {
+    pub fn session(mut self, session: &str) -> Self {
         if !session.is_empty() {
             push(&mut self.refs.sessions, &mut self.refs.counts, Part::Sessions.name(), session.to_string(), MAX_FEW);
         }
@@ -462,14 +591,14 @@ impl Finding {
     }
 
     /// An attacker's address. One of the fleet's own is not a source.
-    pub fn source(mut self, ip: &str) -> Finding {
+    pub fn source(mut self, ip: &str) -> Self {
         if ip.parse::<std::net::IpAddr>().is_ok() && !crate::events::is_fleet_address(ip) {
             push(&mut self.refs.sources, &mut self.refs.counts, Part::Sources.name(), ip.to_string(), MAX_MANY);
         }
         self
     }
 
-    pub fn network(mut self, cidr: &str) -> Finding {
+    pub fn network(mut self, cidr: &str) -> Self {
         if !cidr.is_empty() {
             push(&mut self.refs.networks, &mut self.refs.counts, Part::Networks.name(), cidr.to_string(), MAX_FEW);
         }
@@ -477,33 +606,33 @@ impl Finding {
     }
 
     /// A file by its SHA-256. Anything else is not taken for one.
-    pub fn file(mut self, sha256: &str, md5: &str) -> Finding {
+    pub fn file(mut self, sha256: &str, md5: &str) -> Self {
         if is_sha256(sha256) {
             push(&mut self.refs.files, &mut self.refs.counts, Part::Files.name(), FileRef { sha256: sha256.to_lowercase(), md5: md5.to_lowercase() }, MAX_FEW);
         }
         self
     }
 
-    pub fn record(mut self, store: &str, id: &str) -> Finding {
+    pub fn record(mut self, store: &str, id: &str) -> Self {
         if !id.is_empty() {
             push(&mut self.refs.records, &mut self.refs.counts, Part::Records.name(), RecordRef { store: store.into(), id: id.into() }, MAX_FEW);
         }
         self
     }
 
-    pub fn rule(mut self, rule: &str) -> Finding {
+    pub fn rule(mut self, rule: &str) -> Self {
         if !rule.is_empty() {
             push(&mut self.refs.rules, &mut self.refs.counts, RULES, rule.to_string(), MAX_MANY);
         }
         self
     }
 
-    pub fn filter(mut self, filter: EventFilter) -> Finding {
+    pub fn filter(mut self, filter: EventFilter) -> Self {
         self.refs.query = filter;
         self
     }
 
-    pub fn fact(mut self, label: &str, value: impl std::fmt::Display) -> Finding {
+    pub fn fact(mut self, label: &str, value: impl std::fmt::Display) -> Self {
         let value = shorten(&value.to_string(), MAX_FACT_CHARS);
         if !value.is_empty() {
             push(&mut self.refs.facts, &mut self.refs.counts, Part::Facts.name(), Fact { label: label.into(), value, time: false }, MAX_FACTS);
@@ -512,7 +641,7 @@ impl Finding {
     }
 
     /// A fact that is a time, as the record holds it (RFC 3339).
-    pub fn fact_at(mut self, label: &str, at: &str) -> Finding {
+    pub fn fact_at(mut self, label: &str, at: &str) -> Self {
         if !at.is_empty() {
             push(&mut self.refs.facts, &mut self.refs.counts, Part::Facts.name(), Fact { label: label.into(), value: at.into(), time: true }, MAX_FACTS);
         }
@@ -521,20 +650,20 @@ impl Finding {
 
     /// Asks for a look-up, once for each `version` of what the finding is
     /// built on.
-    pub fn to_look_up(mut self, version: &str) -> Finding {
+    pub fn to_look_up(mut self, version: &str) -> Self {
         self.looked_up_for = format!("{REFS_VERSION} {version}");
         self
     }
 
     /// How many there are in all, for a list that may name fewer.
-    pub fn in_all(mut self, part: Part, count: u64) -> Finding {
+    pub fn in_all(mut self, part: Part, count: u64) -> Self {
         let known = self.refs.counts.get(part.name()).copied().flatten().unwrap_or(0);
         self.refs.counts.insert(part.name().into(), Some(count.max(known)));
         self
     }
 
     /// There are more than the list names, and nobody counted them.
-    pub fn and_more(mut self, part: Part) -> Finding {
+    pub fn and_more(mut self, part: Part) -> Self {
         self.refs.counts.entry(part.name().into()).or_insert(None);
         self
     }
@@ -559,7 +688,7 @@ impl Finding {
 
     /// The record behind the finding and its time; nothing for a time that
     /// cannot be read.
-    pub fn made_by(mut self, what: &str, at: &str) -> Finding {
+    pub fn made_by(mut self, what: &str, at: &str) -> Self {
         self.refs.made_by = moment(at).map(|at| MadeBy { what: what.into(), at: at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true) });
         self
     }
@@ -575,19 +704,19 @@ impl Finding {
     }
 
     /// Takes back what was said to be missing.
-    pub fn found(mut self, part: Part) -> Finding {
+    pub fn found(mut self, part: Part) -> Self {
         self.refs.missing.retain(|missing| missing.what != part.name());
         self
     }
 
-    pub fn missing(mut self, part: Part, why: &str) -> Finding {
+    pub fn missing(mut self, part: Part, why: &str) -> Self {
         self.refs.missing.retain(|missing| missing.what != part.name());
         self.refs.missing.push(Missing { what: part.name().into(), why: why.into() });
         self
     }
 
     /// [`Finding::missing`], unless the finding has that reference.
-    pub fn missing_unless_set(self, part: Part, why: &str) -> Finding {
+    pub fn missing_unless_set(self, part: Part, why: &str) -> Self {
         if self.has(part) { self } else { self.missing(part, why) }
     }
 
@@ -608,7 +737,7 @@ impl Finding {
     /// This finding with what `old`, the stored one of the same alert, knows
     /// beyond it. Events expire and a check sees only its last minutes: what an
     /// alert once named stays named, and its count never falls.
-    pub fn keeping(mut self, old: &Finding) -> Finding {
+    pub fn keeping(mut self, old: &Self) -> Self {
         let shrunk = self.event_count < old.event_count;
         if shrunk {
             self.event_count = old.event_count;
@@ -655,7 +784,7 @@ impl Finding {
     }
 
     /// Names the sensor in the title of a session's finding.
-    pub fn sensor_in_title(mut self) -> Finding {
+    pub fn sensor_in_title(mut self) -> Self {
         if let [sensor] = self.refs.sensors.as_slice() {
             self.title = self.title.replacen(" in a session", &format!(" in a {sensor} session"), 1);
         }
@@ -671,6 +800,49 @@ impl Finding {
             (false, true) => self.title.clone(),
             _ => self.reason.clone(),
         }
+    }
+
+    /// What is wrong with the finding; empty when a reader can follow it.
+    pub fn problems(&self) -> Vec<String> {
+        let mut found = Vec::new();
+        for part in self.kind.needs() {
+            let explained = self.refs.missing.iter().any(|missing| missing.what == part.name() && !missing.why.trim().is_empty());
+            if !self.has(*part) && !explained {
+                found.push(format!("{} are neither named nor explained", part.name()));
+            }
+        }
+        if self.title.trim().is_empty() || self.reason.trim().is_empty() {
+            found.push("title or reason is empty".into());
+        }
+        if has_internal_id(&self.title) {
+            found.push(format!("the title holds an internal id: {}", self.title));
+        }
+        let none = self.severity.is_empty() && self.severity_from.is_empty() && self.kind.severity().is_empty();
+        if !none && (!SEVERITIES.contains(&self.severity.as_str()) || self.severity_from.is_empty()) {
+            found.push("the severity has no value or no origin".into());
+        }
+        if self.event_count.is_some() && self.event_count_of.is_empty() {
+            found.push("the event count does not say what it counted".into());
+        }
+        if !self.link.is_empty() && !names_one_thing(&self.link) {
+            found.push(format!("the link ends in a general list: {}", self.link));
+        }
+        for file in &self.refs.files {
+            if self.refs.records.iter().any(|record| record.store == "llm-analysis" && record.id == file.sha256) {
+                // An analysed file's analysis carries the file's checksum as
+                // its id; a session's is a number of ours.
+                if self.refs.sessions.iter().any(|session| !session.is_empty()) {
+                    found.push("an analysis id is named as a file".into());
+                }
+            }
+        }
+        found
+    }
+}
+
+impl Finding {
+    pub fn key(&self) -> String {
+        format!("{}{}", self.kind.spec().key, self.subject)
     }
 
     /// The fields the stored alert gets beside the ones it always had.
@@ -710,42 +882,6 @@ impl Finding {
             looked_up: !text("LookedUpFor").is_empty(),
             text_moves: false,
         })
-    }
-
-    /// What is wrong with the finding; empty when a reader can follow it.
-    pub fn problems(&self) -> Vec<String> {
-        let mut found = Vec::new();
-        for part in self.kind.spec().needs {
-            let explained = self.refs.missing.iter().any(|missing| missing.what == part.name() && !missing.why.trim().is_empty());
-            if !self.has(*part) && !explained {
-                found.push(format!("{} are neither named nor explained", part.name()));
-            }
-        }
-        if self.title.trim().is_empty() || self.reason.trim().is_empty() {
-            found.push("title or reason is empty".into());
-        }
-        if has_internal_id(&self.title) {
-            found.push(format!("the title holds an internal id: {}", self.title));
-        }
-        if !SEVERITIES.contains(&self.severity.as_str()) || self.severity_from.is_empty() {
-            found.push("the severity has no value or no origin".into());
-        }
-        if self.event_count.is_some() && self.event_count_of.is_empty() {
-            found.push("the event count does not say what it counted".into());
-        }
-        if !self.link.is_empty() && !names_one_thing(&self.link) {
-            found.push(format!("the link ends in a general list: {}", self.link));
-        }
-        for file in &self.refs.files {
-            if self.refs.records.iter().any(|record| record.store == "llm-analysis" && record.id == file.sha256) {
-                // An analysed file's analysis carries the file's checksum as
-                // its id; a session's is a number of ours.
-                if self.refs.sessions.iter().any(|session| !session.is_empty()) {
-                    found.push("an analysis id is named as a file".into());
-                }
-            }
-        }
-        found
     }
 }
 
@@ -804,6 +940,9 @@ pub mod page {
         let id = urlencode(id);
         Some(match store {
             "llm-analysis" => format!("/llm-analysis/{id}"),
+            "ml-anomalies" => format!("/ml-anomalies/{id}"),
+            "agent-campaigns" => format!("/agent-campaigns/{id}"),
+            "attackers" => format!("/identities/{id}"),
             "campaigns" => format!("/campaigns/{id}"),
             "yara" => format!("/payload-analysis/{id}"),
             "ghidra" => format!("/payloads/{id}/ghidra"),

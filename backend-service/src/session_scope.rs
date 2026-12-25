@@ -139,7 +139,12 @@ impl SessionScope {
     /// The query for the rule matches of the session: they carry the flow id,
     /// or the sensor's where the event had no flow.
     pub fn detections_clause(&self) -> Value {
-        let ids: Vec<&String> = [&self.id].into_iter().chain(&self.own).chain(&self.flows).collect();
+        let mut ids: Vec<&String> = Vec::new();
+        for id in [&self.id].into_iter().chain(&self.own).chain(&self.flows) {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
         let named = json!({"terms": {"session.id": ids}});
         match &self.span {
             Some((first, last)) if !self.several => json!({"bool": {"filter": [named, window(first, last)]}}),

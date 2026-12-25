@@ -11,9 +11,9 @@ use serde_json::{json, Value};
 
 use crate::events::{any_of, suricata_noise_exclusion, SESSION_FIELDS};
 use crate::entity_details::FileNames;
-use crate::finding::{is_sha256, page, AlertKind, EventFilter, EventRef, Finding, Part};
+use crate::finding::{is_sha256, page, AlertKind, EventFilter, EventRef, Finding, Kind, Part};
 use crate::payload_seen::PayloadCaptureHealth;
-use crate::session_scope::session_of;
+use crate::session_scope::{session_of, REUSED_IDS};
 use crate::AppState;
 
 const NO_EVENT: &str = "This is about the platform itself. No attacker's event is behind it.";
@@ -255,15 +255,15 @@ pub fn llm_flagged(source: &Value) -> Finding {
     finding.to_look_up(text(&source["@timestamp"]))
 }
 
-/// The events of one session: the commands first of all, for they are what is
-/// analysed.
-fn session_events_body(session: &str) -> Value {
+/// The events a query finds, as those of one session: the commands first of
+/// all, for they are what is analysed.
+pub fn session_events_body(session: Value) -> Value {
     let hits = |size: u64| json!({"top_hits": {"size": size, "sort": [{"@timestamp": {"order": "asc"}}], "_source": ["@timestamp", "event.sensor"]}});
     json!({
         "size": 0,
         "timeout": SEARCH_TIMEOUT,
         "track_total_hits": true,
-        "query": {"bool": {"filter": [any_of(SESSION_FIELDS, session)], "must_not": suricata_noise_exclusion()}},
+        "query": {"bool": {"filter": [session], "must_not": suricata_noise_exclusion()}},
         "aggs": {
             "first": {"min": {"field": "@timestamp"}},
             "last": {"max": {"field": "@timestamp"}},
@@ -307,7 +307,7 @@ pub async fn look_up(state: &AppState, finding: Finding) -> anyhow::Result<Findi
         _ => {}
     }
     if let Some(session) = finding.refs.sessions.first().filter(|_| !filter.session.is_empty()).cloned() {
-        let answer = whole(state.es.search_index(&["honeypot-v2-*"], session_events_body(&session)).await?)?;
+        let answer = whole(state.es.search_index(&["honeypot-v2-*"], session_events_body(any_of(SESSION_FIELDS, &session))).await?)?;
         return Ok(with_session_events(finding, &answer));
     }
     let Some(file) = finding.refs.files.first().cloned() else { return Ok(finding) };
@@ -337,13 +337,12 @@ fn with_last_event(mut finding: Finding, answer: &Value) -> Finding {
 /// The events that delivered a file, by any of its names: the newest up to the
 /// time of the finding's record, for one of those led to it, some later ones,
 /// and the first of all.
-fn delivery_body(names: &[String], until: Option<&str>) -> Value {
+pub fn delivery_body(names: &[String], until: Option<&str>) -> Value {
     let events = |size: u64, order: &str| json!({"top_hits": {"size": size, "sort": [{"@timestamp": {"order": order}}], "_source": ["@timestamp", "event.sensor"]}});
-    // The one whose event is the newest comes first.
-    let newest = |field: &str, size: u64| json!({"terms": {"field": field, "size": size, "order": {"last": "desc"}}, "aggs": {"last": {"max": {"field": "@timestamp"}}}});
     let part = |range: Value, size: u64| {
         json!({"filter": range, "aggs": {
-            "events": events(size, "desc"), "sensors": newest("event.sensor", 10), "sources": newest("source.ip", 20), "sessions": newest("honeypot.session", 10)
+            "events": events(size, "desc"), "sensors": newest("event.sensor", 10), "sources": newest("source.ip", 20),
+            "sessions": own_sessions(), "flow_sessions": flow_sessions()
         }})
     };
     let mut body = json!({
@@ -357,7 +356,8 @@ fn delivery_body(names: &[String], until: Option<&str>) -> Value {
             "earliest": events(1, "asc"),
             "sensors_count": count_of("event.sensor"),
             "sources_count": count_of("source.ip"),
-            "sessions_count": count_of("honeypot.session"),
+            "sessions": own_sessions(),
+            "flow_sessions": flow_sessions(),
             "before": part(until.map_or(json!({"match_all": {}}), |until| json!({"range": {"@timestamp": {"lte": until}}})), 10)
         }
     });
@@ -367,7 +367,42 @@ fn delivery_body(names: &[String], until: Option<&str>) -> Value {
     body
 }
 
-fn bucket_keys(answer: &Value, name: &str) -> Vec<String> {
+/// The values of a field, the one whose event is the newest first.
+fn newest(field: &str, size: u64) -> Value {
+    json!({"terms": {"field": field, "size": size, "order": {"last": "desc"}}, "aggs": {"last": {"max": {"field": "@timestamp"}}}})
+}
+
+/// The sessions named by a sensor's own id.
+pub fn own_sessions() -> Value {
+    json!({"filter": {"bool": {"must_not": [{"terms": {"event.sensor": REUSED_IDS}}]}}, "aggs": {"ids": newest("honeypot.session", 10), "count": count_of("honeypot.session")}})
+}
+
+/// The sessions named by `session.id`: of the sensors that write no
+/// `honeypot.session` (Conpot has its own id in another field) or none that
+/// lasts. Where a sensor writes both, as Cowrie does, this is another id of the
+/// same session.
+pub fn flow_sessions() -> Value {
+    let by_flow = json!([{"bool": {"must_not": [{"exists": {"field": "honeypot.session"}}]}}, {"terms": {"event.sensor": REUSED_IDS}}]);
+    json!({"filter": {"bool": {"should": by_flow, "minimum_should_match": 1}}, "aggs": {"ids": newest("session.id", 10), "count": count_of("session.id")}})
+}
+
+/// The sessions among the aggregations `sessions` ([`own_sessions`]) and
+/// [`flow_sessions`].
+pub fn session_keys(aggs: &Value) -> Vec<String> {
+    let ids = |name: &str| aggs[name]["ids"]["buckets"].as_array().cloned().unwrap_or_default();
+    ids("sessions").iter().chain(&ids("flow_sessions")).filter_map(|bucket| bucket["key"].as_str().map(String::from)).take(10).collect()
+}
+
+/// Adds the sessions of an answer, and how many there are in all.
+pub fn with_sessions<K: Kind>(mut finding: Finding<K>, aggs: &Value) -> Finding<K> {
+    for session in session_keys(aggs) {
+        finding = finding.session(&session);
+    }
+    let all: u64 = ["sessions", "flow_sessions"].iter().filter_map(|name| aggs[*name]["count"]["value"].as_u64()).sum();
+    if all > finding.refs.sessions.len() as u64 { finding.in_all(Part::Sessions, all) } else { finding }
+}
+
+pub fn bucket_keys(answer: &Value, name: &str) -> Vec<String> {
     keys_of(&answer["aggregations"], name)
 }
 
@@ -375,7 +410,7 @@ fn keys_of(aggs: &Value, name: &str) -> Vec<String> {
     aggs[name]["buckets"].as_array().into_iter().flatten().filter_map(|bucket| bucket["key"].as_str().map(String::from)).collect()
 }
 
-fn with_delivery(mut finding: Finding, names: &FileNames, answer: &Value) -> Finding {
+pub fn with_delivery<K: Kind>(mut finding: Finding<K>, names: &FileNames, answer: &Value) -> Finding<K> {
     if let (Some(file), Some(md5)) = (finding.refs.files.first_mut(), names.all.iter().find(|name| name.len() == 32)) {
         file.md5 = md5.clone();
     }
@@ -404,14 +439,15 @@ fn with_delivery(mut finding: Finding, names: &FileNames, answer: &Value) -> Fin
         for ip in keys_of(part, "sources") {
             finding = finding.source(&ip);
         }
-        for session in keys_of(part, "sessions") {
+        for session in session_keys(part) {
             finding = finding.session(&session);
         }
     }
     for hit in hits(&aggs["earliest"]) {
         finding = finding.event(EventRef::from_hit(&hit));
     }
-    for (part, listed) in [(Part::Sensors, finding.refs.sensors.len()), (Part::Sources, finding.refs.sources.len()), (Part::Sessions, finding.refs.sessions.len())] {
+    finding = with_sessions(finding, aggs);
+    for (part, listed) in [(Part::Sensors, finding.refs.sensors.len()), (Part::Sources, finding.refs.sources.len())] {
         if let Some(all) = aggs[format!("{}_count", part.name())]["value"].as_u64().filter(|all| *all > listed as u64) {
             finding = finding.in_all(part, all);
         }
@@ -461,12 +497,12 @@ pub const OT_TECHNIQUE: &str = "T1692.001";
 const OT_COUNTED: &str = "control commands from this address to this sensor";
 
 /// How many different values a field has; exact up to 40,000.
-fn count_of(field: &str) -> Value {
+pub fn count_of(field: &str) -> Value {
     json!({"cardinality": {"field": field, "precision_threshold": 40_000}})
 }
 
 /// Adds how many there are in all, where the answer lists only some.
-fn with_total(finding: Finding, part: Part, answer: &Value) -> Finding {
+pub fn with_total<K: Kind>(finding: Finding<K>, part: Part, answer: &Value) -> Finding<K> {
     let aggs = &answer["aggregations"];
     let listed = aggs[part.name()]["buckets"].as_array().map_or(0, Vec::len) as u64;
     match aggs[format!("{}_count", part.name())]["value"].as_u64() {
@@ -475,7 +511,8 @@ fn with_total(finding: Finding, part: Part, answer: &Value) -> Finding {
     }
 }
 
-fn with_session_events(mut finding: Finding, answer: &Value) -> Finding {
+/// `answer` is one to [`session_events_body`].
+pub fn with_session_events<K: Kind>(mut finding: Finding<K>, answer: &Value) -> Finding<K> {
     finding.looked_up = true;
     let total = answer["hits"]["total"]["value"].as_u64().unwrap_or(0);
     if total == 0 {

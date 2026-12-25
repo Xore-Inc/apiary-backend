@@ -105,7 +105,7 @@ async fn elasticsearch(Shared(store): Shared<Arc<Store>>, request: Request) -> a
         }
         json!({"_shards": {"failed": 0}, "hits": {"total": {"value": 4}}, "aggregations": {"before": {
             "events": {"hits": {"hits": [{"_id": "d1", "_index": "honeypot-v2-x", "_source": {"@timestamp": "2026-12-24T15:20:31.654Z", "event": {"sensor": "dionaea"}}}]}},
-            "sensors": {"buckets": [{"key": "dionaea"}]}, "sources": {"buckets": [{"key": "192.0.2.8"}]}, "sessions": {"buckets": []}}}})
+            "sensors": {"buckets": [{"key": "dionaea"}]}, "sources": {"buckets": [{"key": "192.0.2.8"}]}, "sessions": {"ids": {"buckets": []}}}}})
     } else if body["aggs"]["sensors"]["aggs"]["last24h"].is_object() {
         let last = chrono::Utc::now() - chrono::Duration::minutes(61 + store.session_searches.load(SeqCst) as i64);
         json!({"_shards": {"failed": 0}, "hits": {"total": {"value": 1}, "hits": []}, "aggregations": {"last24h": {"doc_count": 5}, "prev24h": {"doc_count": 5},

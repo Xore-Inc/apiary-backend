@@ -16,7 +16,7 @@ use crate::alert_findings::{events_page, look_up, of_old_alert, LOOK_UP_LIMIT};
 use crate::display::TimeDisplay;
 use crate::es::EVENT_INDICES;
 use crate::events::row_from_hit;
-use crate::finding::{link_for_reader, page, Finding, Part};
+use crate::finding::{link_for_reader, page, Finding, Kind, Part};
 use crate::trust::VerifiedActor;
 use crate::AppState;
 
@@ -98,7 +98,7 @@ async fn looked_up_now(state: &AppState, finding: Finding) -> Finding {
 
 /// The finding's events as they are stored now, by id. None when they could
 /// not be read, which is not the same as gone.
-async fn stored_events(state: &AppState, finding: &Finding) -> Option<HashMap<String, Value>> {
+pub async fn stored_events<K: Kind>(state: &AppState, finding: &Finding<K>) -> Option<HashMap<String, Value>> {
     let ids: Vec<&str> = finding.refs.events.iter().map(|event| event.id.as_str()).collect();
     if ids.is_empty() {
         return Some(HashMap::new());
@@ -117,7 +117,7 @@ async fn stored_events(state: &AppState, finding: &Finding) -> Option<HashMap<St
     }
 }
 
-fn described(finding: &Finding, stored: Option<HashMap<String, Value>>, time: &TimeDisplay) -> Value {
+pub fn described<K: Kind>(finding: &Finding<K>, stored: Option<HashMap<String, Value>>, time: &TimeDisplay) -> Value {
     let refs = &finding.refs;
     let mut missing = refs.missing.clone();
     let mut say = |why: &str| missing.push(crate::finding::Missing { what: Part::Events.name().into(), why: why.into() });
@@ -140,9 +140,9 @@ fn described(finding: &Finding, stored: Option<HashMap<String, Value>>, time: &T
         .collect();
     let gone = rows.iter().filter(|row| row["stored"] == json!(false)).count();
     if stored.is_none() {
-        say("The events could not be read just now. The rows show what the alert kept.");
+        say("The events could not be read just now. The rows show what was kept of them.");
     } else if gone > 0 {
-        say(if gone == rows.len() { "These events are no longer stored. The rows show what the alert kept." } else { "Some of these events are no longer stored." });
+        say(if gone == rows.len() { "These events are no longer stored. The rows show what was kept of them." } else { "Some of these events are no longer stored." });
     }
     // A session whose events are gone has an empty page. (A file has its own,
     // and newer deliveries.)
@@ -159,8 +159,8 @@ fn described(finding: &Finding, stored: Option<HashMap<String, Value>>, time: &T
         missing.push(crate::finding::Missing { what: Part::Events.name().into(), why: "Not all of the events are named here, and no page lists them alone.".into() });
     }
     json!({
-        "kind": finding.kind.spec().name,
-        "label": finding.kind.spec().label,
+        "kind": finding.kind.name(),
+        "label": finding.kind.label(),
         "title": finding.title,
         "reason": finding.reason,
         "severity": finding.severity,
@@ -188,13 +188,13 @@ fn described(finding: &Finding, stored: Option<HashMap<String, Value>>, time: &T
 }
 
 /// The page that shows every event behind the finding; empty when none does.
-fn all_events(finding: &Finding, reachable: bool) -> String {
+fn all_events<K: Kind>(finding: &Finding<K>, reachable: bool) -> String {
     let (refs, filter) = (&finding.refs, &finding.refs.query);
     if !filter.session.is_empty() {
         if reachable { page::session(&filter.session) } else { String::new() }
     } else if !filter.cidr.is_empty() {
         page::network(&filter.cidr)
-    } else if let Some(file) = refs.files.first().filter(|_| finding.event_count.is_some() && finding.kind.of_a_file()) {
+    } else if let Some(file) = refs.files.first().filter(|_| finding.event_count.is_some() && finding.kind.is_about_a_file()) {
         format!("{}/delivered-by", page::file(&file.sha256))
     } else {
         events_page(filter)

@@ -40,7 +40,7 @@ fn deliveries() -> Value {
     let events = json!({"hits": {"hits": [{"_id": "d1", "_index": "honeypot-v2-x", "_source": {"@timestamp": "2026-12-24T15:20:31.654Z", "event": {"sensor": "dionaea"}}}]}});
     json!({
         "hits": {"total": {"value": 40}},
-        "aggregations": {"before": {"events": events, "sensors": {"buckets": [{"key": "dionaea"}]}, "sources": {"buckets": [{"key": "192.0.2.7"}, {"key": "10.8.0.1"}]}, "sessions": {"buckets": []}},
+        "aggregations": {"before": {"events": events, "sensors": {"buckets": [{"key": "dionaea"}]}, "sources": {"buckets": [{"key": "192.0.2.7"}, {"key": "10.8.0.1"}]}, "sessions": {"ids": {"buckets": []}}},
                          "first": {"value_as_string": "2026-12-04T00:00:00.000Z"}, "last": {"value_as_string": "2026-12-24T15:20:31.654Z"}}
     })
 }
@@ -218,9 +218,9 @@ fn a_file_is_followed_to_who_delivered_it() {
 #[test]
 fn a_file_with_a_session_is_not_said_to_have_none() {
     let mut answer = deliveries();
-    answer["aggregations"]["before"]["sessions"]["buckets"] = json!([{"key": "0123456789ab"}]);
+    answer["aggregations"]["before"]["sessions"]["ids"]["buckets"] = json!([{"key": "aaaaaaaaaaaa"}]);
     let finding = with_delivery(llm_flagged(&json!({"analysis_id": ANALYSIS, "payload_sha256": SHA})), &names(&[SHA]), &answer);
-    assert_eq!(finding.refs.sessions, ["0123456789ab"]);
+    assert_eq!(finding.refs.sessions, ["aaaaaaaaaaaa"]);
     assert!(!finding.refs.missing.iter().any(|missing| missing.what == "sessions"), "{:?}", finding.refs.missing);
 }
 

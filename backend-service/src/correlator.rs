@@ -112,7 +112,7 @@ fn is_routable_network(network_addr: &str) -> bool {
 /// flat per-IP result back into whichever CIDR group each alerting IP
 /// belongs to (the aggregation-based campaign fetch no longer carries a
 /// per-group member-IP list to look alert counts up against directly).
-fn campaign_cidr(ip: &str) -> Option<String> {
+pub(crate) fn campaign_cidr(ip: &str) -> Option<String> {
     let addr: IpAddr = ip.parse().ok()?;
     if !is_routable(&addr) {
         return None;
@@ -278,7 +278,7 @@ fn to_bucket(key: &str, prefix_length: i64, b: &Value) -> CampaignBucket {
 /// The campaign window's filter: the same event set as before #3810, now
 /// closed at `until` so the IP listing and the per-group batches below all
 /// read one fixed window rather than a moving edge.
-fn campaign_window_query(since: chrono::DateTime<chrono::Utc>, until: chrono::DateTime<chrono::Utc>, extra: Option<Value>) -> Value {
+pub(crate) fn campaign_window_query(since: chrono::DateTime<chrono::Utc>, until: chrono::DateTime<chrono::Utc>, extra: Option<Value>) -> Value {
     let mut filter = vec![
         json!({"range": {"@timestamp": {"gte": since.to_rfc3339(), "lte": until.to_rfc3339()}}}),
         json!({"exists": {"field": "source.ip"}}),
