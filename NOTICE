@@ -2,3 +2,14 @@ APIARY backend
 Copyright 2026 The APIARY authors
 
 Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+backend-service/assets_pdf/fonts/
+  The two typefaces of the PDF reports, as static instances without layout
+  tables, embedded in every report.
+  Schibsted Grotesk (regular, semibold). Copyright 2023 The Schibsted-Grotesk
+  Project Authors (https://github.com/schibsted/schibsted-grotesk).
+  Atkinson Hyperlegible Mono (regular). Copyright 2020-2024 The Atkinson
+  Hyperlegible Mono Project Authors
+  (https://github.com/googlefonts/atkinson-hyperlegible-next-mono).
+  Both under the SIL Open Font License 1.1: SchibstedGrotesk-OFL.txt and
+  AtkinsonHyperlegibleMono-OFL.txt in the same directory.

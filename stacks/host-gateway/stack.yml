@@ -10,7 +10,7 @@ services:
   gateway:
     # Main build of 069e5f3a (gateway mode since #3785), Containers run
     # 42421930356, backend-service job; the same image as backend-api.
-    image: ghcr.io/xore-inc/honeypot-backend-service@sha256:d6b504aa4188c9de966b1548730718e72e88693bc1d187ccb88fce5c7ab1a42b
+    image: ghcr.io/xore-inc/honeypot-backend-service@sha256:cada32681a898c220957508d334f3c80862311d15e08fdcc4df5c7896bc9df8d
     labels:
       apiary.swarm.migration: host-gateway
     environment:
@@ -30,7 +30,6 @@ services:
       GHIDRA_RESULTS_DIR: /ghidra-results
       REVDECK_REQUEST_DIR: /revdeck-requests
       REVDECK_RESULTS_DIR: /revdeck-results
-      GITHUB_ANALYSIS_REQUEST_DIR: /github-analysis-requests
       PAYLOAD_DIRS: /dionaea-lib/binaries,/cowrie-downloads
       SCRIPT_PAYLOAD_DIR: /state/script-payloads
       SERVICES_ADAPTER_SOCKET: /run/services-adapter/control.sock
@@ -50,7 +49,6 @@ services:
       - {type: bind, source: /var/lib/honeypot-ghosts-sandbox/requests/pending, target: /ghosts-sandbox-requests}
       - {type: bind, source: /var/lib/honeypot-ghidra/requests/pending, target: /ghidra-requests}
       - {type: bind, source: /var/lib/honeypot-revdeck/requests/pending, target: /revdeck-requests}
-      - {type: bind, source: /var/lib/honeypot-github/requests/pending, target: /github-analysis-requests}
       # Results and payloads: read-only.
       - {type: bind, source: /var/lib/honeypot-sandbox/export, target: /sandbox-results, read_only: true}
       - {type: bind, source: /var/lib/honeypot-windows-sandbox/export, target: /windows-sandbox-results, read_only: true}
