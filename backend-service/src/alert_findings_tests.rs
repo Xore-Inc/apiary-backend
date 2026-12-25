@@ -214,6 +214,24 @@ fn a_file_is_followed_to_who_delivered_it() {
     assert_eq!(refs.missing.iter().map(|missing| missing.what.as_str()).collect::<Vec<_>>(), ["sessions"]);
 }
 
+/// The analysis outlives its events and still knows the sensor.
+#[test]
+fn a_session_without_events_keeps_the_sensor_of_its_analysis() {
+    let analysis = |sensor: &str| llm_flagged(&json!({"analysis_id": ANALYSIS, "session_id": "0123456789ab", "src_ip": "192.0.2.7", "severity": "high", "sensor": sensor}));
+    let known = with_session_events(analysis("cowrie"), &Value::Null);
+    assert_eq!(known.refs.sensors, ["cowrie"]);
+    let mut source = json!({"analysis_id": ANALYSIS, "session_id": "0123456789ab", "severity": "high", "sensor": "cowrie", "event_ids": ["e7", "e8"]});
+    let kept = with_session_events(llm_flagged(&source), &Value::Null);
+    assert_eq!(kept.stored()["Refs"]["events"], json!([{"id": "e7", "index": "", "sensor": "cowrie"}, {"id": "e8", "index": "", "sensor": "cowrie"}]), "no empty time, which the store would refuse");
+    assert_eq!(kept.problems(), Vec::<String>::new());
+    // While they are stored, those of the look-up come first, and once.
+    source["event_ids"] = json!(["c2", "e7"]);
+    let stored = with_session_events(llm_flagged(&source), &session_events());
+    assert_eq!(stored.refs.events.iter().map(|event| event.id.as_str()).collect::<Vec<_>>(), ["c1", "c2", "e7"]);
+    assert_eq!(known.refs.missing.iter().map(|missing| missing.what.as_str()).collect::<Vec<_>>(), ["events"]);
+    assert!(with_session_events(analysis(""), &Value::Null).refs.missing.iter().any(|missing| missing.what == "sensors"));
+}
+
 /// An analysis of a file whose delivery names a session.
 #[test]
 fn a_file_with_a_session_is_not_said_to_have_none() {

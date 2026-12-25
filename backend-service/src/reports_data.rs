@@ -8,9 +8,13 @@
 //! source.geo.country_iso_code, source.as.asn/organization_name,
 //! suricata.eve.alert.signature.keyword, honeypot.event).
 
+use std::collections::BTreeMap;
+
 use serde::Serialize;
 use serde_json::{json, Value};
 
+use crate::alert_findings::counted_events;
+use crate::finding::Finding;
 use crate::report_pdf::{AlertRecord, Kv, ReportData, ReportEventRow, ReportSummary};
 use crate::reports_store::{report_window_duration, ReportScope};
 use crate::es::{claimed_names_filter, logins_filter};
@@ -81,6 +85,10 @@ fn scope_window(scope: &ReportScope) -> (String, chrono::Duration) {
     }
 }
 
+fn window_clause(scope: &ReportScope) -> Value {
+    json!({"range": {"@timestamp": {"gte": format!("now-{}", scope_window(scope).0)}}})
+}
+
 /// The period a scope covers, `now` being the generation instant.
 pub fn scope_period(
     scope: &ReportScope,
@@ -99,8 +107,7 @@ fn scope_clauses(scope: &ReportScope, session: Option<Value>) -> Vec<(&'static s
     // whatever the in-memory cache happened to retain; there's no equivalent
     // unbounded query here, so default to a generous 30d rather than scanning
     // every document ever indexed.
-    let since = format!("now-{}", scope_window(scope).0);
-    clauses.push(("window", json!({"range": {"@timestamp": {"gte": since}}})));
+    clauses.push(("window", window_clause(scope)));
     if !scope.ip.is_empty() {
         clauses.push(("ip", json!({"term": {"source.ip": scope.ip}})));
     }
@@ -170,6 +177,26 @@ pub(crate) fn risk_level(score: i64) -> &'static str {
     }
 }
 
+/// The alerts a report reads: the open ones first, then the newest.
+fn operational_alerts_body() -> Value {
+    json!({
+        "size": 500,
+        "sort": [{"Acknowledged": {"order": "asc", "unmapped_type": "boolean"}}, {"LastSeen": {"order": "desc", "unmapped_type": "date"}}],
+        "_source": {"includes": ["Key", "Message", "Title", "Reason", "EventCount", "Acknowledged", "RefsVersion", "Refs"], "excludes": ["Refs.events", "Refs.facts"]},
+        "aggs": {"open": {"filter": {"term": {"Acknowledged": false}}}},
+    })
+}
+
+/// What happened and why it is an alert; an alert from before both were
+/// stored has its message.
+fn alert_text(source: &Value) -> String {
+    match (text(&source["Title"]), text(&source["Reason"])) {
+        (title, _) if title.is_empty() => text(&source["Message"]),
+        (title, reason) if reason.is_empty() => title,
+        (title, reason) => format!("{}. {reason}", title.trim_end_matches('.')),
+    }
+}
+
 /// reportAlertMatches ported: every non-empty scope needle (ip/network/
 /// sensor/signature/country/asn — the only fields reportScope.filter()
 /// actually populates on the shared `filter` type Go's version checks)
@@ -191,20 +218,23 @@ fn alert_matches(key: &str, message: &str, named: &str, scope: &ReportScope) -> 
         .all(|needle| needle.is_empty() || blob.contains(&needle.to_lowercase()))
 }
 
+/// The newest alerts in the scope, open ones first, and how many are open.
+/// Without a scope that is every open alert, not only those read here.
 async fn operational_alerts(
     state: &AppState,
     scope: &ReportScope,
 ) -> anyhow::Result<(Vec<AlertRecord>, i64)> {
     let result = state
         .es
-        .search_index(&["dashboard-alert-state-v1"], json!({"size": 500}))
+        .search_index(&["dashboard-alert-state-v1"], operational_alerts_body())
         .await?;
     let mut open = 0i64;
     let mut alerts = Vec::new();
+    let mut queries = Vec::new();
     for hit in result["hits"]["hits"].as_array().into_iter().flatten() {
         let source = &hit["_source"];
         let key = text(&source["Key"]);
-        let message = text(&source["Message"]);
+        let message = alert_text(source);
         let named: Vec<&str> = ["sources", "networks", "sensors"]
             .iter()
             .flat_map(|part| source["Refs"][part].as_array().into_iter().flatten())
@@ -217,13 +247,71 @@ async fn operational_alerts(
         if !acknowledged {
             open += 1;
         }
+        // Another number, such as the rejected events of 24 hours, is in the
+        // message with what it counts.
+        let counted = Finding::from_stored(source).and_then(|finding| counted_events(&finding)).filter(|_| source["EventCount"].is_number());
         alerts.push(AlertRecord {
             message,
-            count: source["Count"].as_i64().unwrap_or(0),
+            events_in_period: None,
+            events: counted.as_ref().and(source["EventCount"].as_i64()),
             acknowledged,
         });
+        queries.push(counted);
+    }
+    queries.truncate(OPERATIONAL_ALERT_ROWS);
+    match count_events(state, scope, &queries).await {
+        Ok(counted) => {
+            for (row, in_period, in_total) in counted {
+                let alert = &mut alerts[row];
+                alert.events_in_period = Some(in_period);
+                // The alert was counted when it was last looked up. Since then
+                // events can have come, and others expired.
+                alert.events = alert.events.max(Some(in_total));
+            }
+        }
+        // The report is worth more than this column, which has a dash then.
+        Err(error) => tracing::warn!(%error, "the events of the report's alerts could not be counted"),
+    }
+    if [&scope.ip, &scope.network, &scope.sensor, &scope.signature, &scope.country, &scope.asn].iter().all(|part| part.is_empty()) {
+        open = result["aggregations"]["open"]["doc_count"].as_i64().unwrap_or(open);
     }
     Ok((alerts, open))
+}
+
+type CountedEvents = Option<(&'static [&'static str], Value)>;
+
+/// The events of all these alerts, for each by its place in the list: those of
+/// the report's period, and all that are stored.
+fn alert_events_body(scope: &ReportScope, filters: serde_json::Map<String, Value>) -> Value {
+    let any: Vec<Value> = filters.values().cloned().collect();
+    json!({
+        "size": 0, "track_total_hits": false, "timeout": "20s",
+        "query": {"bool": {"should": any, "minimum_should_match": 1}},
+        "aggs": {"alerts": {"filters": {"filters": filters}, "aggs": {"period": {"filter": window_clause(scope)}}}}
+    })
+}
+
+/// The place, the events of the period and all events of each alert that
+/// counts events. One search for each of the two sets of indices, if any alert
+/// needs it.
+async fn count_events(state: &AppState, scope: &ReportScope, queries: &[CountedEvents]) -> anyhow::Result<Vec<(usize, i64, i64)>> {
+    let mut by_indices: BTreeMap<&[&str], serde_json::Map<String, Value>> = BTreeMap::new();
+    for (row, counted) in queries.iter().enumerate() {
+        if let Some((indices, query)) = counted {
+            by_indices.entry(*indices).or_default().insert(row.to_string(), query.clone());
+        }
+    }
+    let mut events = Vec::new();
+    for (indices, filters) in by_indices {
+        let answer = state.es.search_index(indices, alert_events_body(scope, filters)).await?;
+        anyhow::ensure!(crate::es::shards_failed(&answer) == 0 && answer["timed_out"] != json!(true), "they were only partly read");
+        for (row, bucket) in answer["aggregations"]["alerts"]["buckets"].as_object().into_iter().flatten() {
+            if let (Ok(row), Some(in_period), Some(in_total)) = (row.parse(), bucket["period"]["doc_count"].as_i64(), bucket["doc_count"].as_i64()) {
+                events.push((row, in_period, in_total));
+            }
+        }
+    }
+    Ok(events)
 }
 
 async fn event_appendix_rows(
@@ -629,13 +717,13 @@ fn element_rows(id: &str, data: &ReportData, appendix_limit: i64) -> ([String; 2
         ELEMENT_TOP_COUNTRIES => (pair("Country", "Events"), kv_pairs(&data.top_countries)),
         ELEMENT_TOP_PORTS => (pair("Port", "Events"), kv_pairs(&data.top_ports)),
         ELEMENT_OPERATIONAL_ALERTS => (
-            pair("State / message", "Count"),
+            pair("State / message", "Events in period / in total"),
             data.operational_alerts
                 .iter()
                 .take(OPERATIONAL_ALERT_ROWS)
                 .map(|alert| {
                     let state = if alert.acknowledged { "ACKNOWLEDGED" } else { "OPEN" };
-                    pair(format!("{state} - {}", alert.message), alert.count.to_string())
+                    pair(format!("{state} - {}", alert.message), alert.events_texts().join(" / "))
                 })
                 .collect(),
         ),
@@ -843,6 +931,77 @@ mod preview_tests {
         assert_eq!(p.sections[2].rows, 0);
         assert_eq!(p.sections[2].pages, 1);
         assert_eq!(p.pages, 1);
+    }
+
+    /// A report of one day. The alerts are older, or go on longer, than it.
+    #[tokio::test]
+    async fn an_alerts_events_are_those_of_the_reports_period() {
+        use crate::finding::{AlertKind, EventFilter};
+        const OLD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const GOING_ON: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let hours_ago = |hours: i64| (chrono::Utc::now() - chrono::Duration::hours(hours)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let delivery = |id, name: &str, hours| ("honeypot-v2-2026.12.24", id, json!({"@timestamp": hours_ago(hours), "event": {"sensor": "dionaea"}, "source": {"ip": "192.0.2.7"}, "honeypot": {"canonical_shasum": name}}));
+        let command = |id, hours| ("honeypot-v2-2026.12.24", id, json!({"@timestamp": hours_ago(hours), "event": {"sensor": "cowrie"}, "source": {"ip": "192.0.2.7"}, "session": {"id": "f1"}, "honeypot": {"session": "aaaa00000001"}}));
+        let alert = |finding: Finding, seen: i64| {
+            let mut record = finding.stored();
+            record.as_object_mut().unwrap().extend(json!({"Key": finding.key(), "Message": finding.title, "LastSeen": hours_ago(seen), "Acknowledged": false}).as_object().unwrap().clone());
+            ("dashboard-alert-state-v1", &*Box::leak(finding.key().into_boxed_str()), record)
+        };
+        let control = |id, hours| ("honeypot-v2-2026.12.24", id, json!({"@timestamp": hours_ago(hours), "event": {"sensor": "conpot"}, "source": {"ip": "192.0.2.9"}, "honeypot": {"canonical_attck_techniques": [crate::alert_findings::OT_TECHNIQUE]}}));
+        let campaign = crate::alert_findings::campaign(&json!({"cidr": "192.0.2.0/24", "score": 90, "events": 5, "first": hours_ago(26), "last": hours_ago(4), "explanation": "x"}), 80);
+        let session = EventFilter { session: "aaaa00000001".into(), ..Default::default() };
+        let state = crate::caller_limits_router_tests::state(&crate::test_store::serve(vec![
+            delivery("o1", OLD, 80), delivery("o2", OLD, 60),
+            delivery("g1", GOING_ON, 90), delivery("g2", GOING_ON, 5), delivery("g3", "cccccccccccccccccccccccccccccccc", 4),
+            command("s1", 25), command("s2", 25), command("s3", 23),
+            alert(Finding::new(AlertKind::Yara, OLD).says("old file", "r").file(OLD, "").counted(7, "x"), 1),
+            alert(Finding::new(AlertKind::Yara, GOING_ON).says("file", "r").file(GOING_ON, "cccccccccccccccccccccccccccccccc").counted(3, "x"), 2),
+            alert(Finding::new(AlertKind::LlmFlagged, "x").says("session", "r").session("aaaa00000001").filter(session).counted(3, "x"), 3),
+            control("c1", 50), control("c2", 3),
+            // Counted before its last events came, and after others expired.
+            alert(crate::alert_findings::ot_command("192.0.2.9", "conpot", &[&json!({"_id": "c1", "_source": {}})]), 4),
+            alert(campaign, 5),
+            alert(crate::alert_findings::dead_letters(5), 6),
+        ]).await);
+        let (alerts, open) = operational_alerts(&state, &ReportScope { window: "24h".into(), ..Default::default() }).await.unwrap();
+        let shown: Vec<(&str, [String; 2])> = alerts.iter().map(|alert| (alert.message.split('.').next().unwrap(), alert.events_texts())).collect();
+        let texts = |period: &str, total: &str| [period.to_string(), total.to_string()];
+        assert_eq!(shown[..3], [("old file", texts("0", "7")), ("file", texts("2", "3")), ("session", texts("1", "3"))]);
+        assert_eq!((&shown[3].1, &shown[4].1), (&texts("1", "2"), &texts("3", "5")), "control commands, and a campaign's own time");
+        assert_eq!(shown[5].1, texts("-", "-"), "the number of rejected events is of 24 hours, and stands in the message");
+        assert_eq!(open, 6);
+    }
+
+    #[tokio::test]
+    async fn a_report_has_its_alerts_even_when_their_events_cannot_be_counted() {
+        use axum::response::IntoResponse;
+        let app = axum::Router::new().fallback(|request: axum::extract::Request| async move {
+            if request.uri().path().starts_with("/honeypot-v2") {
+                return (axum::http::StatusCode::TOO_MANY_REQUESTS, "busy").into_response();
+            }
+            let mut record = Finding::new(crate::finding::AlertKind::Yara, "aa").says("file", "r").file(&"a".repeat(64), "").counted(3, "x").stored();
+            record["Key"] = json!("yara:aa");
+            axum::Json(json!({"_shards": {"failed": 0}, "hits": {"hits": [{"_id": "yara:aa", "_source": record}]}, "aggregations": {"open": {"doc_count": 1}}})).into_response()
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (alerts, _) = operational_alerts(&crate::caller_limits_router_tests::state(&url), &ReportScope::default()).await.unwrap();
+        assert_eq!(alerts[0].events_texts(), ["-", "3"]);
+    }
+
+    #[test]
+    fn a_report_says_what_an_alert_is_about() {
+        let new = json!({"Message": "sent text", "Title": "Payload deployment in a cowrie session", "Reason": "It starts a program.", "Count": 57, "EventCount": 9});
+        assert_eq!(alert_text(&new), "Payload deployment in a cowrie session. It starts a program.");
+        assert_eq!(alert_text(&json!({"Message": "sent text", "Count": 57})), "sent text");
+    }
+
+    #[test]
+    fn a_report_reads_open_and_new_alerts_first() {
+        let body = operational_alerts_body();
+        assert_eq!((&body["sort"][0]["Acknowledged"]["order"], &body["sort"][1]["LastSeen"]["order"]), (&json!("asc"), &json!("desc")));
+        assert_eq!(body["aggs"]["open"]["filter"], json!({"term": {"Acknowledged": false}}));
     }
 
     #[test]

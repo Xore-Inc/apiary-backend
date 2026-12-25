@@ -329,6 +329,8 @@ pub struct EventRef {
     pub id: String,
     /// The index the event was in when it was read.
     pub index: String,
+    /// Empty, and then not stored, when only the id is known.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub at: String,
     pub sensor: String,
 }

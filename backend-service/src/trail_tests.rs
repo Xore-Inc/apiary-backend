@@ -507,6 +507,17 @@ mod against_stored_events {
         assert!(body["missing"].as_array().unwrap().contains(&json!({"what": "files", "why": NO_SHA256})), "{}", body["missing"]);
     }
 
+    /// The analysis outlives its events and still says which ones it read.
+    #[tokio::test]
+    async fn an_analysis_whose_events_are_gone_names_them() {
+        let gone = analysis("old", json!({"session_id": EARLY, "sensor": "cowrie", "event_ids": ["e7", "e8"], "src_ip": IP}));
+        let body = asked(&over(vec![gone]).await, "llm-analysis", "old").await.unwrap();
+        let rows: Vec<_> = body["events"]["rows"].as_array().unwrap().iter().map(|row| (row["id"].as_str().unwrap(), row["sensor"].as_str().unwrap(), row["stored"].as_bool().unwrap(), row["href"].as_str().unwrap())).collect();
+        assert_eq!(rows, [("e7", "cowrie", false, ""), ("e8", "cowrie", false, "")]);
+        let why: Vec<&str> = body["missing"].as_array().unwrap().iter().filter(|missing| missing["what"] == "events").map(|missing| missing["why"].as_str().unwrap()).collect();
+        assert_eq!(why, ["These events are no longer stored. The rows show what was kept of them."]);
+    }
+
     /// The campaign counts the sensors' events. The network sensors saw more.
     #[tokio::test]
     async fn a_campaign_shows_the_events_it_counted() {

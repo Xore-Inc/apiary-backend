@@ -250,8 +250,14 @@ pub fn llm_flagged(source: &Value) -> Finding {
         .says(format!("{intent} in a session{from}"), found)
         .session(session)
         .filter(EventFilter { session: session.into(), ..Default::default() })
-        .missing(Part::Sensors, "The events of this session have not been looked up yet.")
+        // Analyses name their sensor since apiary-analysis' part of #5328.
+        .sensor(text(&source["sensor"]))
+        .missing_unless_set(Part::Sensors, "The events of this session have not been looked up yet.")
         .missing_unless_set(Part::Sources, "The analysis stores no public address.");
+    // The events the model read, for when they are no longer stored.
+    for id in strings(&source["event_ids"]) {
+        finding = finding.event(EventRef { id: id.into(), sensor: text(&source["sensor"]).into(), ..Default::default() });
+    }
     finding.to_look_up(text(&source["@timestamp"]))
 }
 
@@ -468,13 +474,42 @@ fn ot_events_body(ip: &str, sensor: &str) -> Value {
         "track_total_hits": true,
         "sort": [{"@timestamp": {"order": "desc"}}],
         "_source": ["@timestamp", "event.sensor", "honeypot.session", "honeypot.session_id", "session.id"],
-        "query": {"bool": {
-            "filter": [{"term": {"honeypot.canonical_attck_techniques": OT_TECHNIQUE}}, {"term": {"source.ip": ip}}, {"term": {"event.sensor": sensor}}],
-            "must_not": [crate::es::internal_probe_exclusion()]
-        }},
+        "query": ot_events(ip, sensor),
         "aggs": {"first": {"min": {"field": "@timestamp"}}, "last": {"max": {"field": "@timestamp"}}}
     })
 }
+
+fn ot_events(ip: &str, sensor: &str) -> Value {
+    json!({"bool": {
+        "filter": [{"term": {"honeypot.canonical_attck_techniques": OT_TECHNIQUE}}, {"term": {"source.ip": ip}}, {"term": {"event.sensor": sensor}}],
+        "must_not": [crate::es::internal_probe_exclusion()]
+    }})
+}
+
+/// The stored events that a finding's `event_count` counted, to count those of
+/// another period: where they are and the query. None for a kind that counts
+/// something else, or nothing.
+pub fn counted_events(finding: &Finding) -> Option<(&'static [&'static str], Value)> {
+    let (refs, filter) = (&finding.refs, &finding.refs.query);
+    let sensors_own = |query: Value| (SENSOR_EVENTS, json!({"bool": {"filter": [query], "must_not": suricata_noise_exclusion()}}));
+    Some(match finding.kind {
+        AlertKind::OtCommand => (OT_EVENTS, ot_events(&filter.ip, &filter.sensor)),
+        AlertKind::Campaign => {
+            let (from, to) = (crate::finding::moment(&filter.from)?, crate::finding::moment(&filter.to)?);
+            (SENSOR_EVENTS, crate::correlator::campaign_window_query(from, to, Some(json!({"term": {"source.ip": filter.cidr}}))))
+        }
+        AlertKind::LlmFlagged if !filter.session.is_empty() => sensors_own(any_of(SESSION_FIELDS, &filter.session)),
+        kind if kind.is_about_a_file() => {
+            let file = refs.files.first()?;
+            let names: Vec<&String> = [&file.sha256, &file.md5].into_iter().filter(|name| !name.is_empty()).collect();
+            sensors_own(json!({"terms": {"honeypot.canonical_shasum": names}}))
+        }
+        _ => return None,
+    })
+}
+
+const SENSOR_EVENTS: &[&str] = &[crate::correlator::HONEYPOT_INDEX_PATTERN];
+const OT_EVENTS: &[&str] = &[crate::correlator::HONEYPOT_INDEX_PATTERN, "suricata-v2-*"];
 
 fn with_ot_events(mut finding: Finding, answer: &Value) -> Finding {
     finding.looked_up = true;
@@ -518,14 +553,18 @@ pub fn with_session_events<K: Kind>(mut finding: Finding<K>, answer: &Value) -> 
     if total == 0 {
         // The page of a session without events is empty: the filter goes too.
         const GONE: &str = "The events of this session are no longer stored.";
-        return finding.filter(EventFilter::default()).missing(Part::Events, GONE).missing(Part::Sensors, GONE);
+        return finding.filter(EventFilter::default()).missing_unless_set(Part::Events, GONE).missing_unless_set(Part::Sensors, GONE);
     }
     let aggs = &answer["aggregations"];
     let commands = aggs["commands"]["doc_count"].as_u64().unwrap_or(0);
     let hits = if commands > 0 { &aggs["commands"]["events"] } else { &aggs["events"] };
+    let known = std::mem::take(&mut finding.refs.events);
     finding = finding.counted(total, "events the sensor recorded in this session").fact("Commands", commands);
     for hit in hits["hits"]["hits"].as_array().into_iter().flatten() {
         finding = finding.event(EventRef::from_hit(hit));
+    }
+    for event in known {
+        finding = finding.event(event);
     }
     let sensors = bucket_keys(answer, "sensors");
     for sensor in &sensors {
