@@ -967,6 +967,7 @@ pub fn alert_mapping() -> Value {
         "EventCountOf": {"type": "keyword", "index": false, "doc_values": false},
         "RefsVersion": {"type": "integer"},
         "LookedUpFor": keyword,
+        "LinkBefore": {"type": "keyword", "index": false},
         "Refs": {"properties": {
             "events": {"properties": {"id": keyword, "index": keyword, "at": {"type": "date"}, "sensor": keyword}},
             "sensors": keyword,
