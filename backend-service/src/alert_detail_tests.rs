@@ -145,6 +145,8 @@ async fn a_flagged_session_is_followed_from_the_alert_to_its_events() {
     assert_eq!(body["title"], "Payload deployment in a cowrie session from 192.0.2.7");
     assert_eq!((&body["severity"], &body["checked"]), (&json!("high"), &json!(3)));
     assert_eq!(body["events"]["count"], 9, "events, not passes");
+    assert_eq!(body["events"]["more"], true, "two of nine are named");
+    assert_eq!(body["counts"]["sources"], json!({"count": 1, "more": false}));
     assert_eq!(body["events"]["href"], "/sessions/0123456789ab");
     assert_eq!(body["events"]["rows"][0]["href"], "/events/c1");
     assert_eq!(body["events"]["rows"][0]["src_ip"], "192.0.2.7");
@@ -301,4 +303,25 @@ async fn without_its_fields_the_store_gets_the_alert_it_always_had() {
     let mut names: Vec<&String> = alerts[KEY].0.as_object().unwrap().keys().collect();
     names.sort();
     assert_eq!(names, ["Acknowledged", "Count", "FirstSeen", "Key", "LastNotified", "LastSeen", "Link", "Message"]);
+}
+
+#[tokio::test]
+async fn a_view_only_account_gets_no_link_to_a_page_it_cannot_open() {
+    let (state, store) = setup().await;
+    let finding = crate::alert_findings::dead_letters(3);
+    let mut record = finding.stored();
+    (record["Key"], record["Link"]) = (json!(finding.key()), json!("/dead-letters"));
+    store.alerts.lock().unwrap().insert(finding.key(), (record, 0));
+    let administrator = shown(&state, &finding.key()).await;
+    assert_eq!(administrator["href"], "/dead-letters");
+    let viewer = crate::credential_view::scope(true, shown(&state, &finding.key())).await;
+    assert_eq!(viewer["href"], "");
+    assert_eq!(viewer["missing"][0]["why"], "Only administrators can read the rejected events, on the dead letters page.");
+
+    let list = |viewer: bool| {
+        let (state, query, filters) = (state.clone(), serde_json::from_value(json!({})).unwrap(), serde_json::from_value(json!({})).unwrap());
+        crate::credential_view::scope(viewer, crate::stores::alerts(State(state), axum::extract::Query(query), axum::extract::Query(filters)))
+    };
+    assert_eq!(list(false).await.unwrap().0["rows"][0]["Link"], "/dead-letters");
+    assert_eq!(list(true).await.unwrap().0["rows"][0]["Link"], "");
 }

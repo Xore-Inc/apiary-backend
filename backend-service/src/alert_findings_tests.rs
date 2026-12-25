@@ -141,7 +141,7 @@ fn a_flagged_session_names_its_session_and_not_a_file() {
     assert_eq!(finding.severity, "high");
     assert_eq!(finding.severity_from, "Language model example/model:1, not verified");
     assert_eq!(finding.link, format!("/llm-analysis/{ANALYSIS}"));
-    assert_eq!((finding.event_count, finding.event_count_of.as_str()), (Some(9), "events of this session"));
+    assert_eq!((finding.event_count, finding.event_count_of.as_str()), (Some(9), "events the sensor recorded in this session"));
     let refs = &finding.refs;
     assert!(refs.files.is_empty(), "an analysis id is no file");
     assert_eq!(refs.records, [RecordRef { store: "llm-analysis".into(), id: ANALYSIS.into() }]);
