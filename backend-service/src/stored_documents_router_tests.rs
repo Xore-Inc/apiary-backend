@@ -372,6 +372,7 @@ fn values(parameter: &str) -> Vec<String> {
     values.push("a".repeat(64));
     if parameter == "kind" {
         values.extend(["username", "password", "credential", "command", "domain", "url", "fingerprint", "sandbox", "cape"].map(String::from));
+        values.extend(["payload", "ghidra", "revdeck", "github-analysis", "llm-analysis", "ml-anomaly"].map(String::from));
         values.extend(crate::finding::RecordKind::ALL.iter().map(|kind| crate::finding::Kind::name(*kind).to_string()));
     }
     if parameter == "id" {
@@ -774,6 +775,26 @@ fn partial_clauses(value: &Value, out: &mut Vec<String>) {
         Value::Array(items) => items.iter().for_each(|item| partial_clauses(item, out)),
         _ => {}
     }
+}
+
+/// The record fields are searched inside the service, not by the store: a
+/// viewer's text that starts a token's id must answer like one that does not.
+#[tokio::test]
+async fn a_viewer_cannot_search_record_fields_for_a_part_of_a_token() {
+    let walk = Walk::new().await;
+    let read = |role: &'static str, q: String| {
+        let walk = &walk;
+        async move {
+            let (status, answer) = walk.get(role, &format!("/api/v1/record-fields/llm-analysis/analysis?q={q}")).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            serde_json::from_str::<Value>(&answer).expect("a JSON answer")
+        }
+    };
+    assert_ne!(read("admin", VEILED[..15].into()).await["total"], 0, "no record holds the token");
+    let right = read("viewer", VEILED[..15].into()).await;
+    let wrong = read("viewer", format!("{}999", &VEILED[..12])).await;
+    assert_eq!(right["total"], 0);
+    assert_eq!(right, wrong);
 }
 
 /// Every read route, as a viewer, with a part of a token's id in every place

@@ -138,6 +138,7 @@ pub mod run_share_token;
 pub mod run_shares;
 pub mod preferences;
 pub mod problem_reports;
+pub mod record_fields;
 pub mod replay;
 pub mod report_pdf;
 pub mod readings;
@@ -1335,6 +1336,8 @@ pub fn api_router() -> ContractRouter {
         .routes(utoipa_axum::routes!(payload_analysis::summary))
         .routes(utoipa_axum::routes!(payload_analysis::indicators))
         .routes(utoipa_axum::routes!(payload_analysis::history))
+        // #4373: every stored field of a payload or analysis record, as rows.
+        .routes(utoipa_axum::routes!(record_fields::fields))
         // #474 one-click payload PDF (hp-payload-report.js): ephemeral
         // payload-scoped report into the generated store, no saved
         // definition. See reports_api::generate_payload_report.
