@@ -1298,6 +1298,7 @@ pub fn api_router() -> ContractRouter {
         .routes(utoipa_axum::routes!(alert_detail::detail))
         // The same for every other finding, and from an event, session, address or file back to them.
         .routes(utoipa_axum::routes!(trail::trail))
+        .routes(utoipa_axum::routes!(trail::older))
         .routes(utoipa_axum::routes!(stores::acknowledge))
         .routes(utoipa_axum::routes!(stores::acknowledge_all))
         .routes(utoipa_axum::routes!(canarytokens::types))

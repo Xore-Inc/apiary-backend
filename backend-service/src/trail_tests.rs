@@ -42,6 +42,7 @@ fn id_of(kind: RecordKind) -> &'static str {
         RecordKind::Session => SESSION,
         RecordKind::Event => "e1",
         RecordKind::Source => IP,
+        RecordKind::Sensor => "cowrie",
     }
 }
 
@@ -132,6 +133,7 @@ async fn followed(state: &AppState, kind: RecordKind) -> Result<Value, Failed> {
 fn ways_back(kind: RecordKind) -> &'static [&'static str] {
     match kind {
         RecordKind::File => &["alerts", "analyses", "attackers"],
+        RecordKind::Sensor => &["alerts", "analyses", "anomalies", "attackers", "campaigns", "detections"],
         RecordKind::Session => &["agent_campaigns", "alerts", "analyses", "detections"],
         RecordKind::Event => &["agent_campaigns", "alerts", "analyses", "anomalies", "detections"],
         RecordKind::Source => &["agent_campaigns", "alerts", "analyses", "anomalies", "attackers", "campaigns", "detections"],
@@ -172,7 +174,8 @@ async fn every_kind_leads_to_what_it_rests_on_and_back() {
             assert!(filled || explained, "{name} has neither {} nor a reason", part.name());
         }
         assert!(!body["sensors"].as_array().unwrap().is_empty(), "{name} names no sensor");
-        assert!(!body["sources"].as_array().unwrap().is_empty(), "{name} names no address");
+        // A sensor's trail is the way back only.
+        assert_eq!(body["sources"].as_array().unwrap().is_empty(), kind == RecordKind::Sensor, "{name} and its addresses");
         assert_eq!(body["found_by"].as_object().unwrap().keys().map(String::as_str).collect::<Vec<_>>(), ways_back(kind), "{name}");
         let mut links = Vec::new();
         hrefs(&body, &mut links);
@@ -352,11 +355,14 @@ async fn an_unknown_record_is_not_an_empty_trail() {
         match kind {
             // An address and a checksum are what they are, seen or not.
             RecordKind::Source | RecordKind::File => assert!(!answer.unwrap()["missing"].as_array().unwrap().is_empty()),
+            // So is a sensor: nothing names it, and the answer says so.
+            RecordKind::Sensor => assert_eq!(answer.unwrap()["found_by"]["alerts"]["count"], 0),
             _ => assert_eq!(answer.unwrap_err().0, StatusCode::NOT_FOUND, "{}", kind.name()),
         }
     }
     assert_eq!(asked(&state, "nothing", "x").await.unwrap_err().0, StatusCode::NOT_FOUND);
     assert_eq!(asked(&state, "source", "not-an-address").await.unwrap_err().0, StatusCode::BAD_REQUEST);
+    assert_eq!(asked(&state, "sensor", "a b*").await.unwrap_err().0, StatusCode::BAD_REQUEST);
     assert_eq!(asked(&state, "file", "../x").await.unwrap_err().0, StatusCode::BAD_REQUEST);
 }
 
@@ -412,6 +418,61 @@ mod against_stored_events {
             analysis("one", json!({"session_id": EARLY})), analysis("two", json!({"session_id": LATE})),
             matched("match-a", "za", "2026-12-24T10:00:21.000Z"), matched("match-b", "zb", "2026-12-24T11:10:01.000Z"),
         ]
+    }
+
+    #[tokio::test]
+    async fn a_sensor_has_the_findings_that_name_it_and_no_others() {
+        let state = over(vec![
+            alert("llm-analysis:flagged:one", json!({"sensors": ["cowrie"]})),
+            alert("llm-analysis:flagged:two", json!({"sensors": ["dionaea"]})),
+            analysis("one", json!({"sensor": "cowrie"})),
+            analysis("two", json!({"sensor": "dionaea"})),
+            ("apiary-detections-v1", "match", json!({"@timestamp": "2026-12-24T10:00:00Z", "rule": {"id": "r", "title": "T", "level": "high"}, "event": {"id": "e", "sensor": "cowrie"}})),
+            ("ml-anomalies", "anomaly", json!({"@timestamp": "2026-12-24T10:00:00Z", "sensor": "cowrie", "explanation": "x"})),
+            ("campaigns-v1", "192.0.2.0/24", json!({"last": "2026-12-24T10:00:00Z", "sensors": ["cowrie", "zeek"]})),
+            ("attackers-v1", "identity", json!({"last": "2026-12-24T10:00:00Z", "sensors": ["dionaea"], "ips": [IP]})),
+        ])
+        .await;
+        let body = asked(&state, "sensor", "cowrie").await.unwrap();
+        assert_eq!(found(&body, "alerts"), pairs(&[("llm-analysis:flagged:one", "")]));
+        assert_eq!(found(&body, "analyses"), pairs(&[("one", "")]));
+        assert_eq!(found(&body, "detections"), pairs(&[("match", "")]));
+        assert_eq!(found(&body, "anomalies"), pairs(&[("anomaly", "")]));
+        assert_eq!(found(&body, "campaigns"), pairs(&[("192.0.2.0/24", "")]));
+        assert_eq!(found(&body, "attackers"), pairs(&[]));
+    }
+
+    #[tokio::test]
+    async fn every_finding_of_a_part_is_reached_page_by_page() {
+        let docs: Vec<Doc> = (0..120)
+            .map(|n| {
+                let key: &'static str = Box::leak(format!("llm-analysis:flagged:{n:03}").into_boxed_str());
+                alert(key, json!({"sources": [IP]}))
+            })
+            .collect();
+        let state = over(docs).await;
+        let page = |part: &str, after: Option<String>| {
+            let (state, part) = (state.clone(), part.to_string());
+            async move { older(State(state), Path(("source".into(), IP.into(), part)), Query(Older { after })).await.map(|answer| answer.0) }
+        };
+        let (mut after, mut seen, mut sizes) = (None, std::collections::BTreeSet::new(), Vec::new());
+        loop {
+            let body = page("alerts", after).await.unwrap();
+            assert_eq!(body["count"], 120);
+            let rows = body["rows"].as_array().unwrap();
+            sizes.push(rows.len());
+            for row in rows {
+                assert!(row["href"].as_str().unwrap().starts_with("/alerts/"), "{row}");
+                assert!(seen.insert(row["id"].as_str().unwrap().to_string()), "twice: {row}");
+            }
+            after = body["next"].as_str().map(str::to_string);
+            if after.is_none() {
+                break;
+            }
+        }
+        assert_eq!((sizes, seen.len()), (vec![50, 50, 20], 120));
+        assert_eq!(page("sessions", None).await.unwrap_err().0, StatusCode::NOT_FOUND);
+        assert_eq!(page("alerts", Some("no cursor".into())).await.unwrap_err().0, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

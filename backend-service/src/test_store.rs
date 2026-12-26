@@ -28,7 +28,7 @@ async fn answer(State(docs): State<Arc<Vec<Value>>>, uri: Uri, body: String) -> 
     let mut parts = path.trim_start_matches('/').splitn(3, '/');
     let (indices, action, id) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
     let body: Value = serde_json::from_str(&body).unwrap_or_default();
-    // A snapshot's id is the list of its indices, and its first page is all.
+    // A snapshot's id is the list of its indices.
     let (indices, action) = match body["pit"]["id"].as_str() {
         Some(pit) => (pit, indices),
         None => (indices, action),
@@ -50,7 +50,6 @@ async fn answer(State(docs): State<Arc<Vec<Value>>>, uri: Uri, body: String) -> 
         return (axum::http::StatusCode::OK, Json(json!({"indices": [], "fields": {}})));
     }
     assert_eq!(action, "_search", "not known here: {path}");
-    assert!(body["search_after"].is_null(), "only one page here");
     let mut hits: Vec<Value> = docs.iter().filter(within).filter(|doc| body.get("query").is_none_or(|query| matches(doc, query))).cloned().collect();
     for hit in &mut hits {
         let mut names = Vec::new();
@@ -76,7 +75,22 @@ fn top(hits: &[Value], spec: &Value) -> Value {
         }
     }
     let size = spec["size"].as_u64().unwrap_or(10) as usize;
-    json!({"total": {"value": hits.len(), "relation": "eq"}, "hits": sorted.into_iter().take(size).collect::<Vec<_>>()})
+    // A walk goes by place: a hit's sort values end in it.
+    let start = spec["search_after"].as_array().and_then(|after| after.last()).and_then(Value::as_u64).map_or(0, |last| last as usize + 1);
+    let page: Vec<Value> = sorted
+        .into_iter()
+        .enumerate()
+        .skip(start)
+        .take(size)
+        .map(|(place, hit)| {
+            let mut hit = hit.clone();
+            if !spec["pit"].is_null() {
+                hit["sort"] = json!([place]);
+            }
+            hit
+        })
+        .collect();
+    json!({"total": {"value": hits.len(), "relation": "eq"}, "hits": page})
 }
 
 /// The values of a field, as a keyword or date field has them.
