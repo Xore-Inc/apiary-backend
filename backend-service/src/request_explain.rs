@@ -118,9 +118,12 @@ async fn used(state: &AppState, run_id: &str) -> Result<u64, Failure> {
 
 /// The query for every explanation job of one run.
 pub(crate) fn jobs_of(run_id: &str) -> Value {
+    // The queue library maps `ref` as a plain keyword; an index that was made
+    // by dynamic mapping has it as text with a `.keyword` field. A term query
+    // on the field the index does not have matches nothing, without an error.
     json!({"bool": {"filter": [
         {"term": {"job_type.keyword": JOB_TYPE}},
-        {"term": {"ref.keyword": run_id}}
+        {"bool": {"should": [{"term": {"ref": run_id}}, {"term": {"ref.keyword": run_id}}], "minimum_should_match": 1}}
     ]}})
 }
 
@@ -275,5 +278,13 @@ mod tests {
         assert_eq!(key("cape", "a").len(), 16);
         assert_ne!(key("cape", "a"), key("windows-sandbox", "a"));
         assert_ne!(key("cape", "a"), key("cape", "b"));
+    }
+
+    #[test]
+    fn a_runs_jobs_are_found_under_either_mapping_of_ref() {
+        let query = jobs_of("run_1");
+        let either = &query["bool"]["filter"][1]["bool"];
+        assert_eq!(either["should"], serde_json::json!([{"term": {"ref": "run_1"}}, {"term": {"ref.keyword": "run_1"}}]));
+        assert_eq!(either["minimum_should_match"], 1);
     }
 }
