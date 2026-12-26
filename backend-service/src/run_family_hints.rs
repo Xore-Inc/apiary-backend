@@ -19,6 +19,14 @@ const MAX_NAME_CHARS: usize = 80;
 /// The most YARA rule names listed.
 const MAX_RULES: usize = 30;
 
+/// Where a family name can be looked up: Malpedia's public search. A plain link
+/// for the reader to open; this service fetches nothing from it.
+const TRACKER_SEARCH: &str = "https://malpedia.caad.fkie.fraunhofer.de/library";
+
+fn tracker(name: &str) -> Option<String> {
+    url::Url::parse_with_params(TRACKER_SEARCH, [("search", name)]).ok().map(String::from)
+}
+
 /// One analysis that can name something, and how far its naming goes.
 struct Source {
     label: &'static str,
@@ -73,7 +81,9 @@ fn shown(name: &str) -> Option<String> {
 
 fn add<'a>(hints: &mut Vec<Value>, source: &Source, names: impl IntoIterator<Item = &'a str>) {
     for name in names.into_iter().filter_map(shown) {
-        let hint = json!({"kind": source.kind, "name": name, "source": source.label, "certainty": source.certainty, "basis": source.basis});
+        // A rule's name is a pattern's, not a family's: nothing to look up.
+        let url = (source.kind == "family").then(|| tracker(&name)).flatten();
+        let hint = json!({"kind": source.kind, "name": name, "source": source.label, "certainty": source.certainty, "basis": source.basis, "url": url});
         if !hints.contains(&hint) {
             hints.push(hint);
         }
@@ -145,7 +155,7 @@ async fn first(es: &crate::es::Es, index: &str, query: Value, includes: &str) ->
     summary = "What the analyses of a run's sample name it.",
     params(("id" = String, Path, description = "Workbench run id."), ("x-actor-username" = String, Header)),
     responses(
-        (status = 200, description = "Success: `{hints: [{kind: family|rule, name, source, certainty, basis}], note, unread: [source]}`.", body = inline(serde_json::Value), content_type = "application/json"),
+        (status = 200, description = "Success: `{hints: [{kind: family|rule, name, source, certainty, basis, url}], note, unread: [source]}`; `url` is where a family name can be looked up, null for a rule.", body = inline(serde_json::Value), content_type = "application/json"),
         (status = 401, description = "No actor identity.", body = inline(serde_json::Value), content_type = "application/json"),
         (status = 404, description = "No such run in the caller's scope.", body = inline(serde_json::Value), content_type = "application/json"),
         (status = 502, description = "Elasticsearch refused or failed the read of the run.", body = inline(serde_json::Value), content_type = "application/json"),
@@ -207,6 +217,10 @@ mod tests {
             .collect();
         assert_eq!(seen, [("Emotet", "CAPE configuration", "high certainty"), ("Emotet", "CAPE detection", "medium certainty"), ("Mirai_Generic", "YARA", "rule match")]);
         assert_eq!(answer["note"], "");
+        assert_eq!(answer["hints"][0]["url"], "https://malpedia.caad.fkie.fraunhofer.de/library?search=Emotet");
+        assert_eq!(answer["hints"][2]["url"], Value::Null, "a rule name is not a family");
+        // A name cannot reach past the query.
+        assert_eq!(tracker("a&b=c#d /e").as_deref(), Some("https://malpedia.caad.fkie.fraunhofer.de/library?search=a%26b%3Dc%23d+%2Fe"));
     }
 
     #[test]

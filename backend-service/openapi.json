@@ -18970,7 +18970,7 @@
                 "schema": {}
               }
             },
-            "description": "Success: `{hints: [{kind: family|rule, name, source, certainty, basis}], note, unread: [source]}`."
+            "description": "Success: `{hints: [{kind: family|rule, name, source, certainty, basis, url}], note, unread: [source]}`; `url` is where a family name can be looked up, null for a rule."
           },
           "401": {
             "content": {
