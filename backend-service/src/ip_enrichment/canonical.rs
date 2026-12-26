@@ -22,7 +22,7 @@ static HASH_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9a-fA-F]{3
 /// Returns whether `e` was mutated.
 pub fn promote_canonical_fields(persona: &str, e: &mut Value) -> bool {
     match persona {
-        "cowrie" => promote_cowrie_fields(e),
+        "cowrie" | "cowrie-2" => promote_cowrie_fields(e),
         "dionaea" => promote_dionaea_fields(e),
         "dionaea-incident" => promote_dionaea_incident_fields(e),
         "multipot" => promote_multipot_fields(e),
@@ -755,6 +755,7 @@ mod tests {
     fn canonical_dispatch_is_by_persona() {
         let cases: Vec<(&str, Value, bool)> = vec![
             ("cowrie", json!({"eventid": "cowrie.command.input", "input": "id"}), true),
+            ("cowrie-2", json!({"eventid": "cowrie.command.input", "input": "id"}), true),
             ("dionaea", json!({"credentials": [{"username": "a", "password": "b"}]}), true),
             (
                 "dionaea-incident",
