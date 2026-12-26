@@ -217,15 +217,17 @@ pub struct FileNames {
     pub all: Vec<String>,
     /// The inventory has the file.
     pub known: bool,
+    /// Only Zeek has captured it, from the wire: no sensor's event names it.
+    pub only_zeek: bool,
 }
 
 pub async fn file_names(state: &AppState, hash: &str) -> anyhow::Result<FileNames> {
-    let entry = state.es.get_doc_fields("dashboard-payload-inventory-v1", hash, "sha256,md5").await?;
+    let entry = state.es.get_doc_fields("dashboard-payload-inventory-v1", hash, "sha256,md5,Sources").await?;
     let mut known = entry.is_some();
     let mut entry = entry.unwrap_or_default();
     if hash.len() == 32 && entry["sha256"].as_str().is_none_or(str::is_empty) {
         // The inventory names a file by its SHA-256 and keeps the MD5 beside it.
-        let body = json!({"size": 1, "_source": ["sha256", "md5"], "query": {"bool": {
+        let body = json!({"size": 1, "_source": ["sha256", "md5", "Sources"], "query": {"bool": {
             "should": [{"term": {"md5.keyword": hash}}, {"term": {"md5": hash}}], "minimum_should_match": 1, "must_not": [{"ids": {"values": [hash]}}]
         }}});
         let mut answer = state.es.search_index(&["dashboard-payload-inventory-v1"], body).await?;
@@ -239,7 +241,8 @@ pub async fn file_names(state: &AppState, hash: &str) -> anyhow::Result<FileName
             names.push(name.to_string());
         }
     }
-    Ok(FileNames { all: names, known })
+    let only_zeek = entry["Sources"].as_array().is_some_and(|sources| !sources.is_empty() && sources.iter().all(|source| source.as_str().is_some_and(|source| source.starts_with("zeek"))));
+    Ok(FileNames { all: names, known, only_zeek })
 }
 
 fn asn_number(id: &str) -> Result<i64, (StatusCode, String)> {

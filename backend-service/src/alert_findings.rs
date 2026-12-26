@@ -422,7 +422,9 @@ pub fn with_delivery<K: Kind>(mut finding: Finding<K>, names: &FileNames, answer
     }
     let total = answer["hits"]["total"]["value"].as_u64().unwrap_or(0);
     if total == 0 {
-        let why = if names.known {
+        let why = if names.only_zeek {
+            "Zeek took this file from the network traffic. No stored event carries its checksum, so its sensor, address and session are not named here."
+        } else if names.known {
             "No stored event names this file. The events are only kept for some weeks, and a file that was uploaded by hand has none."
         } else {
             "No stored event names this file by the checksum known here. The file is not in the payload inventory, so an event that uses its other checksum is not found."
