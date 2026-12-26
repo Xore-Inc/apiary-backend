@@ -166,6 +166,10 @@ pub struct WorkbenchRun {
     /// was removed), or the reason it is waiting.
     #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub purge: serde_json::Value,
+    /// APIARY#4399: administrators' tags, with who added and removed each.
+    /// Never in an answer: `run_tags` serves the live ones.
+    #[serde(default, skip_serializing)]
+    pub tag_log: Vec<crate::run_tags::RunTag>,
     pub idempotency_key: String,
     pub state: String,
     pub created_at: String,

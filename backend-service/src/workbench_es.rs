@@ -564,6 +564,10 @@ pub async fn count_runs(es: &Es) -> anyhow::Result<usize> {
 fn run_document(run: &WorkbenchRun) -> serde_json::Result<serde_json::Value> {
     let mut doc = serde_json::to_value(run)?;
     if let Some(fields) = doc.as_object_mut() {
+        // `tag_log` is left out of every answer, so it is put in here.
+        if !run.tag_log.is_empty() {
+            fields.insert("tag_log".into(), serde_json::to_value(&run.tag_log)?);
+        }
         if run.expires_at.is_empty() {
             fields.remove("expires_at");
         }
