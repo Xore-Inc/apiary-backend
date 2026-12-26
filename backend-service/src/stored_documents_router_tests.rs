@@ -777,6 +777,26 @@ fn partial_clauses(value: &Value, out: &mut Vec<String>) {
     }
 }
 
+/// The record fields are searched inside the service, not by the store: a
+/// viewer's text that starts a token's id must answer like one that does not.
+#[tokio::test]
+async fn a_viewer_cannot_search_record_fields_for_a_part_of_a_token() {
+    let walk = Walk::new().await;
+    let read = |role: &'static str, q: String| {
+        let walk = &walk;
+        async move {
+            let (status, answer) = walk.get(role, &format!("/api/v1/record-fields/llm-analysis/analysis?q={q}")).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            serde_json::from_str::<Value>(&answer).expect("a JSON answer")
+        }
+    };
+    assert_ne!(read("admin", VEILED[..15].into()).await["total"], 0, "no record holds the token");
+    let right = read("viewer", VEILED[..15].into()).await;
+    let wrong = read("viewer", format!("{}999", &VEILED[..12])).await;
+    assert_eq!(right["total"], 0);
+    assert_eq!(right, wrong);
+}
+
 /// Every read route, as a viewer, with a part of a token's id in every place
 /// an address takes a text: as it is and as a pattern. No search it causes
 /// matches a part of anything but the backend's own fixed patterns.

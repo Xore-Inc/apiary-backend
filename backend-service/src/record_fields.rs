@@ -308,6 +308,15 @@ impl Walk<'_> {
     fn row(&mut self, path: &str, value: String, state: &'static str) {
         let (mut path, mut value, mut state) = (path.to_string(), value, state);
         if self.viewer {
+            // Canarytoken names go before the row exists, as our own addresses
+            // do: the search below runs over what is sent, or a part of an id
+            // would answer it.
+            if let std::borrow::Cow::Owned(clean) = crate::canary_values::blank_now(&value) {
+                (value, state) = (clean, "redacted");
+            }
+            if let std::borrow::Cow::Owned(clean) = crate::canary_values::blank_now(&path) {
+                path = clean;
+            }
             // Our own addresses, in a value or in a key.
             if let std::borrow::Cow::Owned(masked) = crate::dashboard::mask_own_addresses(&value) {
                 (value, state) = (masked, "redacted");
@@ -322,7 +331,10 @@ impl Walk<'_> {
 
     /// `safe` is what this reader may see of `value`; `None` is nothing.
     fn value(&mut self, path: &str, value: &Value, safe: Option<&Value>) {
-        let Some(safe) = safe else {
+        // A password stays one under a `_b64` name, where the scrub does not
+        // look.
+        let coded = last_key(path).strip_suffix("_b64").is_some_and(crate::credential_view::is_secret_key);
+        let Some(safe) = safe.filter(|_| !(self.viewer && coded)) else {
             return self.row(path, HIDDEN.into(), "left_out");
         };
         match (value, safe) {
@@ -367,7 +379,14 @@ impl Walk<'_> {
                 self.row(path, joined, state)
             }
             Value::String(text) => match decoded(path, text) {
-                Some(bytes) => {
+                Some(mut bytes) => {
+                    let mut changed = changed;
+                    // The scrub did not see inside the coded text.
+                    if self.viewer {
+                        if let Some(clean) = crate::credential_view::redact_login_message(&bytes) {
+                            (bytes, changed) = (clean, true);
+                        }
+                    }
                     self.row(path, bytes, if changed { "redacted" } else { "value" });
                     if let Some(row) = self.out.last_mut() {
                         row.label.push_str(" (decoded from base64)");
@@ -584,6 +603,14 @@ mod tests {
         let admin = rows(doc, all());
         assert_eq!(row(&admin, "login.password")["value"], "s3cret-one");
         assert_eq!(row(&admin, "peer")["value"], "connect to 203.0.113.9:443");
+
+        use base64::Engine;
+        let code = |text: &str| base64::engine::general_purpose::STANDARD.encode(text);
+        let coded = json!({"password_b64": code("s3cret-six"), "body_b64": code("login attempt [root/s3cret-seven] failed")});
+        let out = viewer(coded, None);
+        assert_eq!(row(&out, "password_b64")["state"], "left_out");
+        assert_eq!(row(&out, "body_b64")["state"], "redacted");
+        assert!(!out.to_string().contains("s3cret"), "a coded password reached a viewer");
     }
 
     #[test]
