@@ -264,7 +264,7 @@ pub fn llm_flagged(source: &Value) -> Finding {
 /// The events a query finds, as those of one session: the commands first of
 /// all, for they are what is analysed.
 pub fn session_events_body(session: Value) -> Value {
-    let hits = |size: u64| json!({"top_hits": {"size": size, "sort": [{"@timestamp": {"order": "asc"}}], "_source": ["@timestamp", "event.sensor"]}});
+    let hits = |size: u64| json!({"top_hits": {"size": size, "sort": [{"@timestamp": {"order": "asc"}}], "_source": ["@timestamp", "event.sensor", "honeypot.canonical_command", "honeypot.command", "honeypot.input"]}});
     json!({
         "size": 0,
         "timeout": SEARCH_TIMEOUT,
@@ -275,7 +275,8 @@ pub fn session_events_body(session: Value) -> Value {
             "last": {"max": {"field": "@timestamp"}},
             "sensors": {"terms": {"field": "event.sensor", "size": 10}}, "sensors_count": count_of("event.sensor"),
             "sources": {"terms": {"field": "source.ip", "size": 10}}, "sources_count": count_of("source.ip"),
-            "commands": {"filter": {"term": {"honeypot.eventid": "cowrie.command.input"}}, "aggs": {"events": hits(20)}},
+            // All that one answer may hold: the lines an analysis turns on are picked from them.
+            "commands": {"filter": {"term": {"honeypot.eventid": "cowrie.command.input"}}, "aggs": {"events": hits(100)}},
             "events": hits(5)
         }
     })
@@ -560,7 +561,17 @@ pub fn with_session_events<K: Kind>(mut finding: Finding<K>, answer: &Value) -> 
     let hits = if commands > 0 { &aggs["commands"]["events"] } else { &aggs["events"] };
     let known = std::mem::take(&mut finding.refs.events);
     finding = finding.counted(total, "events the sensor recorded in this session").fact("Commands", commands);
-    for hit in hits["hits"]["hits"].as_array().into_iter().flatten() {
+    // Of a long session the lines an analysis names an indicator in come
+    // first, so that they are among those kept; the others follow in order.
+    let needles = crate::deciding::indicators(&finding.refs.facts);
+    let lines: Vec<&Value> = hits["hits"]["hits"].as_array().into_iter().flatten().collect();
+    let holds = |hit: &Value| {
+        let honeypot = &hit["_source"]["honeypot"];
+        ["canonical_command", "command", "input"].iter().any(|field| crate::deciding::named(text(&honeypot[*field]), &needles))
+    };
+    let first: Vec<&Value> = lines.iter().copied().filter(|hit| holds(hit)).take(crate::deciding::MOST).collect();
+    let rest = lines.iter().copied().filter(|hit| !first.iter().any(|named| named["_id"] == hit["_id"]));
+    for hit in first.iter().copied().chain(rest).take(20) {
         finding = finding.event(EventRef::from_hit(hit));
     }
     for event in known {
