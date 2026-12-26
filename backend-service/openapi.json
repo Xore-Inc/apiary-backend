@@ -12752,7 +12752,7 @@
                 }
               }
             },
-            "description": "No stored document for this record."
+            "description": "No sandbox run with this job id is visible to the caller."
           },
           "502": {
             "content": {

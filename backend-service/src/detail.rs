@@ -22,7 +22,7 @@ use crate::trust::{ActorBinding, ActorField};
 use crate::AppState;
 
 const GRAPH_MAX_NODES: usize = 60;
-const ML_ACK_INDEX: &str = "dashboard-ml-anomaly-ack-v1";
+pub(crate) const ML_ACK_INDEX: &str = "dashboard-ml-anomaly-ack-v1";
 /// The closed lifecycle set #1968 wrote onto the anomaly documents
 /// themselves ("open" is a retraction value, not an in-flight disposition,
 /// so it is deliberately absent here — see `ml_anomaly_disposition`).
@@ -126,7 +126,7 @@ pub(crate) async fn sandbox_job(
 }
 
 /// A 64-character hex path segment is a payload SHA-256, not a job id.
-fn sandbox_sha_key(key: &str) -> Option<String> {
+pub(crate) fn sandbox_sha_key(key: &str) -> Option<String> {
     (key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())).then(|| key.to_ascii_lowercase())
 }
 

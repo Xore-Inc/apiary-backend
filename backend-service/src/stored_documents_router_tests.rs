@@ -372,6 +372,7 @@ fn values(parameter: &str) -> Vec<String> {
     values.push("a".repeat(64));
     if parameter == "kind" {
         values.extend(["username", "password", "credential", "command", "domain", "url", "fingerprint", "sandbox", "cape"].map(String::from));
+        values.extend(["payload", "ghidra", "revdeck", "github-analysis", "llm-analysis", "ml-anomaly"].map(String::from));
         values.extend(crate::finding::RecordKind::ALL.iter().map(|kind| crate::finding::Kind::name(*kind).to_string()));
     }
     if parameter == "id" {
