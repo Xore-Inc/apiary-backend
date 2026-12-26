@@ -2,7 +2,7 @@
  "configs": {},
  "images": [
   {
-   "digest": "sha256:dcd391b4614086a1681341f3dabc19c82e1605781ae2211bdaafb2ae03a4ebb1",
+   "digest": "sha256:fe96f17e057a8fe3f3acc31d5d1e2a685ee9df1abb8b6dc7a61309e528d1595a",
    "name": "ghcr.io/xore-inc/honeypot-backend-service",
    "stacks": [
     "backend-api",
