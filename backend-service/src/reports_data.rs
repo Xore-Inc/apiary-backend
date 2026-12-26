@@ -939,7 +939,10 @@ mod preview_tests {
         use crate::finding::{AlertKind, EventFilter};
         const OLD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         const GOING_ON: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-        let hours_ago = |hours: i64| (chrono::Utc::now() - chrono::Duration::hours(hours)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        // One moment for the whole test: the campaign's last time and the event
+        // that stands at it are the same instant.
+        let now = chrono::Utc::now();
+        let hours_ago = |hours: i64| (now - chrono::Duration::hours(hours)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let delivery = |id, name: &str, hours| ("honeypot-v2-2026.12.24", id, json!({"@timestamp": hours_ago(hours), "event": {"sensor": "dionaea"}, "source": {"ip": "192.0.2.7"}, "honeypot": {"canonical_shasum": name}}));
         let command = |id, hours| ("honeypot-v2-2026.12.24", id, json!({"@timestamp": hours_ago(hours), "event": {"sensor": "cowrie"}, "source": {"ip": "192.0.2.7"}, "session": {"id": "f1"}, "honeypot": {"session": "aaaa00000001"}}));
         let alert = |finding: Finding, seen: i64| {
