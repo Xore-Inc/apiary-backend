@@ -964,6 +964,7 @@ pub async fn create_run(
         visibility: privacy.visibility.clone(),
         expires_at: run_expires_at,
         shares: Vec::new(),
+        tag_log: Vec::new(),
         url: url_target,
         tools,
         purge: Value::Null,
