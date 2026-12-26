@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use crate::{events::EventRow, session_scope::{self, Listed}, AppState};
+use crate::{events::EventRow, session_class::{self, SessionClass}, session_scope::{self, Listed}, AppState};
 
 #[derive(Serialize)]
 pub struct Kv {
@@ -79,6 +79,9 @@ pub struct SessionDetail {
     pub several: bool,
     /// What to know about the id, to show at the top; empty for most.
     pub note: String,
+    /// #3478: whether the session only read the system, with the reason;
+    /// null for a session that ran no shell command.
+    pub class: Option<SessionClass>,
     /// The sessions the id stands for, or the others on the same flows.
     pub other_sessions: OtherSessions,
     /// #4075: the session's flows (network.community_id), newest first.
@@ -388,6 +391,7 @@ pub async fn detail(
     // #4021: walk the whole session (up to the cap) so the aggregates are not
     // the first page's. The event list keeps the first page.
     let mut tally = SessionTally::default();
+    let mut evidence = session_class::Evidence::default();
     let mut rows: Vec<EventRow> = Vec::new();
     let mut total = 0u64;
     let mut last = (String::new(), String::new(), String::new());
@@ -411,6 +415,7 @@ pub async fn detail(
                 break;
             }
             tally.add(hit);
+            evidence.add(&hit["_source"]);
             let row = crate::events::row_from_hit(hit);
             last = (row.time.clone(), row.src_ip.clone(), row.country.clone());
             if rows.len() < SESSION_PAGE as usize {
@@ -476,6 +481,7 @@ pub async fn detail(
         keys,
         several: covered.several,
         note: covered.note.into(),
+        class: evidence.class(covered.several, aggregates_complete),
         other_sessions,
         flows,
         cves: top_n(tally.cves, 50),
