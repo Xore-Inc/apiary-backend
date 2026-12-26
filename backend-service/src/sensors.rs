@@ -775,6 +775,7 @@ fn top_fields_for(sensor: &str) -> Vec<(&'static str, &'static str)> {
             ("honeypot.operation", "operations asked for"),
             ("honeypot.requesting_user_name", "user names"),
             ("honeypot.document_format", "document formats"),
+            ("honeypot.document_sha256", "document checksums"),
             ("honeypot.user_agent", "client programs"),
         ],
         "multipot" => vec![
