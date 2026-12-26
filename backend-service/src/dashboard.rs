@@ -513,15 +513,30 @@ pub(crate) fn mask_own_addresses(text: &str) -> std::borrow::Cow<'_, str> {
             (false, Some(from)) => {
                 start = None;
                 let token = text[from..at].trim_end_matches(['.', ':']);
-                // `203.0.113.7:443`: the address is what precedes the port.
-                let host = match token.split_once(':') {
-                    Some((host, port)) if !port.contains(':') && host.contains('.') => host,
-                    _ => token,
-                };
-                if public(host) {
-                    out.push_str(&text[copied..from]);
+                // The address may not begin where the run of such characters
+                // does: `src:203.0.113.7`, `peer:…`, or a word ending in a hex
+                // letter in front of it. So it is looked for from the start,
+                // after each colon and from the first digit.
+                let mut begins: Vec<usize> = std::iter::once(0)
+                    .chain(token.match_indices(':').map(|(colon, _)| colon + 1))
+                    .chain(token.find(|c: char| c.is_ascii_digit()))
+                    .collect();
+                begins.sort_unstable();
+                let found = begins.into_iter().find_map(|begin| {
+                    let rest = &token[begin..];
+                    // `203.0.113.7:443`: the address is what precedes the port.
+                    let host = match rest.split_once(':') {
+                        Some((host, port)) if !port.contains(':') && host.contains('.') => host,
+                        _ => rest,
+                    };
+                    // Letters stuck to the end of a dotted address.
+                    let bare = if host.contains('.') { host.trim_end_matches(|c: char| c.is_ascii_alphabetic()) } else { host };
+                    public(bare).then(|| (from + begin, bare.len()))
+                });
+                if let Some((begins_at, length)) = found {
+                    out.push_str(&text[copied..begins_at]);
                     out.push_str(OWN_ADDRESS_MASK);
-                    copied = from + host.len();
+                    copied = begins_at + length;
                 }
             }
             _ => {}
@@ -1175,6 +1190,13 @@ mod tests {
             ("wget http://203.0.113.7/x", "wget http://[own address]/x"),
             ("203.0.113.70 and 10.8.0.2", "203.0.113.70 and 10.8.0.2"),
             ("2026-12-24T07:00:00Z deadbeef", "2026-12-24T07:00:00Z deadbeef"),
+            ("src:203.0.113.7", "src:[own address]"),
+            ("Host:203.0.113.7", "Host:[own address]"),
+            ("peer:203.0.113.7:22", "peer:[own address]:22"),
+            ("x:2001:db8::7", "x:[own address]"),
+            ("abc203.0.113.7", "abc[own address]"),
+            ("203.0.113.7beef", "[own address]beef"),
+            ("src:203.0.113.70 1203.0.113.7", "src:203.0.113.70 1203.0.113.7"),
         ] {
             assert_eq!(mask_own_addresses(text), want);
         }

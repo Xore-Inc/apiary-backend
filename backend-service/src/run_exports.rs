@@ -45,6 +45,10 @@ pub struct ExportFile {
 /// Every export of a run, `kind` and `id` as for the run archive: `sandbox`
 /// and its record, or `cape` and CAPE's stored analysis.
 pub fn build(kind: &str, id: &str, record: &Value) -> Vec<ExportFile> {
+    // These leave the service as downloads, so our own addresses are masked.
+    let mut record = record.clone();
+    crate::exports::mask_own_in(&mut record);
+    let record = &record;
     let facts = if kind == "cape" { cape_facts(id, record) } else { sandbox_facts(id, record) };
     let pretty = |v: Value| format!("{}\n", serde_json::to_string_pretty(&v).unwrap_or_default()).into_bytes();
     vec![
@@ -676,6 +680,18 @@ fn misp_event(f: &Facts) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_export_names_a_public_address_of_ours() {
+        let _own = crate::dashboard::override_self_ips("203.0.113.7");
+        let record = serde_json::json!({
+            "sandbox": {"target": {"url": "http://203.0.113.7/x"}, "network": {"note": "peer:203.0.113.7:22"}},
+        });
+        let files = build("sandbox", "job-1", &record);
+        let all: String = files.iter().map(|file| String::from_utf8_lossy(&file.bytes).into_owned()).collect();
+        assert!(!all.contains("203.0.113.7"), "{all}");
+        assert!(all.contains("[own address]"));
+    }
 
     #[test]
     fn endpoint_candidates_do_not_become_process_claims_in_exports() {

@@ -404,6 +404,9 @@ fn wrap_text(face: Face, size: f64, width: f64, value: &str) -> Vec<String> {
     let mut line = String::new();
     let mut used = 0.0;
     let space = advance(face, ' ') * size;
+    // A report leaves the service as a download. Masked before it is cut into
+    // lines, so that no address is split past the mask.
+    let value = crate::dashboard::mask_own_addresses(value);
     for word in value.split_whitespace() {
         let word = printable(face, word);
         let word = word.as_ref();
@@ -441,6 +444,7 @@ fn wrap_text(face: Face, size: f64, width: f64, value: &str) -> Vec<String> {
 fn wrap_recorded(width: f64, value: &str) -> Vec<String> {
     let columns = ((width / (advance(Face::Mono, 'M') * TAPE_SIZE)).floor() as usize).max(1);
     let mut rows = Vec::new();
+    let value = crate::dashboard::mask_own_addresses(value);
     for line in value.split('\n') {
         let line = line.strip_suffix('\r').unwrap_or(line).replace('\t', "    ");
         let chars: Vec<char> = printable(Face::Mono, &line).chars().collect();
@@ -875,7 +879,7 @@ impl PdfReportWriter {
             let rows = if recorded.is_empty() {
                 Vec::new()
             } else {
-                wrap_recorded(CONTENT - 2.0 * TAPE_PAD_X, truncate_utf8(recorded, EVENT_APPENDIX_DETAIL_CAP))
+                wrap_recorded(CONTENT - 2.0 * TAPE_PAD_X, truncate_utf8(&crate::dashboard::mask_own_addresses(recorded), EVENT_APPENDIX_DETAIL_CAP))
             };
             // The head stays with the first rows of its line.
             self.ensure(15.0 + rows.len().clamp(1, 3) as f64 * TAPE_LINE + 2.0 * TAPE_PAD_Y + 10.0);
@@ -1021,7 +1025,8 @@ impl PdfReportWriter {
     /// One run of text at `at` (x, baseline). `tracking` is the letter spacing in em.
     fn put(&mut self, at: (f64, f64), size: f64, face: Face, color: PdfRgb, tracking: f64, value: &str) {
         let font = PdfFontHandle::External(self.fonts[face as usize].clone());
-        let value = printable(face, value);
+        let value = crate::dashboard::mask_own_addresses(value);
+        let value = printable(face, &value);
         self.push(Op::StartTextSection);
         self.push(Op::SetFont { font, size: Pt(size as f32) });
         self.push(Op::SetFillColor { col: color.to_color() });
@@ -1038,7 +1043,8 @@ impl PdfReportWriter {
 
     /// Text that ends at `right`.
     fn text_right(&mut self, right: f64, y: f64, size: f64, face: Face, color: PdfRgb, value: &str) {
-        self.put((right - text_width(face, size, 0.0, value), y), size, face, color, 0.0, value);
+        let value = crate::dashboard::mask_own_addresses(value);
+        self.put((right - text_width(face, size, 0.0, &value), y), size, face, color, 0.0, &value);
     }
 
     /// A title or a figure: semibold, set a little tighter.
@@ -1889,6 +1895,20 @@ pub fn render_payload_pdf(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_report_prints_no_public_address_of_ours_even_across_lines() {
+        let _own = crate::dashboard::override_self_ips("203.0.113.7");
+        // Narrow enough that the address would be cut in two.
+        for rows in [
+            wrap_recorded(40.0, "from 203.0.113.7 to us"),
+            wrap_text(Face::Sans, 9.0, 40.0, "from 203.0.113.7 to us"),
+        ] {
+            let joined = rows.concat().replace(' ', "");
+            assert!(!joined.contains("203.0.113"), "{rows:?}");
+            assert!(joined.contains("[ownaddress]"), "{rows:?}");
+        }
+    }
 
     #[test]
     fn sandbox_pdf_risk_distinguishes_zero_from_an_unavailable_assessment() {
