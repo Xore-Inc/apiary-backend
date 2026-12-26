@@ -122,6 +122,7 @@ pub mod run_presets;
 pub mod run_purge;
 pub mod run_records;
 pub mod run_exports;
+pub mod run_family_hints;
 pub mod run_zip;
 pub mod run_viewer;
 pub mod run_viewer_network;
@@ -137,8 +138,10 @@ pub mod live_view;
 pub mod run_share_access;
 pub mod run_share_token;
 pub mod run_shares;
+pub mod run_tags;
 pub mod preferences;
 pub mod problem_reports;
+pub mod record_fields;
 pub mod replay;
 pub mod report_pdf;
 pub mod readings;
@@ -1337,6 +1340,8 @@ pub fn api_router() -> ContractRouter {
         .routes(utoipa_axum::routes!(payload_analysis::summary))
         .routes(utoipa_axum::routes!(payload_analysis::indicators))
         .routes(utoipa_axum::routes!(payload_analysis::history))
+        // #4373: every stored field of a payload or analysis record, as rows.
+        .routes(utoipa_axum::routes!(record_fields::fields))
         // #474 one-click payload PDF (hp-payload-report.js): ephemeral
         // payload-scoped report into the generated store, no saved
         // definition. See reports_api::generate_payload_report.
@@ -1394,6 +1399,7 @@ pub fn api_router() -> ContractRouter {
         // apiary-dashboard#579: one payload's analysis paths, each with its newest run.
         .routes(utoipa_axum::routes!(analysis_runs::paths))
         .routes(utoipa_axum::routes!(workbench_api::get_run))
+        .routes(utoipa_axum::routes!(run_family_hints::family_hints))
         .routes(utoipa_axum::routes!(workbench_api::child_action))
         // apiary-dashboard#607: archive and restore runs.
         .routes(utoipa_axum::routes!(workbench_api::archive_runs))
@@ -1419,6 +1425,8 @@ pub fn api_router() -> ContractRouter {
         .routes(utoipa_axum::routes!(run_again::run_again))
         // #4182: what a sandbox analyzer of a run recorded, for the run view.
         .routes(utoipa_axum::routes!(run_records::records))
+        .routes(utoipa_axum::routes!(run_tags::list, run_tags::create))
+        .routes(utoipa_axum::routes!(run_tags::delete))
         // apiary-dashboard#612: the sandbox run viewer's shell and Results menu.
         .routes(utoipa_axum::routes!(run_viewer::viewer))
         .routes(utoipa_axum::routes!(run_viewer::results))
