@@ -275,9 +275,26 @@ fn part_reads(words: &[String], piped_in: bool) -> bool {
         }
         "crontab" => args.as_slice() == ["-l"],
         // awk can write and run; printing fields cannot.
-        "awk" => !args.iter().any(|a| a.contains("system") || a.contains('>') || a.contains('|') || a.contains("getline") || a.starts_with("-f")),
+        "awk" => awk_reads(&args),
         _ => false,
     }
+}
+
+/// The field separator and variables are the only options that keep an `awk` call
+/// reading: the others load a program or a library, or rewrite the input file.
+fn awk_reads<S: AsRef<str>>(args: &[S]) -> bool {
+    let mut args = args.iter().map(AsRef::as_ref);
+    while let Some(arg) = args.next() {
+        if arg.contains("system") || arg.contains('>') || arg.contains('|') || arg.contains("getline") {
+            return false;
+        }
+        if arg == "-F" || arg == "-v" {
+            args.next();
+        } else if arg.len() > 1 && arg.starts_with('-') && !arg.starts_with("-F") && !arg.starts_with("-v") {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(test)]
