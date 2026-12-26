@@ -446,6 +446,20 @@ async fn cape_record(state: &AppState, id: &str) -> Result<Value, (StatusCode, S
     }
 }
 
+/// What the archive writes about the run (`report/`) names no public address of
+/// ours. Captured files and the sample are evidence and stay byte for byte.
+fn mask_reports(parts: &mut [Part]) {
+    for part in parts.iter_mut().filter(|part| part.path.starts_with("report/")) {
+        if let Source::Bytes(bytes) = &mut part.source {
+            if let Ok(text) = std::str::from_utf8(bytes) {
+                if let std::borrow::Cow::Owned(masked) = crate::dashboard::mask_own_addresses(text) {
+                    *bytes = masked.into_bytes();
+                }
+            }
+        }
+    }
+}
+
 #[utoipa::path(
     get,
     path = "/api/v1/run-reports/{kind}/{id}/zip",
@@ -522,6 +536,7 @@ pub async fn zip(State(state): State<AppState>, Path((kind, id)): Path<(String, 
         }
         Err(e) => return bad_gateway(e),
     }
+    mask_reports(&mut parts);
 
     // The captures.
     if kind == "cape" {
@@ -687,6 +702,27 @@ pub async fn zip(State(state): State<AppState>, Path((kind, id)): Path<(String, 
 mod tests {
     use super::*;
     use std::io::{Cursor, Read};
+
+    #[test]
+    fn what_the_archive_writes_is_masked_and_captures_are_not_touched() {
+        let _own = crate::dashboard::override_self_ips("203.0.113.7");
+        let part = |path: &str| Part {
+            path: path.into(),
+            source: Source::Bytes(b"seen from 203.0.113.7".to_vec()),
+            encrypted: false,
+            what: String::new(),
+        };
+        let mut parts = vec![part("report/run.json"), part("captures/a.log")];
+        mask_reports(&mut parts);
+        let bytes: Vec<&[u8]> = parts
+            .iter()
+            .map(|p| match &p.source {
+                Source::Bytes(bytes) => bytes.as_slice(),
+                _ => panic!("bytes"),
+            })
+            .collect();
+        assert_eq!(bytes, [&b"seen from [own address]"[..], &b"seen from 203.0.113.7"[..]]);
+    }
 
     #[tokio::test]
     async fn an_export_is_the_archives_own_file() {
