@@ -691,6 +691,12 @@ pub struct SensorMeasure {
     pub max: f64,
     /// How to render it: "duration_ms", "duration_s", "bytes" or "count".
     pub unit: String,
+    /// The line under the number, where `max` says nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// The dashboard page with the events this number counts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -765,6 +771,12 @@ fn top_fields_for(sensor: &str) -> Vec<(&'static str, &'static str)> {
             ("honeypot.memo", "tokens fired"),
         ],
         "mailoney" => vec![("honeypot.command", "SMTP commands")],
+        crate::ipp::SENSOR => vec![
+            ("honeypot.operation", "operations asked for"),
+            ("honeypot.requesting_user_name", "user names"),
+            ("honeypot.document_format", "document formats"),
+            ("honeypot.user_agent", "client programs"),
+        ],
         "multipot" => vec![
             ("honeypot.proto", "protocols"),
             ("honeypot.event", "what happened"),
@@ -896,6 +908,9 @@ pub async fn overview(
     for (index, (field, _)) in lists.iter().enumerate() {
         aggs[format!("top_{index}")] = json!({"terms": {"field": field, "size": 10}});
     }
+    if sensor == crate::ipp::SENSOR {
+        aggs["outcomes"] = crate::ipp::outcome_aggregation();
+    }
     let (runtime, measure_aggs) = measure_aggregations(&sensor);
     for (name, agg) in measure_aggs {
         aggs[name] = agg;
@@ -957,7 +972,7 @@ pub async fn overview(
         })
         .collect();
 
-    let measures = measures_for(&sensor)
+    let mut measures: Vec<SensorMeasure> = measures_for(&sensor)
         .iter()
         .enumerate()
         .filter_map(|(index, (_, label, unit))| {
@@ -971,9 +986,22 @@ pub async fn overview(
                 total,
                 max: stats["max"].as_f64().unwrap_or(0.0),
                 unit: (*unit).to_string(),
+                note: None,
+                link: None,
             })
         })
         .collect();
+    if sensor == crate::ipp::SENSOR {
+        let since = OVERVIEW_WINDOW.trim_start_matches("now-");
+        measures.extend(crate::ipp::outcome_rows(crate::ipp::counts(&a["outcomes"]), since).into_iter().map(|(label, count, note, link)| SensorMeasure {
+            label: label.to_string(),
+            total: count as f64,
+            max: 0.0,
+            unit: "count".to_string(),
+            note: Some(note),
+            link,
+        }));
+    }
 
     Ok(Json(SensorOverview {
         sensor,

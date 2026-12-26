@@ -103,6 +103,8 @@ pub struct EventsQuery {
     pub sig: Option<String>,
     /// Detection category (suricata alert category or honeypot.category).
     pub cat: Option<String>,
+    /// How a request to the printer decoy ended (`ipp::OUTCOMES`).
+    pub outcome: Option<String>,
 }
 
 fn default_size() -> u64 {
@@ -958,6 +960,9 @@ pub fn build_filters(q: &EventsQuery) -> Vec<Value> {
     if let Some(cat) = q.cat.as_deref().filter(|v| !v.is_empty()) {
         filters.push(any_of(&["suricata.eve.alert.category", "honeypot.category"], cat));
     }
+    if let Some(class) = q.outcome.as_deref().filter(|v| !v.is_empty()) {
+        filters.push(crate::ipp::outcome(class));
+    }
     filters
 }
 
@@ -1016,6 +1021,7 @@ pub async fn filters_for(state: &AppState, q: &EventsQuery) -> Result<Vec<Value>
         ("provider" = inline(Option<String>), Query, description = "Provider class."),
         ("sig" = inline(Option<String>), Query, description = "IDS alert signature."),
         ("cat" = inline(Option<String>), Query, description = "Detection category (Suricata alert category or honeypot.category)."),
+        ("outcome" = inline(Option<String>), Query, description = "How a printer request ended: success, qualified, error or unknown."),
     ),
     responses(
         (status = 200, description = "Success.", body = inline(serde_json::Value), content_type = "application/json"),

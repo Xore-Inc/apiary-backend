@@ -5805,6 +5805,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "How a printer request ended: success, qualified, error or unknown.",
+            "in": "query",
+            "name": "outcome",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
