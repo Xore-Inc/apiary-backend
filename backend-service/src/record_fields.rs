@@ -240,6 +240,21 @@ fn name_bytes((mut docs, total): (Vec<Value>, u64)) -> (Vec<Value>, u64) {
     (docs, total)
 }
 
+/// The run search. A run's tag history says who added and removed each tag,
+/// which only administrators read (APIARY#4399, `run_tags`).
+fn runs_body(administrator: bool, filter: Value) -> Value {
+    let mut body = json!({
+        "size": crate::workbench_domain::MAX_RUNS,
+        "track_total_hits": true,
+        "sort": [{"created_at": {"order": "desc", "unmapped_type": "date"}}],
+        "query": {"bool": {"filter": filter}},
+    });
+    if !administrator {
+        body["_source"] = json!({"excludes": ["tag_log"]});
+    }
+    body
+}
+
 /// The payload's analysis runs as stored, newest first, in the run list's own
 /// scope: an administrator reads every account's runs, anyone else their own.
 async fn runs(
@@ -253,12 +268,7 @@ async fn runs(
     };
     let scope = crate::workbench_api::run_list_scope(verified.map(|Extension(v)| v), &actor);
     let filter = crate::workbench_es::runs_filter(scope, hash, None, crate::workbench_es::Archived::Include);
-    let body = json!({
-        "size": crate::workbench_domain::MAX_RUNS,
-        "track_total_hits": true,
-        "sort": [{"created_at": {"order": "desc", "unmapped_type": "date"}}],
-        "query": {"bool": {"filter": filter}},
-    });
+    let body = runs_body(scope == crate::workbench_es::RunScope::AllAccounts, json!(filter));
     let result = state.es.search_index(&[crate::workbench_es::RUNS_INDEX], body).await?;
     Ok((sources_of(&result), total_of(&result)))
 }
@@ -624,6 +634,12 @@ mod tests {
         assert!(!out["rows"].as_array().unwrap().iter().any(|r| r["path"] == "files[1].data_base64"));
         assert_eq!(row(&out, "body.preview_b64")["value"], "hello");
         assert_eq!(row(&out, "body.preview_b64")["label"], "Preview b64 (decoded from base64)");
+    }
+
+    #[test]
+    fn only_an_administrators_rows_carry_the_tag_history() {
+        assert_eq!(runs_body(false, json!([]))["_source"], json!({"excludes": ["tag_log"]}));
+        assert!(runs_body(true, json!([])).get("_source").is_none());
     }
 
     #[test]

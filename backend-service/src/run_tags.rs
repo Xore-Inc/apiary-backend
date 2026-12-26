@@ -17,6 +17,8 @@ use crate::workbench_es::{self, UpdateRunError};
 use crate::AppState;
 
 pub const MAX_LABEL_CHARS: usize = 40;
+/// The most of a requested label or tag id an audit line keeps.
+const AUDITED_CHARS: usize = 64;
 pub const MAX_LIVE_TAGS: usize = 20;
 /// Live and removed tags together, so the history cannot grow without end.
 const MAX_LOG: usize = 200;
@@ -121,9 +123,12 @@ enum Change {
 /// where that layer only observes.
 async fn change(state: &AppState, headers: &HeaderMap, verified: Option<&VerifiedActor>, run_id: &str, change: Change) -> Result<Json<Value>, Failure> {
     let actor = require_actor(headers)?;
+    // What was asked for goes into the audit line, bounded: it may be refused
+    // for being far too long.
+    let bounded = |text: &str| text.chars().take(AUDITED_CHARS).collect::<String>();
     let (action, target) = match &change {
-        Change::Add(label) => ("workbench_run.tag_add", label.clone()),
-        Change::Remove(tag) => ("workbench_run.tag_remove", tag.clone()),
+        Change::Add(label) => ("workbench_run.tag_add", bounded(label)),
+        Change::Remove(tag) => ("workbench_run.tag_remove", bounded(tag)),
     };
     let log = |result: &str, fields: Vec<String>| {
         state.audit.log(AuditEvent {
@@ -357,8 +362,11 @@ mod tests {
                 assert_eq!(refused.0, StatusCode::FORBIDDEN);
             }
         }
+        let _ = change(&state, &headers, None, "run_1", Change::Add("x".repeat(500))).await.unwrap_err();
         let written = state.audit.read(10);
         let _ = std::fs::remove_file(path);
+        assert_eq!(written[0]["fields"][1], json!("x".repeat(AUDITED_CHARS)), "newest first, and bounded");
+        let written = &written[1..];
         assert_eq!(written.len(), 4);
         assert!(written.iter().all(|event| event["result"] == "denied" && event["actor_username"] == "eve"));
         assert_eq!(written[3]["action"], "workbench_run.tag_add");
