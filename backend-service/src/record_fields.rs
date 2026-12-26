@@ -33,7 +33,6 @@ const MAX_DOCS: usize = 500;
 
 const HIDDEN: &str = "Not shown to your role: this holds a password, a credential pair or a canarytoken.";
 const ADMIN_ONLY: &str = "Stored, and read by administrators only.";
-const BYTES: &str = "File bytes are not written into this table; the file is downloaded from its own tab.";
 
 #[derive(Deserialize)]
 pub struct FieldsQuery {
@@ -323,9 +322,6 @@ impl Walk<'_> {
 
     /// `safe` is what this reader may see of `value`; `None` is nothing.
     fn value(&mut self, path: &str, value: &Value, safe: Option<&Value>) {
-        if last_key(path) == "data_base64" {
-            return self.row(path, BYTES.into(), "left_out");
-        }
         let Some(safe) = safe else {
             return self.row(path, HIDDEN.into(), "left_out");
         };
@@ -333,6 +329,10 @@ impl Walk<'_> {
             (Value::Object(map), Value::Object(kept)) if !map.is_empty() => {
                 for (key, inner) in map {
                     let next = if path.is_empty() { key.clone() } else { format!("{path}.{key}") };
+                    if key == "data_base64" {
+                        self.row(&next, bytes_left_out(map), "left_out");
+                        continue;
+                    }
                     self.value(&next, inner, kept.get(key));
                 }
             }
@@ -384,6 +384,21 @@ impl Walk<'_> {
             }
         }
     }
+}
+
+/// Why a file's bytes are not a value here, with what the record stores about
+/// them. Only the stored sample is kept under its own checksum (`hash`).
+fn bytes_left_out(doc: &serde_json::Map<String, Value>) -> String {
+    let size = match doc.get("size_bytes").and_then(Value::as_u64) {
+        Some(n) => format!("{} ({n} bytes)", crate::display::bytes(n)),
+        None => "none is stored for this file".into(),
+    };
+    let checksum = match doc.get("hash").and_then(Value::as_str) {
+        Some(hash) if hash.len() == 64 => format!("SHA-256 {hash}"),
+        Some(hash) => hash.to_string(),
+        None => "none is stored for this file".into(),
+    };
+    format!("Not written into this table: the raw bytes of a captured or produced file. Size: {size}. Checksum: {checksum}.")
 }
 
 /// A `*_b64` field as the text it carries; bytes that are no text show as
@@ -553,8 +568,10 @@ mod tests {
         });
         let out = viewer(doc.clone(), None);
         let text = out.to_string();
-        for secret in ["s3cret", token, "203.0.113.9"] {
-            assert!(!text.contains(secret), "{secret} reached a viewer: {text}");
+        // No message here quotes what it looks for: it would be the planted
+        // password in a test log.
+        for (index, planted) in ["s3cret", token, "203.0.113.9"].into_iter().enumerate() {
+            assert!(!text.contains(planted), "planted value {index} reached a viewer");
         }
         for path in ["login.password", "kinds.credential", "fire.token", "iocs"] {
             assert_eq!(row(&out, path)["state"], "left_out", "{path}");
@@ -575,6 +592,8 @@ mod tests {
         let out = rows(json!({"files": docs, "body": {"preview_b64": "aGVsbG8="}}), all());
         assert_eq!(total, 2);
         assert_eq!(row(&out, "files[0].data_base64")["state"], "left_out");
+        let named = row(&out, "files[0].data_base64")["value"].as_str().unwrap();
+        assert!(named.contains("(3 bytes)") && named.contains("Checksum: none"), "{named}");
         assert!(!out["rows"].as_array().unwrap().iter().any(|r| r["path"] == "files[1].data_base64"));
         assert_eq!(row(&out, "body.preview_b64")["value"], "hello");
         assert_eq!(row(&out, "body.preview_b64")["label"], "Preview b64 (decoded from base64)");
