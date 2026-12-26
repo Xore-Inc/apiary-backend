@@ -137,9 +137,15 @@ fn answer(reads: [(&'static str, Result<Option<Value>, ()>); 4]) -> Value {
     json!({"hints": hints, "note": note, "unread": unread})
 }
 
+/// One hit with the named fields. Each field is its own entry: the store reads
+/// a comma-joined text as one pattern, which matches no field.
+fn first_hit(query: Value, includes: &[&str]) -> Value {
+    json!({"size": 1, "_source": {"includes": includes}, "query": query})
+}
+
 /// The first hit's source; `Ok(None)` when nothing matches.
-async fn first(es: &crate::es::Es, index: &str, query: Value, includes: &str) -> Result<Option<Value>, ()> {
-    let body = json!({"size": 1, "_source": {"includes": [includes]}, "query": query});
+async fn first(es: &crate::es::Es, index: &str, query: Value, includes: &[&str]) -> Result<Option<Value>, ()> {
+    let body = first_hit(query, includes);
     match es.search_index(&[index], body).await {
         Ok(mut result) => Ok(result["hits"]["hits"].get_mut(0).map(|hit| hit["_source"].take())),
         Err(err) => {
@@ -180,11 +186,11 @@ pub async fn family_hints(
     }
     let es = &state.es;
     let (cape, ghidra, github, yara) = tokio::join!(
-        first(es, "cape-analysis-v1", json!({"ids": {"values": [format!("cape:{sha}")]}}), "cape.report.CAPE.configs,cape.report.detections,cape.report.malfamily"),
-        first(es, "ghidra-analysis-v1", json!({"term": {"file.hash.sha256": sha}}), "ghidra.ai_triage.family_guess"),
-        first(es, "github-analysis-v1", json!({"ids": {"values": [format!("github_analysis:{sha}")]}}), "github_analysis.family"),
+        first(es, "cape-analysis-v1", json!({"ids": {"values": [format!("cape:{sha}")]}}), &["cape.report.CAPE.configs", "cape.report.detections", "cape.report.malfamily"]),
+        first(es, "ghidra-analysis-v1", json!({"term": {"file.hash.sha256": sha}}), &["ghidra.ai_triage.family_guess"]),
+        first(es, "github-analysis-v1", json!({"ids": {"values": [format!("github_analysis:{sha}")]}}), &["github_analysis.family"]),
         // `match`, as the other readers of this index do.
-        first(es, "yara-analysis-v1", json!({"match": {"yara.sha256": sha}}), "yara.matches"),
+        first(es, "yara-analysis-v1", json!({"match": {"yara.sha256": sha}}), &["yara.matches"]),
     );
     Ok(Json(answer([("CAPE", cape), ("Ghidra", ghidra), ("GitHub analysis", github), ("YARA", yara)])))
 }
@@ -221,6 +227,12 @@ mod tests {
         assert_eq!(answer["hints"][2]["url"], Value::Null, "a rule name is not a family");
         // A name cannot reach past the query.
         assert_eq!(tracker("a&b=c#d /e").as_deref(), Some("https://malpedia.caad.fkie.fraunhofer.de/library?search=a%26b%3Dc%23d+%2Fe"));
+    }
+
+    #[test]
+    fn each_field_is_asked_for_by_itself() {
+        let body = first_hit(json!({"match_all": {}}), &["cape.report.detections", "cape.report.malfamily"]);
+        assert_eq!(body["_source"]["includes"], json!(["cape.report.detections", "cape.report.malfamily"]));
     }
 
     #[test]
