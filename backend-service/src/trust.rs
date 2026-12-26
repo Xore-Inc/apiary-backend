@@ -876,9 +876,10 @@ const ADMIN_READ_ROUTES: &[&str] = &[
 ];
 
 /// Stores behind `/api/v1/store/{name}` (and `/{name}/{id}`) only an
-/// administrator may read (#3976): dead letters, problem reports and the
-/// minted canarytokens.
-const ADMIN_READ_STORES: &[&str] = &["dead-letters", "problem-reports", "canarytokens"];
+/// administrator may read (#3976): dead letters, problem reports, the
+/// minted canarytokens and the run documents (APIARY#4399: anyone else
+/// reads runs through the run routes, which check whose they are).
+const ADMIN_READ_STORES: &[&str] = &["dead-letters", "problem-reports", "canarytokens", "workbench-runs"];
 
 /// Whether a read is admin-only (#3976). `matched` is the route template,
 /// `path` the request path, read only for the store name, which axum hands
@@ -1594,6 +1595,8 @@ mod tests {
         assert!(admin_only_read(&get, store, "/api/v1/store/problem-reports"));
         assert!(admin_only_read(&get, store, "/api/v1/store/dead%2Dletters"));
         assert!(admin_only_read(&get, store, "/api/v1/store/canarytokens"));
+        assert!(admin_only_read(&get, store, "/api/v1/store/workbench-runs"));
+        assert!(admin_only_read(&get, Some("/api/v1/store/{name}/{id}"), "/api/v1/store/workbench-runs/r1"));
         assert!(admin_only_read(&get, Some("/api/v1/canarytokens/{id}/download"), "/api/v1/canarytokens/t1/download"));
         assert!(admin_only_read(&get, Some("/api/v1/canarytokens"), "/api/v1/canarytokens"));
         for open in ["/api/v1/canarytokens/types", "/api/v1/canarytokens/page"] {

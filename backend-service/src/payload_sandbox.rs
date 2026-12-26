@@ -82,13 +82,8 @@ async fn visible(
     Ok(visible)
 }
 
-async fn report(
-    state: &AppState,
-    hash: &str,
-    ids: &[String],
-    full: bool,
-    completed: bool,
-) -> anyhow::Result<Option<Value>> {
+/// The documents of one payload that belong to no run or to one of `ids`.
+fn run_filter(hash: &str, ids: &[String]) -> Vec<Value> {
     let mut filter = vec![
         json!({"bool":{"should":[{"term":{"file.hash.sha256":hash}},{"term":{"sandbox.sha256":hash}}],"minimum_should_match":1}}),
     ];
@@ -101,6 +96,33 @@ async fn report(
     ] {
         filter.push(json!({"bool":{"should":[{"bool":{"must_not":{"exists":{"field":field}}}},{"terms":{(field):allowed}}],"minimum_should_match":1}}));
     }
+    filter
+}
+
+/// Every sandbox document of one payload that the caller may see, newest
+/// first, and how many there are.
+pub(crate) async fn all(
+    state: &AppState,
+    hash: &str,
+    scope: Option<RunScope<'_>>,
+    size: usize,
+) -> anyhow::Result<(Vec<Value>, u64)> {
+    let visible = visible(state, hash, scope).await?;
+    let body = json!({"size":size,"track_total_hits":true,"query":{"bool":{"filter":run_filter(hash, &visible.ids)}},
+        "sort":[{"@timestamp":{"order":"desc","unmapped_type":"date"}},{"sandbox.job":{"order":"asc","unmapped_type":"keyword"}}]});
+    let result = state.es.search_index(&["sandbox-analysis-v1"], body).await?;
+    let docs = hits(&result)?.iter().map(|hit| hit["_source"].clone()).collect();
+    Ok((docs, result["hits"]["total"]["value"].as_u64().unwrap_or(0)))
+}
+
+async fn report(
+    state: &AppState,
+    hash: &str,
+    ids: &[String],
+    full: bool,
+    completed: bool,
+) -> anyhow::Result<Option<Value>> {
+    let mut filter = run_filter(hash, ids);
     if completed {
         filter.push(json!({"bool":{"should":[{"bool":{"must_not":{"exists":{"field":"sandbox.run_status"}}}},{"terms":{"sandbox.run_status":["completed",""]}}],"minimum_should_match":1}}));
     }
