@@ -139,6 +139,9 @@ fn discover_sources(
     };
 
     add("cowrie", logs_dir.join("cowrie").join("cowrie.json"), enrich_line);
+    // APIARY#3219: a second machine from cowrie's image. Same lines and fields, but the
+    // relay dials it on a port of its own, so it keeps its own name for the join.
+    add("cowrie-2", logs_dir.join("cowrie-2").join("cowrie.json"), enrich_line);
     add("dionaea", logs_dir.join("dionaea").join("dionaea.json"), enrich_line);
     add("dns-honeypot", logs_dir.join("dns-honeypot").join("dns-honeypot.json"), enrich_line);
     add("cisco-asa-honeypot", logs_dir.join("cisco-asa-honeypot").join("cisco-asa-honeypot.json"), enrich_line);
@@ -544,7 +547,7 @@ mod tests {
             sources.iter().map(|s| (s.name.as_str(), s)).collect();
 
         for want in [
-            "cowrie", "dionaea", "dionaea-incident", "dns-honeypot", "cisco-asa-honeypot",
+            "cowrie", "cowrie-2", "dionaea", "dionaea-incident", "dns-honeypot", "cisco-asa-honeypot",
             "conpot", "conpot-s7-1200", "conpot-kamstrup",
             "multipot", "tanner", "http-honeypot", "citrix-honeypot", "rdp-honeypot",
             "sonicwall-sma-honeypot",
@@ -552,7 +555,7 @@ mod tests {
         ] {
             assert!(by_name.contains_key(want), "no source named {want:?}");
         }
-        assert_eq!(sources.len(), 20, "no duplicates across conpot personas");
+        assert_eq!(sources.len(), 21, "no duplicates across conpot personas");
 
         // Each conpot persona reads its own subdirectory, all under the
         // same literal filename.
@@ -575,6 +578,45 @@ mod tests {
             ("galah", "galah", "event_log.json"),
         ] {
             assert_eq!(by_name[name].input, logs.join(dir).join(file), "{name} input path");
+        }
+    }
+
+    /// The second cowrie writes the same file name into its own folder and gets the same fields.
+    #[test]
+    fn the_second_cowrie_gets_the_same_fields() {
+        let logs = temp_dir("second-cowrie");
+        let sources = discover_sources(&logs, &temp_dir("out"), &temp_dir("state"), &test_health());
+        let line = br#"{"eventid":"cowrie.login.failed","username":"root","password":"x","protocol":"telnet","src_ip":"203.0.113.7","src_port":40000,"dst_port":23,"session":"0123456789ab","sensor":"cowrie","timestamp":"2026-12-26T08:00:00.000000Z"}"#;
+        let [first, second] = ["cowrie", "cowrie-2"].map(|name| {
+            let source = sources.iter().find(|s| s.name == name).unwrap();
+            assert_eq!(source.input, logs.join(name).join("cowrie.json"));
+            (source.enrich)(line, &ViaMap::new(), &ViaMap::new(), &source.name)
+        });
+        assert!(String::from_utf8_lossy(&second.0).contains(r#""canonical_user":"root""#));
+        assert_eq!(first, second);
+    }
+
+    /// Both machines, each through its own source as the worker runs it, at the same moment
+    /// and behind the same dialling port: each line names the visitor of its own machine.
+    #[test]
+    fn each_cowrie_source_names_its_own_visitor() {
+        let sources = discover_sources(&temp_dir("two"), &temp_dir("out"), &temp_dir("state"), &test_health());
+        let peer = crate::fleet::tunnel_peer_ip();
+        let mut vm = ViaMap::new();
+        for (visitor, target) in [("203.0.113.80", 19023), ("203.0.113.90", 19223)] {
+            let dial = format!(
+                r#"{{"sensor":"portbridge","event":"connect","proto":"tcp","src_ip":"{visitor}","src_port":51515,"via_port":48190,"target":"10.8.0.2:{target}","time":"2026-12-26T09:00:00Z"}}"#
+            );
+            viamap::parse_portbridge_line(dial.as_bytes(), &mut vm);
+        }
+        let line = format!(
+            r#"{{"eventid":"cowrie.session.connect","protocol":"telnet","src_ip":"{peer}","src_port":48190,"dst_port":2223,"session":"0123456789cd","sensor":"cowrie","timestamp":"2026-12-26T09:00:01Z"}}"#
+        );
+        for (name, visitor) in [("cowrie", "203.0.113.80"), ("cowrie-2", "203.0.113.90")] {
+            let source = sources.iter().find(|s| s.name == name).unwrap();
+            let (out, _) = (source.enrich)(line.as_bytes(), &vm, &ViaMap::new(), &source.name);
+            let out: serde_json::Value = serde_json::from_slice(&out).unwrap();
+            assert_eq!(out["src_ip"], visitor, "{name}");
         }
     }
 
@@ -601,7 +643,7 @@ mod tests {
 
         // Discovery does not require the files to exist -- only conpot is
         // glob-driven -- so the fixed list is always present.
-        assert_eq!(sources.len(), 17);
+        assert_eq!(sources.len(), 18);
         assert!(!sources.iter().any(|s| s.name.starts_with("conpot")));
     }
 

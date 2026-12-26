@@ -337,7 +337,7 @@ fn session_key(persona: &str, e: &Value) -> Option<String> {
         }
         return Some(format!("{port}/{}", text("session_id")?));
     }
-    if persona == "cowrie" {
+    if matches!(persona, "cowrie" | "cowrie-2") {
         text("session")
     } else if (persona == "conpot" || persona.starts_with("conpot-")) && line_transport(persona, e) != Transport::Udp {
         // #5101: never for UDP. conpot shared a UDP session between every
@@ -360,7 +360,7 @@ fn line_transport(persona: &str, e: &Value) -> Transport {
         return declared;
     }
     match persona {
-        "cowrie" | "elasticpot" | "mailoney" => Transport::Tcp,
+        "cowrie" | "cowrie-2" | "elasticpot" | "mailoney" => Transport::Tcp,
         p if p == "conpot" || p.starts_with("conpot-") => {
             let udp_kind = matches!(
                 e.get("protocol").or_else(|| e.get("data_type")).and_then(Value::as_str),
@@ -412,6 +412,8 @@ fn want_port(persona: &str, e: &Value) -> i64 {
             2223 => 19023,
             _ => 0,
         },
+        // The second machine has one published port, whatever port its line names.
+        "cowrie-2" => 19223,
         p if (p == "conpot" || p.starts_with("conpot-")) && line_transport(p, e) == Transport::Tcp => number("dst_port"),
         p if p == "conpot" || p.starts_with("conpot-") => {
             let logged = number("dst_port");
@@ -2345,6 +2347,36 @@ mod tests {
             "dst_port": 2223, "eventid": eventid, "sensor": "cowrie", "timestamp": timestamp,
         }))
         .unwrap()
+    }
+
+    /// APIARY#3219: two machines write cowrie's lines, and the relay may dial both from one
+    /// source port at the same moment. Each line gets the visitor of its own machine.
+    #[test]
+    fn two_machines_from_cowries_image_keep_their_visitors_apart() {
+        for (first, second) in [("09:00:00", "09:00:01"), ("09:00:01", "09:00:00")] {
+            let mut vm = ViaMap::new();
+            pb(&mut vm, "203.0.113.80", 48180, &format!("2026-12-26T{first}Z"), "10.8.0.2:19023", "tcp");
+            pb(&mut vm, "203.0.113.90", 48180, &format!("2026-12-26T{second}Z"), "10.8.0.2:19223", "tcp");
+            read_past(&mut vm, "2026-12-26T09:00:30Z");
+            for (name, session, want) in [("cowrie", "3219a0000001", "203.0.113.80"), ("cowrie-2", "3219a0000001", "203.0.113.90")] {
+                for (at, event) in [("2026-12-26T09:00:02Z", "cowrie.session.connect"), ("2026-12-26T09:20:00Z", "cowrie.session.closed")] {
+                    let (out, resolved) = enrich_line(&cowrie(session, 48180, at, event), &vm, &ViaMap::new(), name);
+                    assert!(resolved, "{name} {event}");
+                    assert_eq!(field(&out, "src_ip").as_deref(), Some(want), "{name} {event}, first dial at {first}");
+                }
+            }
+        }
+    }
+
+    /// Without a dial of its own the second machine stays without a visitor: never the first one's.
+    #[test]
+    fn the_second_machine_never_takes_the_first_ones_visitor() {
+        let mut vm = ViaMap::new();
+        pb(&mut vm, "203.0.113.81", 48181, "2026-12-26T09:00:00Z", "10.8.0.2:19023", "tcp");
+        read_past(&mut vm, "2026-12-26T09:00:30Z");
+        let line = cowrie("3219a0000002", 48181, "2026-12-26T09:00:01Z", "cowrie.session.connect");
+        let (out, _) = enrich_line(&line, &vm, &ViaMap::new(), "cowrie-2");
+        assert_eq!(field(&out, "src_ip").as_deref(), Some(TUNNEL_PEER_IP));
     }
 
     // ---- #4075: the wire flow key ----
