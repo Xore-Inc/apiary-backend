@@ -121,6 +121,7 @@ pub mod run_presets;
 pub mod run_purge;
 pub mod run_records;
 pub mod run_exports;
+pub mod run_family_hints;
 pub mod run_zip;
 pub mod run_viewer;
 pub mod run_viewer_network;
@@ -1392,6 +1393,7 @@ pub fn api_router() -> ContractRouter {
         // apiary-dashboard#579: one payload's analysis paths, each with its newest run.
         .routes(utoipa_axum::routes!(analysis_runs::paths))
         .routes(utoipa_axum::routes!(workbench_api::get_run))
+        .routes(utoipa_axum::routes!(run_family_hints::family_hints))
         .routes(utoipa_axum::routes!(workbench_api::child_action))
         // apiary-dashboard#607: archive and restore runs.
         .routes(utoipa_axum::routes!(workbench_api::archive_runs))
