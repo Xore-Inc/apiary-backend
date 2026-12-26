@@ -617,7 +617,7 @@ pub async fn history_json(
 }
 
 /// Our own addresses are masked wherever a download would carry them.
-fn mask_own_in(value: &mut Value) {
+pub(crate) fn mask_own_in(value: &mut Value) {
     match value {
         Value::String(text) => {
             if let std::borrow::Cow::Owned(masked) = crate::dashboard::mask_own_addresses(text) {
