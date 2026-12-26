@@ -158,6 +158,7 @@ pub fn described<K: Kind>(finding: &Finding<K>, stored: Option<HashMap<String, V
         missing.push(crate::finding::Missing { what: Part::Sessions.name().into(), why: "The events of this session are no longer stored, so its page would be empty.".into() });
     }
     let session_page = |id: &str| if reachable { page::session(id) } else { String::new() };
+    let (marked, marked_why) = crate::deciding::marked(&refs.facts, &rows);
     let all = all_events(finding, reachable);
     if all.is_empty() && finding.event_count > Some(rows.len() as u64) && !missing.iter().any(|missing| missing.what == Part::Events.name()) {
         missing.push(crate::finding::Missing { what: Part::Events.name().into(), why: "Not all of the events are named here, and no page lists them alone.".into() });
@@ -170,7 +171,7 @@ pub fn described<K: Kind>(finding: &Finding<K>, stored: Option<HashMap<String, V
         "severity": finding.severity,
         "severity_from": finding.severity_from,
         "href": link_for_reader(&finding.link),
-        "events": {"count": finding.event_count, "count_of": finding.event_count_of, "more": finding.event_count.is_some_and(|count| count > rows.len() as u64), "rows": rows, "href": all},
+        "events": {"count": finding.event_count, "count_of": finding.event_count_of, "more": finding.event_count.is_some_and(|count| count > rows.len() as u64), "rows": rows, "href": all, "marked": marked, "marked_why": marked_why},
         "counts": finding.list_counts(),
         "sensors": refs.sensors.iter().map(|name| json!({"name": name, "href": page::sensor(name)})).collect::<Vec<_>>(),
         "sessions": refs.sessions.iter().map(|id| json!({"id": id, "href": session_page(id)})).collect::<Vec<_>>(),
