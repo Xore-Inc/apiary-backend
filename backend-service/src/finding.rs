@@ -156,6 +156,7 @@ pub enum RecordKind {
     Session,
     Event,
     Source,
+    Sensor,
 }
 
 impl RecordKind {
@@ -170,6 +171,7 @@ impl RecordKind {
         RecordKind::Session,
         RecordKind::Event,
         RecordKind::Source,
+        RecordKind::Sensor,
     ];
 
     pub fn of_name(name: &str) -> Option<RecordKind> {
@@ -190,6 +192,7 @@ impl Kind for RecordKind {
             RecordKind::Session => "session",
             RecordKind::Event => "event",
             RecordKind::Source => "source",
+            RecordKind::Sensor => "sensor",
         }
     }
     fn label(self) -> &'static str {
@@ -204,6 +207,7 @@ impl Kind for RecordKind {
             RecordKind::Session => "Session",
             RecordKind::Event => "Event",
             RecordKind::Source => "Source address",
+            RecordKind::Sensor => "Sensor",
         }
     }
     fn severity(self) -> &'static str {
@@ -219,6 +223,8 @@ impl Kind for RecordKind {
             }
             RecordKind::Campaign => &[Part::Networks, Part::Events, Part::Sensors, Part::Sources, Part::Facts],
             RecordKind::Attacker | RecordKind::Session | RecordKind::Source => &[Part::Events, Part::Sensors, Part::Sources, Part::Facts],
+            // Its own page lists its events: this is the way back only.
+            RecordKind::Sensor => &[Part::Sensors],
             RecordKind::File => &[Part::Files, Part::Events, Part::Sensors, Part::Sources],
             RecordKind::Event => &[Part::Events, Part::Sensors, Part::Sessions, Part::Sources],
         }

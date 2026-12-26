@@ -47,7 +47,7 @@ fn strings(value: &Value) -> Vec<&str> {
     summary = "What one finding rests on, and every finding that names one event, session, address or file.",
     description = "The fields of GET /api/v1/alerts/{key} (without those of an alert's state), plus `id` and `found_by: {alerts, detections, analyses, anomalies, agent_campaigns, campaigns, attackers}`. Each part of `found_by` that applies to the kind is `{count, more, rows: [{id, title, severity, at, href, through}]}`, newest first, at most 20 rows; `more` says that there are more than `count`, and `through` how a row is related when it does not name the record itself: `through its session`, `through one of its sessions`, `through its file`, `through its network flow` or `through its network`. A session id that stands for several sessions says so in `title` and `reason`, and each entry of `sessions` then also has `sensor`, `ip`, `first`, `last` and `events`. `severity` is empty where a record has none. A part that could not be read is left out and named in `missing`.",
     params(
-        ("kind" = inline(String), Path, description = "llm-analysis, ml-anomaly, detection, agent-campaign, campaign, attacker, file, session, event or source. An alert has its own route."),
+        ("kind" = inline(String), Path, description = "llm-analysis, ml-anomaly, detection, agent-campaign, campaign, attacker, file, session, event, source or sensor. An alert has its own route."),
         ("id" = inline(String), Path, description = "The record's id: the analysis id, a campaign's network, a file's SHA-256, an address and so on. Percent-encoded."),
         ("tz" = inline(Option<String>), Query, description = "The IANA time zone the browser reports, used when the caller's time-zone preference is `browser`."),
     ),
@@ -65,18 +65,7 @@ pub async fn trail(
     Path((kind, id)): Path<(String, String)>,
     Query(zone): Query<Zone>,
 ) -> Result<Json<Value>, Failed> {
-    let Some(kind) = RecordKind::of_name(&kind) else { return Err((StatusCode::NOT_FOUND, "no such kind".into())) };
-    let id = id.trim();
-    // The stores write checksums in lower case.
-    let id = if kind == RecordKind::File { id.to_ascii_lowercase() } else { id.to_string() };
-    let fits = match kind {
-        RecordKind::Source => id.parse::<std::net::IpAddr>().is_ok(),
-        RecordKind::File => is_sha256(&id) || (id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())),
-        _ => !id.is_empty() && id.len() <= 512,
-    };
-    if !fits {
-        return Err((StatusCode::BAD_REQUEST, "the id cannot be one of this kind".into()));
-    }
+    let (kind, id) = asked_for(&kind, &id)?;
     let (record, names) = forward(&state, kind, &id).await.map_err(bad_gateway)?;
     let Some(record) = record else { return Err((StatusCode::NOT_FOUND, "no such record".into())) };
     let subject = verified.as_ref().map(|Extension(actor)| actor.subject.as_str());
@@ -98,6 +87,74 @@ pub async fn trail(
         missing.append(&mut unread);
     }
     Ok(Json(body))
+}
+
+/// The kind and id of an address, or why it cannot be one.
+fn asked_for(kind: &str, id: &str) -> Result<(RecordKind, String), Failed> {
+    let Some(kind) = RecordKind::of_name(kind) else { return Err((StatusCode::NOT_FOUND, "no such kind".into())) };
+    let id = id.trim();
+    // The stores write checksums in lower case.
+    let id = if kind == RecordKind::File { id.to_ascii_lowercase() } else { id.to_string() };
+    let fits = match kind {
+        RecordKind::Source => id.parse::<std::net::IpAddr>().is_ok(),
+        RecordKind::File => is_sha256(&id) || (id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())),
+        RecordKind::Sensor => !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
+        _ => !id.is_empty() && id.len() <= 512,
+    };
+    if !fits {
+        return Err((StatusCode::BAD_REQUEST, "the id cannot be one of this kind".into()));
+    }
+    Ok((kind, id))
+}
+
+/// How many rows one page of a part holds.
+const PAGE: u64 = 50;
+
+#[derive(serde::Deserialize, Default)]
+pub struct Older {
+    pub after: Option<String>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/trail/{kind}/{id}/{part}",
+    summary = "Every finding of one part of `found_by`, a page at a time.",
+    description = "`{count, more, rows, next}`: the rows as in `found_by` of GET /api/v1/trail/{kind}/{id}, newest first, 50 a page. `next` is the cursor of the older rows, or null when there are none; send it as `after`.",
+    params(
+        ("kind" = inline(String), Path, description = "As for the trail."),
+        ("id" = inline(String), Path, description = "As for the trail."),
+        ("part" = inline(String), Path, description = "A key of `found_by`, such as alerts."),
+        ("after" = inline(Option<String>), Query, description = "The `next` cursor of the page before. A cursor older than two minutes is answered 410."),
+    ),
+    responses(
+        (status = 200, description = "Success.", body = inline(serde_json::Value), content_type = "application/json"),
+        (status = 400, description = "The id cannot be one of this kind, or the cursor is not one of this list.", body = String, content_type = "text/plain"),
+        (status = 404, description = "No such kind, record or part.", body = String, content_type = "text/plain"),
+        (status = 410, description = "The cursor's snapshot has expired; start the list again.", body = String, content_type = "text/plain"),
+        (status = 502, description = "Elasticsearch (or a sibling it proxies) refused or failed the query.", body = String, content_type = "text/plain"),
+    ),
+    security(("serviceToken" = [])),
+)]
+pub async fn older(State(state): State<AppState>, Path((kind, id, part)): Path<(String, String, String)>, Query(older): Query<Older>) -> Result<Json<Value>, Failed> {
+    let (kind, id) = asked_for(&kind, &id)?;
+    let after = older.after.as_deref().filter(|cursor| !cursor.is_empty());
+    if let Some(cursor) = after {
+        crate::store_window::check_cursor_shape(cursor).map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    }
+    let (record, names) = forward(&state, kind, &id).await.map_err(bad_gateway)?;
+    if record.is_none() {
+        return Err((StatusCode::NOT_FOUND, "no such record".into()));
+    }
+    let Some(search) = searches(kind, &names).into_iter().find(|search| search.part == part) else {
+        return Err((StatusCode::NOT_FOUND, "no such part for this kind".into()));
+    };
+    let page = state.es.search_cursor(&[search.index], found_body(&search), PAGE, after).await.map_err(crate::stores::store_error)?;
+    Ok(Json(json!({
+        "count": page.total,
+        "more": page.total >= 10_000,
+        "rows": rows(&page.hits, search.row),
+        "next": page.next,
+    })))
 }
 
 /// What a record is known by in the other stores.
@@ -269,6 +326,13 @@ async fn forward(state: &AppState, kind: RecordKind, id: &str) -> anyhow::Result
         RecordKind::Source => {
             let answer = events_of(state, id).await?;
             (Some(source(id, &answer)), own)
+        }
+        RecordKind::Sensor => {
+            let record = Finding::new(kind, id)
+                .says(format!("The sensor {id}"), "The findings that name this sensor.")
+                .link(page::sensor(id))
+                .sensor(id);
+            (Some(record), own)
         }
     })
 }
@@ -684,18 +748,42 @@ fn searches(kind: RecordKind, known: &Names) -> Vec<Search> {
                 attackers(exact("ips", names)),
             ]
         }
+        // The events of an agent activity name no sensor.
+        RecordKind::Sensor => vec![
+            alerts(field("Refs.sensors")),
+            detections(exact("event.sensor", names)),
+            analyses(exact("sensor", names)),
+            anomalies(exact("sensor", names)),
+            campaigns(exact("sensors", names)),
+            attackers(exact("sensors", names)),
+        ],
     }
+}
+
+/// The search of one part, newest first.
+fn found_body(search: &Search) -> Value {
+    json!({
+        "size": ROWS, "timeout": "5s", "track_total_hits": 10_000, "query": search.query,
+        "sort": [{search.time: {"order": "desc", "unmapped_type": "date"}}],
+        "_source": {"excludes": ["Refs", "events", "evidence", "excerpt", "detection"]},
+    })
+}
+
+fn rows(hits: &[Value], row: fn(&str, &Value) -> Value) -> Vec<Value> {
+    hits.iter()
+        .map(|hit| {
+            let mut answer = row(text(&hit["_id"]), &hit["_source"]);
+            answer["through"] = json!(through(hit));
+            answer
+        })
+        .collect()
 }
 
 /// The findings that name the record, and a reason for each part that could
 /// not be read.
 async fn back(state: &AppState, kind: RecordKind, names: &Names) -> (Value, Vec<Value>) {
     let answers = join_all(searches(kind, names).into_iter().map(|search| async move {
-        let body = json!({
-            "size": ROWS, "timeout": "5s", "track_total_hits": 10_000, "query": search.query,
-            "sort": [{search.time: {"order": "desc", "unmapped_type": "date"}}],
-            "_source": {"excludes": ["Refs", "events", "evidence", "excerpt", "detection"]},
-        });
+        let body = found_body(&search);
         (search.part, search.row, state.es.search_index(&[search.index], body).await)
     }))
     .await;
@@ -707,11 +795,7 @@ async fn back(state: &AppState, kind: RecordKind, names: &Names) -> (Value, Vec<
                 found[part] = json!({
                     "count": answer["hits"]["total"]["value"].as_u64().unwrap_or(0),
                     "more": answer["hits"]["total"]["relation"] == json!("gte"),
-                    "rows": hits.iter().map(|hit| {
-                        let mut row = row(text(&hit["_id"]), &hit["_source"]);
-                        row["through"] = json!(through(hit));
-                        row
-                    }).collect::<Vec<_>>(),
+                    "rows": rows(&hits, row),
                 });
             }
             other => {

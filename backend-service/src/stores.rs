@@ -165,7 +165,7 @@ fn bad_request(message: String) -> (StatusCode, String) {
 /// A store read's failure: an expired cursor is the caller's to restart (410),
 /// a cursor from another list is the caller's mistake (400), anything else is
 /// Elasticsearch's (502).
-fn store_error(error: anyhow::Error) -> (StatusCode, String) {
+pub(crate) fn store_error(error: anyhow::Error) -> (StatusCode, String) {
     let text = error.to_string();
     if text == crate::store_window::CURSOR_EXPIRED {
         return (StatusCode::GONE, text);
