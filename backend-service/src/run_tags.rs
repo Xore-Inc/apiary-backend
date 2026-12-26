@@ -1,7 +1,8 @@
 //! Tags on a workbench run (APIARY#4399). Everyone who may read the run sees
 //! them; only a verified administrator adds or removes one. Every change, and
 //! every refused one, is in the audit log with the account. A removed tag stays
-//! on the run document with who removed it and when, and is not in any answer.
+//! on the run document with who removed it and when. Run answers never carry
+//! that history, and only an administrator is told who added a tag.
 
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -90,10 +91,14 @@ pub fn remove(log: &mut [RunTag], id: &str, actor: &str, now: &str) -> Result<bo
 }
 
 fn answer(log: &[RunTag], verified: Option<&VerifiedActor>) -> Value {
+    let can_edit = admin(verified).is_some();
     let tags: Vec<Value> = live(log)
-        .map(|tag| json!({"id": tag.id, "label": tag.label, "added_by": tag.added_by, "added_at": tag.added_at}))
+        .map(|tag| {
+            let added_by = if can_edit { tag.added_by.as_str() } else { "" };
+            json!({"id": tag.id, "label": tag.label, "added_by": added_by, "added_at": tag.added_at})
+        })
         .collect();
-    json!({"tags": tags, "can_edit": admin(verified).is_some(), "max_label": MAX_LABEL_CHARS})
+    json!({"tags": tags, "can_edit": can_edit, "max_label": MAX_LABEL_CHARS})
 }
 
 fn admin(verified: Option<&VerifiedActor>) -> Option<&VerifiedActor> {
@@ -189,7 +194,7 @@ async fn change(state: &AppState, headers: &HeaderMap, verified: Option<&Verifie
         ("X-Actor-Username" = inline(String), Header, description = "Operator identity the BFF forwards."),
     ),
     responses(
-        (status = 200, description = "Success: `{tags: [{id, label, added_by, added_at}], can_edit, max_label}`.", body = inline(serde_json::Value), content_type = "application/json"),
+        (status = 200, description = "Success: `{tags: [{id, label, added_by, added_at}], can_edit, max_label}`; `added_by` is empty for anyone but an administrator.", body = inline(serde_json::Value), content_type = "application/json"),
         (status = 401, description = "No actor identity.", body = inline(serde_json::Value), content_type = "application/json"),
         (status = 404, description = "No such run in the caller's scope.", body = inline(serde_json::Value), content_type = "application/json"),
         (status = 502, description = "Elasticsearch refused or failed the read.", body = inline(serde_json::Value), content_type = "application/json"),
@@ -325,6 +330,10 @@ mod tests {
         assert_eq!(answer(&[], None)["can_edit"], false);
         assert_eq!(answer(&[], Some(&actor(Role::Viewer)))["can_edit"], false);
         assert_eq!(answer(&[], Some(&actor(Role::Admin)))["can_edit"], true);
+        let mut log = Vec::new();
+        assert_eq!(tag(&mut log, "a", "phishing"), Ok(true));
+        assert_eq!(answer(&log, Some(&actor(Role::Viewer)))["tags"][0]["added_by"], "");
+        assert_eq!(answer(&log, Some(&actor(Role::Admin)))["tags"][0]["added_by"], "admin");
     }
 
     /// The handler refuses on its own, also where the trust layer only observes.

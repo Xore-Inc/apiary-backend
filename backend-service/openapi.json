@@ -19908,7 +19908,7 @@
                 "schema": {}
               }
             },
-            "description": "Success: `{tags: [{id, label, added_by, added_at}], can_edit, max_label}`."
+            "description": "Success: `{tags: [{id, label, added_by, added_at}], can_edit, max_label}`; `added_by` is empty for anyone but an administrator."
           },
           "401": {
             "content": {

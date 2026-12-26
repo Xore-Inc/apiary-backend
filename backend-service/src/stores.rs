@@ -1085,7 +1085,8 @@ pub(crate) fn store_config(name: &str) -> Option<StoreConfig> {
         // comes with /api/v1/cape/{sha} (summarized) and .../raw.
         "cape" => ("cape-analysis-v1", "@timestamp", "date", &["cape.report"]),
         "github-analysis" => ("github-analysis-v1", "@timestamp", "date", &[]),
-        "workbench-runs" => ("dashboard-workbench-runs-v1", "created_at", "date", &[]),
+        // APIARY#4399: the tags' history is served by `run_tags`, live ones only.
+        "workbench-runs" => ("dashboard-workbench-runs-v1", "created_at", "date", &["tag_log"]),
         "generated-reports" => ("dashboard-generated-reports-v1", "created_at", "date", &["pdf_base64"]),
         "report-definitions" => ("dashboard-reports-definitions-v1", "updated", "date", &[]),
         "intelligence" => ("dashboard-intelligence-archive-v1", "generated", "date", &[]),
