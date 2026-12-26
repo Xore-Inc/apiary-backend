@@ -163,6 +163,7 @@ pub mod secrets_boundary;
 pub mod service_identity;
 pub mod services_control;
 pub mod session;
+pub mod session_class;
 pub mod session_scope;
 pub mod overview_page;
 pub mod page_compose;

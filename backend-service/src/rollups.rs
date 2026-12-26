@@ -45,6 +45,7 @@ use crate::AppState;
 
 pub const OVERVIEW_INDEX: &str = "overview-rollup-v1";
 pub(crate) mod geo;
+pub mod session_classes;
 #[cfg(test)]
 mod cadence_tests;
 pub const ATTACK_INDEX: &str = "attack-rollup-v1";
@@ -258,7 +259,9 @@ pub async fn netflow_hours(
 
 pub async fn attack_hours(state: &AppState, hours: usize) -> anyhow::Result<Vec<Value>> {
     let since = bucket_key(hour_floor(Utc::now()) - Duration::hours(hours as i64 - 1));
-    docs_since(state, ATTACK_INDEX, &since, None, TECH_TERMS_CAP + 500 * 3).await
+    // The technique docs only: the session classes live in the same index.
+    let tech = json!({"term": {"kind.keyword": "tech"}});
+    docs_since(state, ATTACK_INDEX, &since, Some(tech), TECH_TERMS_CAP + 500 * 3).await
 }
 
 // -----------------------------------------------------------------------
@@ -603,6 +606,9 @@ pub(crate) async fn run_cycle(state: &AppState, interval: Span) {
         }
         if let Err(error) = write_attack_bucket(state, *hour).await {
             tracing::warn!(%error, bucket = %bucket_key(*hour), "attack rollup write failed");
+        }
+        if let Err(error) = session_classes::write_bucket(state, *hour).await {
+            tracing::warn!(%error, bucket = %bucket_key(*hour), "session class rollup write failed");
         }
     }
 
