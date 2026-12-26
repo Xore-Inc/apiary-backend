@@ -562,6 +562,29 @@ pub(crate) async fn stream_files(child: &WorkbenchChild) -> Result<Vec<(String, 
     .map_err(|err| err.to_string())?
 }
 
+/// The file one child of a run kept under `kind`, where this backend holds it.
+pub(crate) async fn run_file(
+    run: &WorkbenchRun,
+    analyzer_id: &str,
+    kind: &str,
+) -> Result<(std::path::PathBuf, String), (StatusCode, Json<Value>)> {
+    let child = live_child(run, analyzer_id).ok_or_else(|| error(StatusCode::NOT_FOUND, "no such sandbox child"))?;
+    let child = &replay_child(run, child).await;
+    let not_kept = || {
+        let (state, reason) = missing_reason(child, kind);
+        (StatusCode::NOT_FOUND, Json(json!({"error": reason, "state": state})))
+    };
+    let (root, names) = artifact_candidates(child, kind).ok_or_else(not_kept)?;
+    let HostFs::Local = host_fs::host() else {
+        return Err(error(StatusCode::NOT_IMPLEMENTED, "captures are streamed only where the export directories are local"));
+    };
+    let dirs = host_fs::Dirs::from_env();
+    if !holds(&dirs, root) {
+        return Err(error(StatusCode::MISDIRECTED_REQUEST, RUN_FILES_ELSEWHERE));
+    }
+    names.iter().find_map(|name| artifact_path(&dirs, root, name).map(|p| (p, name.clone()))).ok_or_else(not_kept)
+}
+
 #[utoipa::path(
     get,
     path = "/api/v1/workbench/runs/{id}/artifacts/{analyzer_id}/{kind}",
@@ -597,21 +620,7 @@ pub async fn artifact(
         .await
         .map_err(|err| error(StatusCode::BAD_GATEWAY, err.to_string()))?
         .ok_or_else(|| error(StatusCode::NOT_FOUND, "workbench record not found"))?;
-    let child = live_child(&run, &analyzer_id).ok_or_else(|| error(StatusCode::NOT_FOUND, "no such sandbox child"))?;
-    let child = &replay_child(&run, child).await;
-    let not_kept = || {
-        let (state, reason) = missing_reason(child, &kind);
-        (StatusCode::NOT_FOUND, Json(json!({"error": reason, "state": state})))
-    };
-    let (root, names) = artifact_candidates(child, &kind).ok_or_else(not_kept)?;
-    let HostFs::Local = host_fs::host() else {
-        return Err(error(StatusCode::NOT_IMPLEMENTED, "captures are streamed only where the export directories are local"));
-    };
-    let dirs = host_fs::Dirs::from_env();
-    if !holds(&dirs, root) {
-        return Err(error(StatusCode::MISDIRECTED_REQUEST, RUN_FILES_ELSEWHERE));
-    }
-    let (path, name) = names.iter().find_map(|name| artifact_path(&dirs, root, name).map(|p| (p, name.clone()))).ok_or_else(not_kept)?;
+    let (path, name) = run_file(&run, &analyzer_id, &kind).await?;
     // The caller's Range (the web-page analysis reads one body out of the bodies file).
     let mut inner = axum::http::Request::new(Body::empty());
     if let Some(range) = headers.get(header::RANGE) {

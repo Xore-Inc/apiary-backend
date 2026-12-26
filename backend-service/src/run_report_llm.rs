@@ -49,10 +49,10 @@ const MAX_CHARS: usize = 4000;
 const MAX_DEPTH: usize = 10;
 
 /// What one task runs on: its job type, model and VRAM estimate.
-struct Task {
+pub(crate) struct Task {
     job_type: &'static str,
-    model: String,
-    vram_mib: i64,
+    pub(crate) model: String,
+    pub(crate) vram_mib: i64,
 }
 
 fn env_or(name: &str, default: &str) -> String {
@@ -63,7 +63,7 @@ fn env_mib(name: &str, default: i64) -> i64 {
     std::env::var(name).ok().and_then(|v| v.trim().parse::<i64>().ok()).filter(|v| *v > 0).unwrap_or(default)
 }
 
-fn task(name: &str) -> Option<Task> {
+pub(crate) fn task(name: &str) -> Option<Task> {
     match name {
         "summary" => Some(Task {
             job_type: SUMMARY_JOB_TYPE,
@@ -103,7 +103,7 @@ pub fn job_id(job_type: &str, kind: &str, id: &str) -> String {
 
 /// Cuts lists and strings so a document of any size becomes a bounded one,
 /// saying inline how much was left out.
-fn trim(value: &Value, depth: usize) -> Value {
+pub(crate) fn trim(value: &Value, depth: usize) -> Value {
     match value {
         Value::Object(map) if depth >= MAX_DEPTH => Value::String(format!("({} fields nested too deep)", map.len())),
         Value::Object(map) => Value::Object(map.iter().map(|(k, v)| (k.clone(), trim(v, depth + 1))).collect()),
@@ -224,7 +224,7 @@ pub fn cape_evidence(cape: &Value) -> Value {
 
 /// The job as the report shows it: everything but the payload (the evidence
 /// the report already shows itself).
-fn view(source: &Value) -> Value {
+pub(crate) fn view(source: &Value) -> Value {
     let mut out = source.clone();
     if let Some(map) = out.as_object_mut() {
         map.remove("payload");
@@ -270,7 +270,7 @@ pub(crate) async fn stored_outputs(state: &AppState, kind: &str, id: &str) -> an
     Ok((text, rules))
 }
 
-async fn job_view(state: &AppState, job_type: &str, kind: &str, id: &str) -> Result<Value, (StatusCode, String)> {
+pub(crate) async fn job_view(state: &AppState, job_type: &str, kind: &str, id: &str) -> Result<Value, (StatusCode, String)> {
     let Some(source) = state.es.get_doc(QUEUE_INDEX, &job_id(job_type, kind, id)).await.map_err(bad_gateway)? else {
         return Ok(Value::Null);
     };
