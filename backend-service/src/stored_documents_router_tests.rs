@@ -649,6 +649,7 @@ async fn a_finding_tells_a_viewer_no_more_than_its_event_does() {
             Session => "s-login",
             Event => "firing",
             Source => "192.0.2.7",
+            Sensor => "cowrie",
         };
         addresses.push(format!("/api/v1/trail/{}/{id}", crate::finding::Kind::name(*kind)));
     }
@@ -667,6 +668,12 @@ async fn a_finding_tells_a_viewer_no_more_than_its_event_does() {
     let (_, seen) = walk.get("viewer", "/api/v1/trail/event/firing").await;
     let seen: Value = serde_json::from_str(&seen).unwrap();
     assert_eq!((&seen["events"]["rows"][0]["id"], &seen["reason"]), (&json!("firing"), &json!(crate::credential_view::FIRING_TEXT)));
+    // The paged rows of a part say no more than the trail itself.
+    for address in ["/api/v1/trail/event/firing/alerts", "/api/v1/trail/source/192.0.2.7/alerts"] {
+        let (status, seen) = walk.get("viewer", address).await;
+        assert_eq!(status, StatusCode::OK, "{address}: {seen}");
+        assert_eq!(names_a_token(&seen), None, "{address}: {seen}");
+    }
 }
 
 /// A finding quotes other records: the text of an analysis, the line of an
