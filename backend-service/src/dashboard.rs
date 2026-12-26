@@ -19,6 +19,7 @@
 //! knows still gets everything it did before.
 
 use std::collections::HashSet;
+use std::net::IpAddr;
 
 use axum::{
     extract::{Query, State},
@@ -28,6 +29,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::threat_intel::{mask128, mask32, parse_cidr};
 use crate::{es::logins_filter, rollups::geo, AppState};
 
 #[derive(Deserialize)]
@@ -462,6 +464,76 @@ pub(crate) fn self_addresses() -> Vec<String> {
 
 static CONFIGURED_SELF_ADDRESSES: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
+/// Whether `ip` is one of [`self_addresses`], however either side spells it:
+/// entries may be addresses or `address/bits` prefixes, and an IPv4-mapped
+/// IPv6 form counts as the IPv4 address it carries (APIARY#3478).
+pub(crate) fn is_self_address(ip: &str) -> bool {
+    listed(&self_addresses(), ip)
+}
+
+pub(crate) fn listed(entries: &[String], ip: &str) -> bool {
+    let Ok(address) = ip.trim().parse::<IpAddr>() else { return false };
+    let address = address.to_canonical();
+    entries.iter().any(|entry| {
+        let Some((network, bits)) = parse_entry(entry) else { return false };
+        match (network, address) {
+            (IpAddr::V4(net), IpAddr::V4(ip)) => u32::from(net) == u32::from(ip) & mask32(bits),
+            (IpAddr::V6(net), IpAddr::V6(ip)) => u128::from(net) == u128::from(ip) & mask128(bits),
+            _ => false,
+        }
+    })
+}
+
+fn parse_entry(entry: &str) -> Option<(IpAddr, u8)> {
+    if entry.contains('/') {
+        return parse_cidr(entry);
+    }
+    let address = entry.parse::<IpAddr>().ok()?.to_canonical();
+    Some((address, if address.is_ipv4() { 32 } else { 128 }))
+}
+
+const OWN_ADDRESS_MASK: &str = "[own address]";
+
+/// `text` with every configured public address of ours replaced, for what
+/// leaves the service as a download. Private addresses stay: the tunnel peer
+/// is part of how an event reads and names nobody outside.
+pub(crate) fn mask_own_addresses(text: &str) -> std::borrow::Cow<'_, str> {
+    let entries = self_addresses();
+    let public = |token: &str| {
+        listed(&entries, token)
+            && !matches!(token.parse::<IpAddr>().map(|ip| ip.to_canonical()), Ok(IpAddr::V4(v4)) if v4.is_private() || v4.is_loopback())
+    };
+    let part_of_address = |c: char| c.is_ascii_hexdigit() || c == '.' || c == ':';
+    let mut out = String::new();
+    let mut copied = 0;
+    let mut start = None;
+    for (at, c) in text.char_indices().chain(std::iter::once((text.len(), ' '))) {
+        match (part_of_address(c), start) {
+            (true, None) => start = Some(at),
+            (false, Some(from)) => {
+                start = None;
+                let token = text[from..at].trim_end_matches(['.', ':']);
+                // `203.0.113.7:443`: the address is what precedes the port.
+                let host = match token.split_once(':') {
+                    Some((host, port)) if !port.contains(':') && host.contains('.') => host,
+                    _ => token,
+                };
+                if public(host) {
+                    out.push_str(&text[copied..from]);
+                    out.push_str(OWN_ADDRESS_MASK);
+                    copied = from + host.len();
+                }
+            }
+            _ => {}
+        }
+    }
+    if copied == 0 {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    out.push_str(&text[copied..]);
+    std::borrow::Cow::Owned(out)
+}
+
 #[cfg(test)]
 thread_local! {
     static TEST_SELF_IPS: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
@@ -514,7 +586,21 @@ pub fn self_addresses_from_env(
 /// Called once by `main`, before either listener or any worker loop starts.
 /// A second call keeps the first value.
 pub fn install_self_addresses(raw: String) {
+    report_self_addresses(&raw);
     let _ = CONFIGURED_SELF_ADDRESSES.set(raw);
+}
+
+/// A missing or unreadable setting is said out loud at boot: without it only the
+/// tunnel address is kept out of views and exports. Counts only, no addresses.
+fn report_self_addresses(raw: &str) {
+    let entries: Vec<&str> =
+        raw.split(|c: char| c == ',' || c.is_whitespace()).filter(|value| !value.is_empty()).collect();
+    let unusable = entries.iter().filter(|entry| parse_entry(entry).is_none()).count();
+    if entries.is_empty() {
+        tracing::warn!("HONEYPOT_SELF_IPS is not set: only the tunnel address counts as our own");
+    } else if unusable > 0 {
+        tracing::warn!(unusable, "HONEYPOT_SELF_IPS has entries that are neither an address nor a prefix");
+    }
 }
 
 /// Entries are separated by commas or whitespace, so a secret file can hold
@@ -1068,6 +1154,32 @@ mod tests {
     /// the process environment, so no other test can observe these values.
     /// (Before, this test wrote `HONEYPOT_SELF_IPS` with `set_var`, and any
     /// test that built two request bodies could straddle a write.)
+    #[test]
+    fn an_own_address_is_known_in_every_spelling_and_by_prefix() {
+        let own = self_addresses_from("203.0.113.7, 2001:DB8:0:0::7 198.51.100.0/28", "192.0.2.7");
+        for ip in ["203.0.113.7", "::ffff:203.0.113.7", "2001:db8::7", "198.51.100.14", "192.0.2.7"] {
+            assert!(listed(&own, ip), "{ip}");
+        }
+        for ip in ["203.0.113.8", "198.51.100.16", "2001:db8::8", "not an address", ""] {
+            assert!(!listed(&own, ip), "{ip}");
+        }
+    }
+
+    #[test]
+    fn a_download_names_no_public_address_of_ours() {
+        let _own = override_self_ips("203.0.113.7,2001:db8::7");
+        for (text, want) in [
+            ("203.0.113.7", "[own address]"),
+            ("New connection: 203.0.113.7:5555 (x)", "New connection: [own address]:5555 (x)"),
+            ("from 2001:db8::7.", "from [own address]."),
+            ("wget http://203.0.113.7/x", "wget http://[own address]/x"),
+            ("203.0.113.70 and 10.8.0.2", "203.0.113.70 and 10.8.0.2"),
+            ("2026-12-24T07:00:00Z deadbeef", "2026-12-24T07:00:00Z deadbeef"),
+        ] {
+            assert_eq!(mask_own_addresses(text), want);
+        }
+    }
+
     #[test]
     fn self_addresses_reads_config_and_always_keeps_the_tunnel() {
         // Unset: the exclusion this handler has always had, and nothing else.
