@@ -535,3 +535,21 @@ async fn enforce_logs_what_strict_would_refuse_without_the_token() {
     assert!(log.lines().any(|l| l.contains(&id3) && l.contains("[E-IDENTITY] refused: bearer-only")), "no refusal line under strict");
     assert!(!log.contains(BFF) && !log.contains(generic.as_str()) && !log.contains(generic.rsplit('.').next().unwrap()), "a token reached the log");
 }
+
+/// APIARY#4399: tags on a run are written by administrators only, under the
+/// served router.
+#[tokio::test]
+async fn run_tags_are_written_by_administrators_only() {
+    let user = Signer::generate();
+    let app = crate::router(state(trust_at(&user, IdentityMode::Strict, &[], API_AUD)));
+    for (method, uri) in [("POST", "/api/v1/workbench/runs/run_4399/tags"), ("DELETE", "/api/v1/workbench/runs/run_4399/tags/ab")] {
+        for (role, admin) in [("viewer", false), ("admin", true)] {
+            let assertion = user.mint_for(API_AUD, role, method, uri, now());
+            let headers = [("x-service-token", BFF), ("x-actor-username", "someone"), ("x-actor-assertion", assertion.as_str())];
+            let (status, body) = call_json(app.clone(), method, uri, &headers, serde_json::json!({"label": "x"})).await;
+            assert_eq!(let_in(status), admin, "{method} as {role}: {status} {body}");
+        }
+        let (status, _) = call_json(app.clone(), method, uri, &[("x-service-token", BFF)], serde_json::json!({"label": "x"})).await;
+        assert!(!let_in(status), "{method} on the bare token: {status}");
+    }
+}

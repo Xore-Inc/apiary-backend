@@ -128,6 +128,8 @@ fn job_type(job_type: &str) -> Option<(&'static str, JobResult)> {
         "sandbox-report-summary" => ("Run report summary", JobResult::Page { label: "Run report", href: run_report_href }),
         "sandbox-report-sigma" => ("Run report Sigma rules", JobResult::Page { label: "Run report", href: run_report_href }),
         "vault-rag" => ("Vault question", JobResult::None("The answer is on the job itself")),
+        // request_explain.rs (#4399): the text is read in the run it came from.
+        "sandbox-request-explain" => ("Request explanation", JobResult::None("The text is in the run's request details")),
         // llm_rules.py (#4245 phase 3): the rule and its three checks land on the job.
         "rules-yara" => ("YARA rule", JobResult::None("The rule and its checks are on the job itself")),
         "llm-bench" => {
