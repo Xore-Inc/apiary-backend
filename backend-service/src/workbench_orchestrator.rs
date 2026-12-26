@@ -1997,6 +1997,12 @@ pub async fn sweep_expired_runs(state: &AppState, now: chrono::DateTime<chrono::
                 tracing::warn!(run = %run.id, %error, "workbench-retention: purge state not recorded");
             }
             tracing::info!(run = %run.id, artifacts = artifacts.len(), dry_run, "workbench-retention: purge requested");
+            // APIARY#4399: the explanations quote the run's traffic.
+            if !dry_run {
+                if let Err(error) = state.es.delete_by_query("gpu-job-queue", crate::request_explain::jobs_of(&run.id)).await {
+                    tracing::warn!(run = %run.id, %error, "workbench-retention: the run's explanations were not removed");
+                }
+            }
             continue;
         }
         if state_name != "requested" {
