@@ -139,6 +139,11 @@ fn discover_sources(
     };
 
     add("cowrie", logs_dir.join("cowrie").join("cowrie.json"), enrich_line);
+    // APIARY#3219: a second machine from cowrie's image. Its lines are cowrie's, so they are
+    // read as cowrie's: the enrichment picks its fields by this name.
+    add("cowrie-2", logs_dir.join("cowrie-2").join("cowrie.json"), |line, vm, tftp_vm, _| {
+        enrich_line(line, vm, tftp_vm, "cowrie")
+    });
     add("dionaea", logs_dir.join("dionaea").join("dionaea.json"), enrich_line);
     add("dns-honeypot", logs_dir.join("dns-honeypot").join("dns-honeypot.json"), enrich_line);
     add("cisco-asa-honeypot", logs_dir.join("cisco-asa-honeypot").join("cisco-asa-honeypot.json"), enrich_line);
@@ -544,7 +549,7 @@ mod tests {
             sources.iter().map(|s| (s.name.as_str(), s)).collect();
 
         for want in [
-            "cowrie", "dionaea", "dionaea-incident", "dns-honeypot", "cisco-asa-honeypot",
+            "cowrie", "cowrie-2", "dionaea", "dionaea-incident", "dns-honeypot", "cisco-asa-honeypot",
             "conpot", "conpot-s7-1200", "conpot-kamstrup",
             "multipot", "tanner", "http-honeypot", "citrix-honeypot", "rdp-honeypot",
             "sonicwall-sma-honeypot",
@@ -552,7 +557,7 @@ mod tests {
         ] {
             assert!(by_name.contains_key(want), "no source named {want:?}");
         }
-        assert_eq!(sources.len(), 20, "no duplicates across conpot personas");
+        assert_eq!(sources.len(), 21, "no duplicates across conpot personas");
 
         // Each conpot persona reads its own subdirectory, all under the
         // same literal filename.
@@ -578,6 +583,21 @@ mod tests {
         }
     }
 
+    /// The second cowrie writes the same file name into its own folder and gets the same fields.
+    #[test]
+    fn the_second_cowrie_is_read_as_cowrie() {
+        let logs = temp_dir("second-cowrie");
+        let sources = discover_sources(&logs, &temp_dir("out"), &temp_dir("state"), &test_health());
+        let line = br#"{"eventid":"cowrie.login.failed","username":"root","password":"x","protocol":"telnet","src_ip":"203.0.113.7","src_port":40000,"dst_port":23,"session":"0123456789ab","sensor":"cowrie","timestamp":"2026-12-26T08:00:00.000000Z"}"#;
+        let [first, second] = ["cowrie", "cowrie-2"].map(|name| {
+            let source = sources.iter().find(|s| s.name == name).unwrap();
+            assert_eq!(source.input, logs.join(name).join("cowrie.json"));
+            (source.enrich)(line, &ViaMap::new(), &ViaMap::new(), &source.name)
+        });
+        assert!(String::from_utf8_lossy(&second.0).contains(r#""canonical_user":"root""#));
+        assert_eq!(first, second);
+    }
+
     #[test]
     fn a_lookalike_directory_name_is_not_mistaken_for_a_conpot_persona() {
         let logs = temp_dir("lookalike-logs");
@@ -601,7 +621,7 @@ mod tests {
 
         // Discovery does not require the files to exist -- only conpot is
         // glob-driven -- so the fixed list is always present.
-        assert_eq!(sources.len(), 17);
+        assert_eq!(sources.len(), 18);
         assert!(!sources.iter().any(|s| s.name.starts_with("conpot")));
     }
 
