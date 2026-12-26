@@ -32,7 +32,7 @@ fn session_events() -> Value {
 }
 
 fn names(all: &[&str]) -> FileNames {
-    FileNames { all: all.iter().map(|name| name.to_string()).collect(), known: all.len() > 1 }
+    FileNames { all: all.iter().map(|name| name.to_string()).collect(), known: all.len() > 1, only_zeek: false }
 }
 
 /// Dionaea's deliveries: an address, and no session.
@@ -312,4 +312,16 @@ fn spans_are_short() {
     for (seconds, says) in [(50, "50 s"), (240, "4 min"), (8580, "2 h 23 min"), (7200, "2 h"), (90_000, "1 d 1 h"), (172_800, "2 d")] {
         assert_eq!(span(seconds), says);
     }
+}
+
+#[test]
+fn a_file_only_zeek_saw_says_why_nothing_names_it() {
+    let none = json!({"hits": {"total": {"value": 0}}});
+    let why = |only_zeek| {
+        let names = FileNames { only_zeek, known: true, ..names(&[SHA]) };
+        let finding = with_delivery(yara(&json!({"sha256": SHA, "matches": ["Rule_A"]})), &names, &none);
+        finding.refs.missing.iter().find(|missing| missing.what == "events").map(|missing| missing.why.clone()).unwrap_or_default()
+    };
+    assert!(why(true).starts_with("Zeek took this file from the network traffic."), "{}", why(true));
+    assert!(why(false).starts_with("No stored event names this file."), "{}", why(false));
 }
