@@ -90,6 +90,7 @@ pub mod host_gateway;
 pub mod isolate;
 pub mod honeyfs_implant;
 pub mod investigate;
+pub mod ipp;
 pub mod ip_block;
 pub mod ip_enrichment;
 pub mod kill_chain;
