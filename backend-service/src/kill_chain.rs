@@ -158,6 +158,11 @@ pub struct AttckCell {
     pub tactic_idx: usize,
     pub technique_idx: usize,
     pub count: u64,
+    /// #3478: how many of them came from sessions that only read the system;
+    /// null while no hour of the window has been counted.
+    pub lower_confidence: Option<u64>,
+    /// The same in words; empty when there is nothing to say.
+    pub note: String,
 }
 
 #[derive(Serialize)]
@@ -165,6 +170,25 @@ pub struct AttckGrid {
     pub tactics: Vec<&'static str>,
     pub techniques: Vec<String>,
     pub cells: Vec<AttckCell>,
+    /// What the lower-confidence numbers cover.
+    pub note: String,
+}
+
+fn cell_note(lower_confidence: Option<u64>) -> String {
+    match lower_confidence {
+        Some(count) if count > 0 => format!("{count} of them from reconnaissance-only sessions (lower confidence)."),
+        _ => String::new(),
+    }
+}
+
+fn lower_confidence_note(counted: Option<usize>, hours: usize) -> String {
+    match counted {
+        None => "The share from reconnaissance-only sessions has not been counted for this window.".into(),
+        Some(counted) if counted < hours => format!(
+            "The share from reconnaissance-only shell sessions is counted for {counted} of the {hours} hours shown."
+        ),
+        Some(_) => "Lower confidence marks records of shell sessions that only read the system.".into(),
+    }
 }
 
 /// #2046: per-technique counts folded from the rollup's hourly `tech`
@@ -220,18 +244,29 @@ pub async fn attck_coverage(
         .filter_map(|(id, count)| tactic_for(&id).map(|tactic| (id, count, tactic_index(tactic))))
         .collect();
     rows.sort_by(|a, b| a.2.cmp(&b.2).then(a.0.cmp(&b.0)));
+    // #3478: a share that is not known is shown as not known, never as zero.
+    let classes = crate::rollups::session_classes::window_totals(&state, hours)
+        .await
+        .ok()
+        .filter(|totals| totals.counted_hours > 0);
     let mut grid = AttckGrid {
         tactics: TACTICS.to_vec(),
         techniques: Vec::new(),
         cells: Vec::new(),
+        note: lower_confidence_note(classes.as_ref().map(|totals| totals.counted_hours), hours),
     };
     for (id, count, tactic_idx) in rows {
         grid.techniques
             .push(format!("{} {}", id, technique_name(&id)));
+        let lower_confidence = classes
+            .as_ref()
+            .map(|totals| totals.lower_confidence.get(&id).copied().unwrap_or(0).min(count));
         grid.cells.push(AttckCell {
             tactic_idx,
             technique_idx: grid.techniques.len() - 1,
             count,
+            lower_confidence,
+            note: cell_note(lower_confidence),
         });
     }
     Ok(Json(grid))
@@ -435,6 +470,9 @@ pub struct CoverageCell {
     pub technique: String,
     pub name: String,
     pub events: u64,
+    /// #3478: of them, from sessions that only read; null when not counted.
+    pub lower_confidence: Option<u64>,
+    pub note: String,
 }
 
 /// A sankey link between two of the page's nodes, by position.
@@ -464,6 +502,11 @@ pub struct TimelineSpan {
 pub struct KillChainPage {
     pub tactics: Vec<&'static str>,
     pub coverage: Vec<CoverageCell>,
+    /// What the lower-confidence numbers of the cells cover.
+    pub coverage_note: String,
+    /// #3478: shell sessions that only read, against the rest; null when the
+    /// counts cannot be read.
+    pub session_classes: Option<crate::rollups::session_classes::SessionClasses>,
     pub flow: Flow,
     pub timeline: Vec<TimelineSpan>,
 }
@@ -482,6 +525,8 @@ fn coverage_cells(grid: &AttckGrid) -> Vec<CoverageCell> {
                 technique: technique.to_string(),
                 name: name.to_string(),
                 events: cell.count,
+                lower_confidence: cell.lower_confidence,
+                note: cell.note.clone(),
             })
         })
         .collect()
@@ -551,12 +596,31 @@ pub async fn page(
         campaign_timeline(State(state.clone())),
     )?;
     let Json(grid) = grid;
+    let hours = hours_of(&window).map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    let session_classes = crate::rollups::session_classes::summary(&state, hours).await;
     Ok(Json(KillChainPage {
         coverage: coverage_cells(&grid),
+        coverage_note: grid.note.clone(),
+        session_classes,
         tactics: grid.tactics,
         flow: flow_of(sankey.0),
         timeline: timeline_spans(timeline.0),
     }))
+}
+
+#[cfg(test)]
+mod lower_confidence_tests {
+    use super::*;
+
+    #[test]
+    fn a_share_that_was_not_counted_is_said_and_not_shown_as_zero() {
+        assert_eq!(cell_note(None), "");
+        assert_eq!(cell_note(Some(0)), "");
+        assert!(cell_note(Some(4)).starts_with("4 of them"));
+        assert!(lower_confidence_note(None, 24).contains("not been counted"));
+        assert!(lower_confidence_note(Some(3), 24).contains("3 of the 24 hours"));
+        assert!(!lower_confidence_note(Some(24), 24).contains("hours"));
+    }
 }
 
 #[cfg(test)]
@@ -566,20 +630,21 @@ mod page_tests {
     #[test]
     fn a_cell_splits_its_technique_and_drops_when_out_of_range() {
         let grid = AttckGrid {
+            note: String::new(),
             tactics: vec!["Execution", "Persistence"],
             techniques: vec!["T1059.004 Unix Shell".into(), "T1098 Account Manipulation".into()],
             cells: vec![
-                AttckCell { tactic_idx: 0, technique_idx: 0, count: 7 },
-                AttckCell { tactic_idx: 1, technique_idx: 1, count: 2 },
-                AttckCell { tactic_idx: 5, technique_idx: 0, count: 1 },
-                AttckCell { tactic_idx: 0, technique_idx: 9, count: 1 },
+                AttckCell { tactic_idx: 0, technique_idx: 0, count: 7, lower_confidence: Some(3), note: "3 of them".into() },
+                AttckCell { tactic_idx: 1, technique_idx: 1, count: 2, lower_confidence: None, note: String::new() },
+                AttckCell { tactic_idx: 5, technique_idx: 0, count: 1, lower_confidence: None, note: String::new() },
+                AttckCell { tactic_idx: 0, technique_idx: 9, count: 1, lower_confidence: None, note: String::new() },
             ],
         };
         assert_eq!(
             coverage_cells(&grid),
             vec![
-                CoverageCell { tactic: "Execution", technique: "T1059.004".into(), name: "Unix Shell".into(), events: 7 },
-                CoverageCell { tactic: "Persistence", technique: "T1098".into(), name: "Account Manipulation".into(), events: 2 },
+                CoverageCell { tactic: "Execution", technique: "T1059.004".into(), name: "Unix Shell".into(), events: 7, lower_confidence: Some(3), note: "3 of them".into() },
+                CoverageCell { tactic: "Persistence", technique: "T1098".into(), name: "Account Manipulation".into(), events: 2, lower_confidence: None, note: String::new() },
             ]
         );
     }
