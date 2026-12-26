@@ -91,6 +91,9 @@ pub async fn set_block(
     if body.ip.parse::<IpAddr>().is_err() {
         return Err((StatusCode::BAD_REQUEST, "invalid IP address".into()));
     }
+    if body.blocked && crate::dashboard::is_self_address(&body.ip) {
+        return Err((StatusCode::BAD_REQUEST, "this is one of our own addresses".into()));
+    }
     let now = chrono::Utc::now();
     let expires_at = expiry_for(body.blocked, body.expires_days, now)?;
     let record = json!({
@@ -187,7 +190,7 @@ fn export_body(result: &Value, own: &[String]) -> Result<String, &'static str> {
         .iter()
         .filter(|hit| active(&hit["_source"]))
         .filter_map(|hit| hit["_source"]["IP"].as_str())
-        .filter(|ip| !own.iter().any(|address| address == ip))
+        .filter(|ip| !crate::dashboard::listed(own, ip))
         .collect();
     ips.sort_unstable();
     let mut body = format!("# apiary manual blackhole: {} active\n", ips.len());

@@ -48,7 +48,7 @@ impl IntelPrefix {
     }
 }
 
-fn mask32(bits: u8) -> u32 {
+pub(crate) fn mask32(bits: u8) -> u32 {
     if bits == 0 {
         0
     } else {
@@ -56,7 +56,7 @@ fn mask32(bits: u8) -> u32 {
     }
 }
 
-fn mask128(bits: u8) -> u128 {
+pub(crate) fn mask128(bits: u8) -> u128 {
     if bits == 0 {
         0
     } else {
@@ -77,7 +77,7 @@ fn category_rank(label: &str) -> u8 {
     }
 }
 
-fn parse_cidr(text: &str) -> Option<(IpAddr, u8)> {
+pub(crate) fn parse_cidr(text: &str) -> Option<(IpAddr, u8)> {
     let (addr, bits) = text.trim().split_once('/')?;
     let addr: IpAddr = addr.parse().ok()?;
     let bits: u8 = bits.parse().ok()?;
