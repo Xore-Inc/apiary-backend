@@ -724,7 +724,7 @@ pub fn page_token(record: &Value) -> Value {
 pub fn page_trigger(row: &Value) -> Value {
     let honeypot = &row["record"]["honeypot"];
     let first = |keys: &[&str]| keys.iter().map(|key| text(honeypot, key)).find(|value| !value.is_empty());
-    let mut out = json!({
+    json!({
         "id": text(row, "id"),
         "tokenId": text(honeypot, "token"),
         "memo": first(&["memo"]).unwrap_or_else(|| text(row, "detail")),
@@ -733,12 +733,7 @@ pub fn page_trigger(row: &Value) -> Value {
         "srcIp": text(row, "src_ip"),
         "userAgent": text(&honeypot["src_data"], "useragent"),
         "location": text(row, "country"),
-    });
-    let manage = text(honeypot, "manage_url");
-    if !manage.is_empty() {
-        out["manageUrl"] = json!(manage);
-    }
-    out
+    })
 }
 
 #[utoipa::path(
@@ -838,12 +833,12 @@ mod page_tests {
         assert_eq!(page["memo"], "dns lookup");
         assert_eq!(page["type"], "DNS");
         assert_eq!(page["tokenId"], "");
-        assert!(page.get("manageUrl").is_none());
-        let mut managed = row.clone();
-        managed["record"]["honeypot"]["manage_url"] = json!("https://canary.example.test/manage");
-        managed["record"]["honeypot"]["token_type"] = json!("aws_keys");
-        assert_eq!(page_trigger(&managed)["type"], "aws_keys");
-        assert_eq!(page_trigger(&managed)["manageUrl"], "https://canary.example.test/manage");
+        let mut older = row.clone();
+        older["record"]["honeypot"]["manage_url"] = json!("https://canary.example.test/manage");
+        older["record"]["honeypot"]["token_type"] = json!("aws_keys");
+        assert_eq!(page_trigger(&older)["type"], "aws_keys");
+        // A link an older record still carries is not passed on.
+        assert!(page_trigger(&older).get("manageUrl").is_none());
     }
 
     #[test]
