@@ -12,6 +12,9 @@
 //! * One approval starts runs once. The record is claimed by compare-and-swap,
 //!   and the same approval sent again answers what was started the first time.
 //! * No member is chosen by default and at most `MAX_SELECTED` at a time.
+//! * Approving stores files like an upload does, so creating, approving and
+//!   declining take what an upload takes: a verified administrator, and the
+//!   account's upload rate limit for the two that unpack.
 //! * The record holds names, hashes and ids: no file contents, no passwords
 //!   (encrypted members cannot be chosen).
 //!
@@ -19,10 +22,12 @@
 //! record stays "starting" until it expires; runs already queued are listed in
 //! the Workbench, and a new selection can be made.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::Path as FsPath;
+use std::time::Instant;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
@@ -33,7 +38,9 @@ use sha2::{Digest, Sha256};
 use crate::archive_zip;
 use crate::es::{Es, WriteError};
 use crate::payload_kind::PayloadClassification;
+use crate::payload_upload::{require_admin, take_rate};
 use crate::run_options::RunPrivacy;
+use crate::trust::VerifiedActor;
 use crate::workbench_api::require_actor;
 use crate::workbench_domain::{self, WorkbenchSelection};
 use crate::AppState;
@@ -53,6 +60,18 @@ type Refusal = (StatusCode, Json<Value>);
 
 fn refuse(status: StatusCode, message: impl Into<String>) -> Refusal {
     (status, Json(json!({"error": message.into()})))
+}
+
+/// The administrator behind a write, verified as for an upload.
+fn writer(headers: &HeaderMap, verified: &Option<Extension<VerifiedActor>>) -> Result<String, Refusal> {
+    require_admin(headers, verified.as_ref().map(|Extension(v)| v))
+}
+
+/// A write that unpacks counts against the account's uploads.
+fn counted(actor: &str) -> Result<(), Refusal> {
+    take_rate(actor, Instant::now())
+        .then_some(())
+        .ok_or_else(|| refuse(StatusCode::TOO_MANY_REQUESTS, "too many uploads and listings; try again later"))
 }
 
 fn storage(error: impl std::fmt::Display) -> Refusal {
@@ -126,7 +145,9 @@ fn digest(bytes: &[u8]) -> String {
 
 fn shown_name(raw: &[u8]) -> (String, bool) {
     let name = String::from_utf8_lossy(raw);
-    let mut chars = name.chars().map(|c| if c.is_control() { '\u{fffd}' } else { c });
+    // Control characters, and the invisible ones that reorder or hide text.
+    let hidden = |c: char| c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}');
+    let mut chars = name.chars().map(|c| if hidden(c) { '\u{fffd}' } else { c });
     let shown: String = chars.by_ref().take(NAME_CHARS).collect();
     (shown, chars.next().is_some())
 }
@@ -153,6 +174,7 @@ fn listing(
     let directory = archive_zip::read(data, MAX_LISTED)?;
     let revision = revision(parent, &directory, max_member);
     let mut unpacked = 0;
+    let mut by_kind: HashMap<String, Vec<Analyzer>> = HashMap::new();
     let members = directory
         .entries
         .iter()
@@ -184,7 +206,10 @@ fn listing(
                     member.sha256 = Some(digest(&bytes));
                     match crate::payload_kind::classify_capture(head, bytes.len() as u64, || Ok(&bytes)) {
                         Ok(classification) => {
-                            member.analyzers = analyzers(&classification);
+                            member.analyzers = by_kind
+                                .entry(format!("{classification:?}"))
+                                .or_insert_with(|| analyzers(&classification))
+                                .clone();
                             member.kind = Some(classification.label);
                             member.selectable = true;
                         }
@@ -477,16 +502,24 @@ pub struct CreateBody {
         (status = 409, description = "The stored file does not match its hash.", body = inline(serde_json::Value), content_type = "application/json"),
         (status = 415, description = "The body is not `application/json`.", body = String, content_type = "text/plain"),
         (status = 422, description = "Not an archive that can be listed.", body = inline(serde_json::Value), content_type = "application/json"),
+        (status = 403, description = "Not a verified administrator.", body = inline(serde_json::Value), content_type = "application/json"),
+        (status = 429, description = "Upload rate limit reached.", body = inline(serde_json::Value), content_type = "application/json"),
         (status = 502, description = "Elasticsearch refused or failed.", body = inline(serde_json::Value), content_type = "application/json"),
     ),
     security(("serviceToken" = [])),
 )]
-pub async fn create(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<CreateBody>) -> Result<Json<Value>, Refusal> {
-    let actor = require_actor(&headers)?;
+pub async fn create(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    verified: Option<Extension<VerifiedActor>>,
+    Json(body): Json<CreateBody>,
+) -> Result<Json<Value>, Refusal> {
+    let actor = writer(&headers, &verified)?;
     let parent = body.sha256.trim().to_ascii_lowercase();
     if !crate::payload_paths::is_valid_hash(&parent) || parent.len() != 64 {
         return Err(refuse(StatusCode::BAD_REQUEST, "sha256 takes a SHA-256"));
     }
+    counted(&actor)?;
     let (_, listed) = read_archive(parent.clone()).await?;
     let now = Utc::now();
     let record = Selection {
@@ -602,6 +635,8 @@ pub async fn read(
         (status = 415, description = "The body is not `application/json`.", body = String, content_type = "text/plain"),
         (status = 422, description = "The body or the archive is not readable.", body = String, content_type = "text/plain"),
         (status = 500, description = "A member could not be stored.", body = inline(serde_json::Value), content_type = "application/json"),
+        (status = 403, description = "Not a verified administrator.", body = inline(serde_json::Value), content_type = "application/json"),
+        (status = 429, description = "Upload rate limit reached.", body = inline(serde_json::Value), content_type = "application/json"),
         (status = 502, description = "Elasticsearch refused or failed.", body = inline(serde_json::Value), content_type = "application/json"),
     ),
     security(("serviceToken" = [])),
@@ -609,10 +644,12 @@ pub async fn read(
 pub async fn approve(
     State(state): State<AppState>,
     headers: HeaderMap,
+    verified: Option<Extension<VerifiedActor>>,
     Path(id): Path<String>,
     Json(body): Json<ApproveBody>,
 ) -> Result<Json<Value>, Refusal> {
-    let actor = require_actor(&headers)?;
+    let actor = writer(&headers, &verified)?;
+    counted(&actor)?;
     let dir = crate::upload_store::dir_from_env(crate::upload_store::UPLOAD_DIR_ENV, crate::upload_store::DEFAULT_UPLOAD_DIR);
     let queue = |sha256: String, analyzers: Vec<WorkbenchSelection>, privacy: RunPrivacy| {
         let (state, actor) = (state.clone(), actor.clone());
@@ -678,12 +715,18 @@ async fn queue_member(
         (status = 404, description = "No such selection of this account.", body = inline(serde_json::Value), content_type = "application/json"),
         (status = 409, description = "Already started.", body = inline(serde_json::Value), content_type = "application/json"),
         (status = 410, description = "The selection expired.", body = inline(serde_json::Value), content_type = "application/json"),
+        (status = 403, description = "Not a verified administrator.", body = inline(serde_json::Value), content_type = "application/json"),
         (status = 502, description = "Elasticsearch refused or failed.", body = inline(serde_json::Value), content_type = "application/json"),
     ),
     security(("serviceToken" = [])),
 )]
-pub async fn decline(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> Result<Json<Value>, Refusal> {
-    let actor = require_actor(&headers)?;
+pub async fn decline(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    verified: Option<Extension<VerifiedActor>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, Refusal> {
+    let actor = writer(&headers, &verified)?;
     decline_selection(&state.es, &id, &actor, Utc::now()).await?;
     Ok(Json(json!({"id": id, "state": "declined"})))
 }
@@ -816,6 +859,53 @@ mod tests {
         };
         let answer = approve_selection(es, id, actor, request, Utc::now(), &dir, read, queue).await;
         answer.map(|(record, reused, _)| (record, reused)).map_err(|refusal| refusal.0)
+    }
+
+    /// Every route through the served router, as a verified viewer and as an
+    /// administrator. Elasticsearch is a closed port, so an administrator's
+    /// request is let in and fails later.
+    #[tokio::test]
+    async fn a_viewer_reaches_none_of_the_routes() {
+        use crate::trust::{testkit::Signer, AssertionMode, Rotating, Trust};
+        use tower::ServiceExt;
+        let signer = Signer::generate();
+        let mut state = crate::caller_limits_router_tests::state("http://127.0.0.1:9");
+        state.trust = Arc::new(Trust {
+            bff: Some(Rotating::new("bff-token-for-archives".into())),
+            mode: AssertionMode::Enforce,
+            keys: Some(Rotating::new(signer.public())),
+            dev: None,
+            callers: Vec::new(),
+            identity: crate::service_identity::Identity::default(),
+        });
+        let base = "/api/v1/workbench/archive-selections";
+        for (method, path, body) in [
+            ("GET", base.to_string(), ""),
+            ("POST", base.to_string(), r#"{"sha256":""}"#),
+            ("GET", format!("{base}/s1"), ""),
+            ("POST", format!("{base}/s1/approve"), r#"{"revision":"r","members":[]}"#),
+            ("POST", format!("{base}/s1/decline"), ""),
+        ] {
+            for (role, refused) in [("viewer", true), ("admin", false)] {
+                let assertion = signer.mint(role, method, &path, Utc::now().timestamp());
+                let request = axum::http::Request::builder()
+                    .method(method)
+                    .uri(&path)
+                    .header("x-service-token", "bff-token-for-archives")
+                    .header("x-actor-assertion", assertion)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(body))
+                    .unwrap();
+                let status = crate::router(state.clone()).oneshot(request).await.unwrap().status();
+                assert_eq!(status == StatusCode::FORBIDDEN, refused, "{role} {method} {path}: {status}");
+                assert_ne!(status, StatusCode::UNAUTHORIZED, "{role} {method} {path}");
+            }
+        }
+    }
+
+    #[test]
+    fn hidden_characters_of_a_name_are_shown_as_such() {
+        assert_eq!(shown_name("gpj\u{202e}exe\n.txt".as_bytes()).0, "gpj\u{fffd}exe\u{fffd}.txt");
     }
 
     #[test]

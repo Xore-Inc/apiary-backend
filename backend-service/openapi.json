@@ -18403,6 +18403,14 @@
             },
             "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Not a verified administrator."
+          },
           "404": {
             "content": {
               "application/json": {
@@ -18436,6 +18444,14 @@
               }
             },
             "description": "Not an archive that can be listed."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Upload rate limit reached."
           },
           "502": {
             "content": {
@@ -18627,6 +18643,14 @@
             },
             "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Not a verified administrator."
+          },
           "404": {
             "content": {
               "application/json": {
@@ -18670,6 +18694,14 @@
               }
             },
             "description": "The body or the archive is not readable."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Upload rate limit reached."
           },
           "500": {
             "content": {
@@ -18747,6 +18779,14 @@
               }
             },
             "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Not a verified administrator."
           },
           "404": {
             "content": {
