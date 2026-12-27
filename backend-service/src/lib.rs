@@ -124,6 +124,7 @@ pub mod run_report_llm;
 pub mod run_presets;
 pub mod run_purge;
 pub mod run_records;
+pub mod run_related;
 pub mod run_exports;
 pub mod run_family_hints;
 pub mod run_zip;
@@ -1439,6 +1440,8 @@ pub fn api_router() -> ContractRouter {
         .routes(utoipa_axum::routes!(run_again::run_again))
         // #4182: what a sandbox analyzer of a run recorded, for the run view.
         .routes(utoipa_axum::routes!(run_records::records))
+        // APIARY#4704: other samples' runs that share exact evidence.
+        .routes(utoipa_axum::routes!(run_related::related))
         .routes(utoipa_axum::routes!(run_tags::list, run_tags::create))
         .routes(utoipa_axum::routes!(run_tags::delete))
         // apiary-dashboard#612: the sandbox run viewer's shell and Results menu.

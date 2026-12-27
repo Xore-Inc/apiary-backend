@@ -845,6 +845,8 @@ const ADMIN_READ_ROUTES: &[&str] = &[
     "/api/v1/artifacts/{kind}/{key}/{filename}",
     // A sandbox run's guest output, written files and downloads (#4182).
     "/api/v1/workbench/runs/{id}/records/{analyzer_id}",
+    // What a run shares with other samples' runs: files, mutexes, URLs (APIARY#4704).
+    "/api/v1/workbench/runs/{id}/related",
     // APIARY#4399: a model's words on a captured request.
     "/api/v1/workbench/runs/{id}/explanations/{analyzer_id}",
     // A run's whole data as one zip, with the sample (APIARY#4560).
