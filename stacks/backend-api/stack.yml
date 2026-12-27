@@ -133,6 +133,9 @@ services:
       PAYLOAD_DIRS: /dionaea-lib/binaries,/cowrie-downloads
       SCRIPT_PAYLOAD_DIR: /state/script-payloads
       FILEBEAT_URL: http://filebeat:5066
+      # APIARY#4477: the alertmanager stack on the `alerts` network. Sending
+      # stays off until it is switched on in the dashboard.
+      ALERTMANAGER_URL: http://alertmanager:9093
       DASHBOARD_LOG_FILE: /logs/dashboard-backend/app.jsonl
       TZ: Europe/Berlin
     secrets:
@@ -160,6 +163,7 @@ services:
       ollama: {}
       metrics: {}
       egress: {}
+      alerts: {}
     healthcheck:
       test: [CMD, curl, -sf, "http://127.0.0.1:8081/livez"]
       interval: 15s
@@ -341,6 +345,16 @@ networks:
     ipam:
       config:
         - subnet: 10.200.70.0/24
+    driver_opts:
+      com.docker.network.driver.mtu: "1310"
+  alerts:
+    # Only the API, the worker and the optional alertmanager stack, which
+    # joins it by name (APIARY#4477).
+    driver: overlay
+    internal: true
+    ipam:
+      config:
+        - subnet: 10.200.77.0/24
     driver_opts:
       com.docker.network.driver.mtu: "1310"
   es:

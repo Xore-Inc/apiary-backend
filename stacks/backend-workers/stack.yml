@@ -97,6 +97,8 @@ services:
       # Empty on the homeserver: the notifier logs instead of posting.
       ALERT_WEBHOOK_URL: ""
       ALERT_COOLDOWN: 6h
+      # APIARY#4477, see backend-api.
+      ALERTMANAGER_URL: http://alertmanager:9093
       ALERT_CAMPAIGN_SCORE: "80"
       ALERT_INGEST_FLOOR_PERCENT: "10"
       ALERT_INGEST_MIN_BASELINE: "1000"
@@ -190,6 +192,7 @@ services:
     networks:
       es: {}
       metrics: {}
+      alerts: {}
     # Root with DAC_READ_SEARCH only: reads root-owned result directories,
     # no write capability (as in Compose).
     user: "0:0"
@@ -515,6 +518,10 @@ volumes:
     name: services-adapter-socket
 
 networks:
+  alerts:
+    # backend-api's, so backend-api deploys first (APIARY#4477).
+    external: true
+    name: backend-api_alerts
   es:
     # The D2 overlay (#3582), created by hand once, not by any stack.
     external: true

@@ -488,7 +488,7 @@ fn tag_for(path: &str) -> &'static str {
     let head = rest.trim_start_matches('/');
     match head.split('/').next().unwrap_or(head) {
         "healthz" | "metrics" | "sources" | "filter-values" | "source-health" | "settings"
-        | "reporter-stats" | "ml-health" | "gpu-queue" | "overview" | "webhook-delivery" | "shell" => "platform",
+        | "reporter-stats" | "ml-health" | "gpu-queue" | "overview" | "webhook-delivery" | "alert-delivery" | "shell" => "platform",
         "events" | "live" | "event" => "events",
         "mail" | "sessions" | "search" | "topology" | "attackers-graph" | "attack-vectors"
         | "cred-reuse" | "connections" | "investigate" | "sensors" | "trail" => "investigate",

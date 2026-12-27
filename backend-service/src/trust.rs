@@ -864,6 +864,8 @@ const ADMIN_READ_ROUTES: &[&str] = &[
     "/api/v1/workbench/runs/{id}/viewer/{analyzer_id}/pages",
     "/api/v1/workbench/runs/{id}/viewer/{analyzer_id}/behaviours",
     "/api/v1/config/history",
+    // Who gets the alert mail, and the alert silences (APIARY#4477).
+    "/api/v1/alert-delivery",
     // Every job of the shared GPU queue with its result (summaries of
     // payloads, answers from the notes). The workbench table reads `/page`,
     // which carries no result.

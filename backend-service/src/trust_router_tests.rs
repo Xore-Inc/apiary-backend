@@ -1321,3 +1321,33 @@ async fn a_search_text_runs_over_what_the_role_is_shown() {
         assert!(!admin.contains("shown_values."), "{route}");
     }
 }
+
+/// APIARY#4477: `mine` is the asserted admin's, not anyone's. Needs a real
+/// Elasticsearch: `E2E_ES_URL=... cargo test e2e_alert_delivery -- --ignored`.
+#[tokio::test]
+#[ignore]
+async fn e2e_alert_delivery_mine_follows_the_asserted_account() {
+    let es = Arc::new(es::Es::connect(&std::env::var("E2E_ES_URL").unwrap()).unwrap());
+    let signer = Signer::generate();
+    let state = AppState {
+        es: es.clone(),
+        trust: Arc::new(trust(&signer, AssertionMode::Enforce)),
+        audit: Arc::new(audit::AuditLogger::new(audit_path("alert-delivery"))),
+        config_history: Arc::new(config_history::ConfigHistory::new(audit_path("alert-delivery-history"))),
+        observability: Arc::new(obs::Obs::new(String::new())),
+    };
+    let b = Bound { app: crate::router(state), signer, audit: audit_path("alert-delivery-read"), upstream: Upstream::start().await };
+    es.index_doc("dashboard-alertmanager-v1", "settings", serde_json::json!({"enabled": false, "recipients": []})).await.unwrap();
+    let uri = "/api/v1/alert-delivery";
+    let (status, body) = b
+        .send(Some("admin"), "PUT", &format!("{uri}/recipient?actor_subject=x&actor_username=x"), Some(serde_json::json!({"address": "a@example.test", "send": true})))
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, body) = b.send(Some("admin"), "GET", uri, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("\"mine\":true"), "{body}");
+    es.index_doc("dashboard-alertmanager-v1", "settings", serde_json::json!({"enabled": false, "recipients": [{"address": "a@example.test", "subject": "someone-else"}]})).await.unwrap();
+    let (_, body) = b.send(Some("admin"), "GET", uri, None).await;
+    assert!(body.contains("\"mine\":false"), "{body}");
+    assert_eq!(b.send(Some("viewer"), "GET", uri, None).await.0, StatusCode::FORBIDDEN);
+}

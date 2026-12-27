@@ -110,6 +110,9 @@ struct IngestIndex {
 struct IngestFeed {
     /// Alert key suffix, and how the feed is named in the message.
     name: &'static str,
+    /// How it is named to Alertmanager and in mail (APIARY#4477): fixed, and
+    /// saying nothing about what feeds it.
+    code: &'static str,
     indices: &'static [IngestIndex],
 }
 
@@ -120,14 +123,17 @@ const fn minutes(n: u64) -> Duration {
 const INGEST_FEEDS: &[IngestFeed] = &[
     IngestFeed {
         name: "sensor",
+        code: "F1",
         indices: &[IngestIndex { pattern: "honeypot-v2-*", stale_after: minutes(90) }],
     },
     IngestFeed {
         name: "dionaea",
+        code: "F2",
         indices: &[IngestIndex { pattern: "dionaea-incidents-v1-*", stale_after: minutes(90) }],
     },
     IngestFeed {
         name: "portbridge",
+        code: "F3",
         indices: &[IngestIndex { pattern: "portbridge-v2-*", stale_after: minutes(90) }],
     },
     // #1742's sensors. Thresholds picked from measured behaviour rather than
@@ -136,22 +142,27 @@ const INGEST_FEEDS: &[IngestFeed] = &[
     // minutes is the same 4-to-5x headroom the feeds above already run with.
     IngestFeed {
         name: "zeek",
+        code: "F4",
         indices: &[IngestIndex { pattern: "zeek-v1-conn-*", stale_after: minutes(90) }],
     },
     IngestFeed {
         name: "zeek-proxy",
+        code: "F5",
         indices: &[IngestIndex { pattern: "zeek-proxy-v1-conn-*", stale_after: minutes(90) }],
     },
     IngestFeed {
         name: "huginn",
+        code: "F6",
         indices: &[IngestIndex { pattern: "huginn-v1-*", stale_after: minutes(90) }],
     },
     IngestFeed {
         name: "traefik",
+        code: "F7",
         indices: &[IngestIndex { pattern: "traefik-v1-*", stale_after: minutes(90) }],
     },
     IngestFeed {
         name: "extracted-files",
+        code: "F8",
         // Longer, because this one is bursty by nature: it only produces when
         // a file actually crosses the wire. Measured 20/h with a 10-minute
         // worst gap, but a quiet night is a normal state here in a way it is
@@ -190,6 +201,7 @@ const INGEST_FEEDS: &[IngestFeed] = &[
     // data" rather than alarming on it) and out of scope here; left as-is.
     IngestFeed {
         name: "suricata",
+        code: "F9",
         indices: &[
             IngestIndex { pattern: "suricata-v2-alert-*", stale_after: minutes(90) },
             IngestIndex { pattern: "suricata-v2-http-*", stale_after: minutes(90) },
@@ -210,6 +222,7 @@ const INGEST_FEEDS: &[IngestFeed] = &[
     // multi-day freeze is impossible to miss.
     IngestFeed {
         name: "attackers",
+        code: "F10",
         indices: &[IngestIndex { pattern: "attackers-v1", stale_after: minutes(240) }],
     },
 ];
@@ -335,6 +348,21 @@ fn env_or(name: &str, default: &str) -> String {
     std::env::var(name).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| default.to_string())
 }
 
+/// Whether a finding is due another message. The time since the last one is
+/// compared signed: one that lies in the future (the clock was corrected)
+/// counts as just sent (apiary-backend#108).
+fn notify_due(
+    last: Option<chrono::DateTime<chrono::FixedOffset>>,
+    acknowledged: bool,
+    now: chrono::DateTime<chrono::Utc>,
+    pause: Duration,
+) -> bool {
+    !acknowledged
+        && last.is_none_or(|at| {
+            (now - at.with_timezone(&chrono::Utc)).num_seconds() >= pause.as_secs() as i64
+        })
+}
+
 /// Parse "6h"/"30m"/"90s" (the ALERT_COOLDOWN contract).
 fn parse_duration(text: &str) -> Duration {
     let text = text.trim();
@@ -353,6 +381,7 @@ pub fn spawn_enabled(state: AppState) {
         match name {
             "alert-notifier" => {
                 let state = state.clone();
+                tokio::spawn(crate::alertmanager::sender_loop(state.clone()));
                 tokio::spawn(async move { alert_notifier_loop(state).await });
                 tracing::info!("worker loop enabled: alert-notifier");
             }
@@ -511,12 +540,7 @@ impl Notifier {
             let last_notified = record["LastNotified"]
                 .as_str()
                 .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok());
-            let cooled_down = match last_notified {
-                None => true,
-                Some(at) => (chrono::Utc::now() - at.with_timezone(&chrono::Utc)).num_seconds() as u64
-                    >= self.cooldown.as_secs(),
-            };
-            let notify = !mark_only && !acknowledged && cooled_down;
+            let notify = !mark_only && notify_due(last_notified, acknowledged, chrono::Utc::now(), self.cooldown);
             // A look-up made for this version of the source stays: this pass
             // did not repeat it.
             let waits = self.again.get(key).is_some_and(|(version, at)| *version == finding.looked_up_for && *at > std::time::Instant::now());
@@ -1092,6 +1116,7 @@ impl Notifier {
                     stalls.push(reason);
                 }
             }
+            crate::alertmanager::observe(&self.state.es, feed.name, feed.code, checked, feed.indices.len(), stalls.len()).await;
             if stalls.is_empty() {
                 continue;
             }
@@ -1778,6 +1803,18 @@ mod delivery_lag_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_last_message_in_the_future_does_not_repeat_the_alert() {
+        let at = |time: &str| chrono::DateTime::parse_from_rfc3339(&format!("2026-01-01T{time}Z")).unwrap();
+        let pause = Duration::from_secs(600);
+        let due = |now: &str, acknowledged| notify_due(Some(at("12:02:00")), acknowledged, at(now).to_utc(), pause);
+        assert!(!due("12:00:00", false));
+        assert!(!due("12:11:59", false));
+        assert!(due("12:12:00", false));
+        assert!(!due("12:12:00", true));
+        assert!(notify_due(None, false, at("12:00:00").to_utc(), pause));
+    }
 
     #[tokio::test]
     async fn validator_failure_and_oldest_pending_age_are_independent() {

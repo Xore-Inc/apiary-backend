@@ -33,6 +33,7 @@ use serde::Serialize;
 use std::sync::Arc;
 
 pub mod aggregates;
+pub mod alertmanager;
 pub mod alert_detail;
 pub mod alert_findings;
 pub mod alert_refs;
@@ -1169,6 +1170,11 @@ pub fn api_router() -> ContractRouter {
         // reads, so the operations page's one-snapshot design is not the
         // only way to get at it.
         .routes(utoipa_axum::routes!(webhook_delivery::health))
+        // APIARY#4477: what goes to Alertmanager, and its silences.
+        .routes(utoipa_axum::routes!(alertmanager::overview, alertmanager::put_sending))
+        .routes(utoipa_axum::routes!(alertmanager::put_recipient))
+        .routes(utoipa_axum::routes!(alertmanager::add_silence))
+        .routes(utoipa_axum::routes!(alertmanager::end_silence))
         .routes(utoipa_axum::routes!(event_page::get))
         // #2047: materialized cross-sensor correlations — the event page's
         // same-flow summary and the re-used-wordlist edges.
