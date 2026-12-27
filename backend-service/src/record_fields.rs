@@ -33,6 +33,7 @@ const MAX_DOCS: usize = 500;
 
 const HIDDEN: &str = "Not shown to your role: this holds a password, a credential pair or a canarytoken.";
 const ADMIN_ONLY: &str = "Stored, and read by administrators only.";
+const NONE_READABLE: &str = "Nothing this account may read is stored here.";
 
 #[derive(Deserialize)]
 pub struct FieldsQuery {
@@ -73,6 +74,16 @@ impl Source {
             source.note = format!("Showing {shown} of {total} stored documents.");
         }
         source
+    }
+
+    /// Runs are read in the run list's own scope. For anyone but an
+    /// administrator an empty answer is not an empty store, and says so
+    /// without telling whether there is more.
+    fn scoped(mut self, admin: bool) -> Self {
+        if !admin && self.doc.is_none() {
+            self.note = NONE_READABLE.into();
+        }
+        self
     }
 
     fn admin_only(title: &'static str) -> Self {
@@ -154,7 +165,7 @@ async fn read(
             } else {
                 Source::admin_only("Uploads")
             });
-            out.push(Source::found("Analysis runs", runs(state, &headers, verified.as_ref(), &hash).await.map_err(failed)?));
+            out.push(Source::found("Analysis runs", runs(state, &headers, verified.as_ref(), &hash).await.map_err(failed)?).scoped(admin));
             out
         }
         "sandbox" => {
@@ -166,7 +177,7 @@ async fn read(
                     .map(|name| crate::workbench_api::run_list_scope(verified.as_ref().map(|v| &v.0), name));
                 let found = crate::payload_sandbox::all(state, &sha, scope, MAX_DOCS).await.map_err(failed)?;
                 jobs = found.0.iter().map(|doc| doc["sandbox"]["job"].clone()).filter(Value::is_string).collect();
-                Source::found("Sandbox runs", found)
+                Source::found("Sandbox runs", found).scoped(admin)
             } else {
                 // The page's own handler, so a run stays visible only to who may see it.
                 let Json(doc) =
@@ -558,7 +569,13 @@ fn answer(sources: &[Source], time: &TimeDisplay, q: &FieldsQuery, viewer: bool)
         "range_text": if total == 0 { String::new() } else { format!("{}–{end} of {} fields", offset + 1, crate::display::count(total as u64)) },
         "empty_text": match () {
             _ if !needle.is_empty() => "No field matches this text.",
-            _ if sources.iter().all(|source| source.doc.is_none()) => "Nothing is stored for this record.",
+            _ if sources.iter().all(|source| source.doc.is_none()) => {
+                if sources.iter().any(|source| source.note == NONE_READABLE) {
+                    "Nothing this account may read is stored for this record."
+                } else {
+                    "Nothing is stored for this record."
+                }
+            }
             _ => "The record has no fields.",
         },
     })
@@ -647,6 +664,13 @@ mod tests {
         let source = Source::found("Runs", (vec![json!({"a": 1})], 9));
         assert_eq!(source.note, "Showing 1 of 9 stored documents.");
         assert_eq!(Source::admin_only("Uploads").note, ADMIN_ONLY);
+        // Runs are read in the reader's own scope, so an empty answer to
+        // anyone else does not claim that nothing is stored.
+        let runs = || Source::found("Analysis runs", (Vec::new(), 0));
+        assert_eq!(runs().scoped(true).note, "Nothing is stored for this record.");
+        assert_eq!(runs().scoped(false).note, NONE_READABLE);
+        let out = answer(&[runs().scoped(false)], &TimeDisplay::absolute_utc(), &serde_json::from_value(json!({})).unwrap(), false);
+        assert_eq!(out["empty_text"], "Nothing this account may read is stored for this record.");
     }
 
     fn all() -> FieldsQuery {
