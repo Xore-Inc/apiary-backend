@@ -450,9 +450,9 @@ fn is_read_as_text(content_type: &str) -> bool {
     essence.is_empty() || essence.starts_with("text/") || essence.ends_with("json") || essence.ends_with("xml") || READ.contains(&essence)
 }
 
-/// One SSE frame: each `data:` line that holds JSON is stripped; other lines
-/// (event names, ids, keep-alive comments) pass through.
-fn redact_sse_chunk(bytes: &Bytes, canary: Option<&canary_values::Request>) -> Bytes {
+/// One SSE frame with `change` applied to each `data:` line that holds JSON;
+/// other lines (event names, ids, keep-alive comments) pass through.
+fn map_sse_data(bytes: &Bytes, change: impl Fn(&mut Value)) -> Bytes {
     let Ok(text) = std::str::from_utf8(bytes) else {
         return bytes.clone();
     };
@@ -468,20 +468,75 @@ fn redact_sse_chunk(bytes: &Bytes, canary: Option<&canary_values::Request>) -> B
         if let Some(data) = content.strip_prefix("data:") {
             let data = data.strip_prefix(' ').unwrap_or(data);
             if let Ok(mut value) = serde_json::from_str::<Value>(data) {
-                strip_secrets(&mut value);
-                if let Some(own) = canary {
-                    own.hidden.blank_value(&mut value, &own.asked);
-                }
+                change(&mut value);
                 out.push_str("data: ");
                 out.push_str(&value.to_string());
                 out.push_str(newline);
                 continue;
             }
         }
-        out.push_str(content);
-        out.push_str(newline);
+        out.push_str(line);
     }
-    Bytes::from(out)
+    out.into()
+}
+
+fn redact_sse_chunk(bytes: &Bytes, canary: Option<&canary_values::Request>) -> Bytes {
+    map_sse_data(bytes, |value| {
+        strip_secrets(value);
+        if let Some(own) = canary {
+            own.hidden.blank_value(value, &own.asked);
+        }
+    })
+}
+
+/// The keys of a canarytoken firing whose link held the token's management
+/// credential. New records do not have it; older ones keep it in the store, so
+/// it is cut from every answer, whatever the role (APIARY#4475).
+const MANAGE_LINK_KEYS: [&str; 2] = ["manage_url", "manageUrl"];
+
+fn names_a_manage_link(bytes: &[u8]) -> bool {
+    MANAGE_LINK_KEYS.iter().any(|key| bytes.windows(key.len()).any(|window| window == key.as_bytes()))
+}
+
+fn cut_manage_links(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            map.retain(|key, _| !MANAGE_LINK_KEYS.contains(&key.as_str()));
+            map.values_mut().for_each(cut_manage_links);
+        }
+        Value::Array(items) => items.iter_mut().for_each(cut_manage_links),
+        _ => {}
+    }
+}
+
+/// Every JSON and event-stream answer without [`MANAGE_LINK_KEYS`]. Stored
+/// documents are not touched.
+pub async fn without_manage_links(response: Response) -> Response {
+    let content_type = response.headers().get(header::CONTENT_TYPE).and_then(|value| value.to_str().ok()).unwrap_or("").to_ascii_lowercase();
+    if content_type.starts_with("text/event-stream") {
+        let (parts, body) = response.into_parts();
+        let stream = body.into_data_stream().map(|chunk| {
+            chunk.map(|bytes| if names_a_manage_link(&bytes) { map_sse_data(&bytes, cut_manage_links) } else { bytes })
+        });
+        return Response::from_parts(parts, Body::from_stream(stream));
+    }
+    if !content_type.starts_with("application/json") {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    // The body is a JSON answer this process built and already holds.
+    let Ok(bytes) = axum::body::to_bytes(body, usize::MAX).await else {
+        return (axum::http::StatusCode::BAD_GATEWAY, UPSTREAM_ERROR).into_response();
+    };
+    if !names_a_manage_link(&bytes) {
+        return Response::from_parts(parts, Body::from(bytes));
+    }
+    let Ok(mut value) = serde_json::from_slice::<Value>(&bytes) else {
+        return Response::from_parts(parts, Body::from(bytes));
+    };
+    cut_manage_links(&mut value);
+    parts.headers.remove(header::CONTENT_LENGTH);
+    Response::from_parts(parts, Body::from(serde_json::to_vec(&value).unwrap_or_default()))
 }
 
 #[cfg(test)]
@@ -503,6 +558,17 @@ mod tests {
                 "event": {"Password": SECRET, "User": "admin"}
             }
         })
+    }
+
+    #[tokio::test]
+    async fn no_answer_carries_a_firings_manage_link() {
+        let row = json!({"rows": [{"record": {"honeypot": {"sensor": "canarytokens", "src_ip": "192.0.2.7", "manage_url": "https://canary.test/manage?x=1"}}}], "manageUrl": "https://canary.test/m"});
+        for (content_type, body) in [("application/json", row.to_string()), ("text/event-stream", format!("event: rows\ndata: {row}\n\n"))] {
+            let response = ([(header::CONTENT_TYPE, content_type)], body).into_response();
+            let sent = axum::body::to_bytes(without_manage_links(response).await.into_body(), 4096).await.expect("body");
+            let sent = String::from_utf8(sent.to_vec()).expect("text");
+            assert!(!sent.contains("manage") && sent.contains("192.0.2.7"), "{content_type}: {sent}");
+        }
     }
 
     #[test]

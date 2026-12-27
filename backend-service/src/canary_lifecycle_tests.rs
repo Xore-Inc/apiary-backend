@@ -9,7 +9,7 @@ fn at(second: u32) -> chrono::DateTime<chrono::Utc> {
 }
 
 fn token(id: &str) -> Value {
-    json!({"id": id, "token_type": "web", "memo": "m", "created_at": "2026-12-27T09:00:00Z", "self_test": false})
+    json!({"id": id, "token_type": "web", "memo": "m", "created_at": "2026-12-27T09:00:00Z", "pair_issued_at": "2026-12-27T09:00:00Z", "self_test": false})
 }
 
 #[test]
@@ -223,6 +223,22 @@ async fn a_lost_answer_stays_unconfirmed_until_the_service_answers_again() {
     assert_eq!(record["retirement"]["outcome"], GONE);
     assert_eq!(record["retired_by"], "ada", "who asked first");
     assert!(shared.lock().expect("world").addressed.is_empty(), "nothing travels in an address");
+}
+
+#[tokio::test]
+async fn unknown_after_an_error_is_unclear_without_a_record_that_the_pair_was_issued() {
+    let mut older = token("t1");
+    older.as_object_mut().expect("object").remove("pair_issued_at");
+    let (state, service, shared) = world(vec![older]).await;
+    shared.lock().expect("world").answers = false;
+    shared.lock().expect("world").deletes = false;
+    retire_it(&state, &service, "ada").await.expect_err("an error answer");
+    shared.lock().expect("world").there = false;
+    let refused = retire_it(&state, &service, "ada").await.expect_err("unclear");
+    assert_eq!(refused.1, UNCLEAR);
+    let record = record_of(&shared, "t1");
+    assert_eq!((record["retirement"]["state"].as_str(), retired(&record)), (Some("unconfirmed"), false));
+    assert!(out_of_service(&record));
 }
 
 #[tokio::test]

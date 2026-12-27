@@ -474,6 +474,8 @@ async fn mint(state: &AppState, body: CreateBody) -> Result<CreatedToken, (Statu
         "auth_token": sealed_auth,
         "created_by": body.created_by,
         "created_at": created_at,
+        // The service handed this pair out, so it was valid once.
+        "pair_issued_at": created_at,
         "self_test": body.self_test,
     });
     if !body.replaces.is_empty() {

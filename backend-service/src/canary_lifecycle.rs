@@ -424,6 +424,8 @@ enum Outcome {
     /// Nothing was deleted.
     Unavailable(&'static str),
     Unconfirmed,
+    /// The service does not know the pair, which proves nothing here.
+    Unclear,
 }
 
 const ACKNOWLEDGED: &str = "the token service acknowledged the delete";
@@ -431,6 +433,7 @@ const GONE: &str = "the token service no longer knows it, after a delete whose a
 const UNKNOWN_THERE: &str = "the token service does not know this token with the stored credential";
 const NOT_REACHED: &str = "the token service could not be reached; nothing was changed";
 const NO_ANSWER: &str = "a delete was sent and it is not known whether it happened";
+const UNCLEAR: &str = "the token service does not know this token with the stored credential; whether an earlier delete removed it is unclear";
 
 enum Claim {
     Done,
@@ -486,6 +489,7 @@ fn finish(record: &mut Value, operation: &str, outcome: &Outcome, at: &str) -> b
         Outcome::Confirmed(note) => ("confirmed", *note),
         Outcome::Unavailable(note) => ("unavailable", *note),
         Outcome::Unconfirmed => ("unconfirmed", NO_ANSWER),
+        Outcome::Unclear => ("unconfirmed", UNCLEAR),
     };
     record["retirement"]["state"] = json!(state);
     record["retirement"]["outcome"] = json!(note);
@@ -501,7 +505,7 @@ fn finish(record: &mut Value, operation: &str, outcome: &Outcome, at: &str) -> b
                 object.remove("delete_sent_at");
             }
         }
-        Outcome::Unconfirmed => {}
+        Outcome::Unconfirmed | Outcome::Unclear => {}
     }
     true
 }
@@ -590,7 +594,10 @@ async fn retire_with(state: &AppState, service: &Service, auth: &str, id: &str, 
     }
     let outcome = match service.delete(id, auth).await {
         Answer::Deleted => Outcome::Confirmed(ACKNOWLEDGED),
-        Answer::Unknown if earlier => Outcome::Confirmed(GONE),
+        // "Unknown" means gone only for a pair the service itself handed
+        // out; without that record it may never have matched.
+        Answer::Unknown if earlier && !text(&record, "pair_issued_at").is_empty() => Outcome::Confirmed(GONE),
+        Answer::Unknown if earlier => Outcome::Unclear,
         Answer::Unknown => Outcome::Unavailable(UNKNOWN_THERE),
         Answer::NotSent if !earlier => Outcome::Unavailable(NOT_REACHED),
         Answer::NotSent | Answer::Lost => Outcome::Unconfirmed,

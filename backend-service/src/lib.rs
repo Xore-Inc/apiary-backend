@@ -1477,7 +1477,9 @@ pub fn public_router() -> ContractRouter {
 /// and its shape is unchanged from the one binary had before the move.
 pub fn router(state: AppState) -> Router {
     let api = api_router()
-        .layer(middleware::from_fn_with_state(state.clone(), require_service_token));
+        .layer(middleware::from_fn_with_state(state.clone(), require_service_token))
+        // Outside the gate, so it holds for every role and every credential.
+        .layer(middleware::map_response(credential_view::without_manage_links));
 
     let app: ContractRouter = ContractRouter::default()
         // The public routes are declared first, exactly as `main.rs`
