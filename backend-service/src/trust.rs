@@ -879,6 +879,8 @@ const ADMIN_READ_ROUTES: &[&str] = &[
     "/api/v1/canarytokens/self-tests",
     // One token with its places, retirement and firings (APIARY#4474, #4475).
     "/api/v1/canarytokens/{id}",
+    // Which unanswered ports are in demand (APIARY#4661).
+    "/api/v1/port-demand",
 ];
 
 /// Stores behind `/api/v1/store/{name}` (and `/{name}/{id}`) only an

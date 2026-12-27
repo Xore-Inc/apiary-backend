@@ -595,6 +595,7 @@ fn history_budget(interval: Span, elapsed: Span) -> Span {
 pub(crate) async fn run_cycle(state: &AppState, interval: Span) {
     let started = Instant::now();
     crate::page_rollup::write_cycle(state).await;
+    crate::port_demand::write_cycle(state).await;
     let rollups = Instant::now();
     let now = Utc::now();
     let current = hour_floor(now);
