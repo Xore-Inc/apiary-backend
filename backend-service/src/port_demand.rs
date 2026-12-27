@@ -23,8 +23,9 @@ const CONN_INDEX: &str = "zeek-v1-conn-*";
 /// Zeek's loss estimate for the same days (APIARY#4654).
 const CAPTURE_STATS_INDEX: &str = "capture-stats-v1-*";
 const WINDOW_DAYS: i64 = 14;
-/// Ports kept per day and transport, by distinct sources.
-const PORTS_PER_DAY: usize = 100;
+/// Ports kept per day and transport, by distinct sources. Scanners give every
+/// port a floor, so a short list would cut off ports with real interest.
+const PORTS_PER_DAY: usize = 1000;
 const RANKED: usize = 50;
 /// Days one worker cycle may compute.
 const DAYS_PER_CYCLE: usize = 3;
