@@ -435,6 +435,11 @@ pub fn spawn_enabled(state: AppState) {
                 tokio::spawn(async move { crate::rollups::dashboard_rollups_loop(state).await });
                 tracing::info!("worker loop enabled: dashboard-rollups");
             }
+            "workbench-withdraw" => {
+                let state = state.clone();
+                tokio::spawn(async move { crate::workbench_orchestrator::withdraw_loop(state).await });
+                tracing::info!("worker loop enabled: workbench-withdraw");
+            }
             "workbench-reconcile" => {
                 let state = state.clone();
                 tokio::spawn(async move {
