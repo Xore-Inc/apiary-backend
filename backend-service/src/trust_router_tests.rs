@@ -366,6 +366,7 @@ fn upstream_answer(method: &str, path: &str) -> (StatusCode, serde_json::Value) 
             json!({"token": "tok-1", "auth_token": "auth-1", "hostname": "t1.canary.apiary.test", "token_url": "http://t1.canary.apiary.test/x"}),
         ),
         (_, "/ml-anomalies/_search") => (StatusCode::OK, json!({"hits": {"total": {"value": 1}, "hits": [{"_id": "anomaly-1"}]}})),
+        ("POST", p) if p.ends_with("/_pit") => (StatusCode::OK, json!({"id": "pit-1"})),
         (_, p) if p.ends_with("/_search") => (StatusCode::OK, json!({"hits": {"total": {"value": 0}, "hits": []}})),
         ("GET", "/dashboard-alert-state-v1/_field_caps") => {
             (StatusCode::OK, json!({"fields": {"Key": {"keyword": {"type": "keyword", "searchable": true}}}}))
@@ -1379,8 +1380,9 @@ async fn the_network_activity_export_is_recorded_with_its_account() {
     let b = bound(AssertionMode::Enforce, "network-activity-export").await;
     let (status, text) = b.send(Some("viewer"), "GET", "/api/v1/export/network-activity.ocsf?since=7d&port=22", None).await;
     assert_eq!(status, StatusCode::OK, "{text}");
-    assert_eq!(b.upstream.seen.lock().unwrap().iter().filter(|(_, path, _)| path.ends_with("/_search")).map(|(_, path, _)| path.clone())
-        .filter(|path| path.contains("portbridge")).collect::<Vec<_>>(), ["/portbridge-v2-*/_search"]);
+    let opened: Vec<String> = b.upstream.seen.lock().unwrap().iter().filter(|(method, path, _)| method == "POST" && path.ends_with("/_pit"))
+        .map(|(_, path, _)| path.clone()).collect();
+    assert_eq!(opened, ["/portbridge-v2-*/_pit"], "the snapshot is of the relay's index only");
     let entry = b.audited("export.network_activity");
     assert_eq!((entry["actor_subject"].as_str(), entry["actor_username"].as_str()), (Some("sub-alice"), Some("alice")), "{entry}");
     let fields = entry["fields"].to_string();

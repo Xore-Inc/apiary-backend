@@ -3,9 +3,12 @@
 //!
 //! Every event is built field by field from the portbridge record, so payloads, commands,
 //! credentials and unknown fields cannot come along. What the relay did not observe is left out:
-//! the public address it was reached on is not in its record, and its internal forwarding target is
-//! never given as a destination. Records that cannot be mapped are counted by reason in
-//! `x-export-skipped`; whether the search itself was whole is `x-export-state`, as for the CSVs.
+//! the public address it was reached on is not in its record, its internal forwarding target is
+//! never given as a destination, and no Community ID is written (it is an unkeyed hash over that
+//! address). Records that cannot be mapped are counted by reason in `x-export-skipped`.
+//!
+//! One answer carries at most the export row cap, oldest first, from a snapshot; while there is
+//! more, `x-export-state` is `limited` and `x-export-next` is what to send as `after`.
 
 use std::collections::{BTreeMap, HashSet};
 use std::net::IpAddr;
@@ -21,7 +24,8 @@ use serde_json::{json, Value};
 
 use crate::audit::AuditEvent;
 use crate::events::{check_time_window, one_of, time_filters, EventsQuery};
-use crate::exports::{export_cap, export_state};
+use crate::exports::export_cap;
+use crate::stores::store_error;
 use crate::trust::VerifiedActor;
 use crate::AppState;
 
@@ -38,6 +42,8 @@ pub struct NetworkQuery {
     ip: Option<String>,
     port: Option<String>,
     proto: Option<String>,
+    /// The `x-export-next` of the page before; the filters stay the same.
+    after: Option<String>,
 }
 
 impl NetworkQuery {
@@ -94,15 +100,12 @@ fn observation(hit: &Value) -> Result<Value, &'static str> {
     if let Some(source_port) = port(&record["src_port"]) {
         source_endpoint["port"] = source_port.into();
     }
-    let mut connection = json!({
+    let connection = json!({
         "direction_id": 1,
         "protocol_name": protocol,
         "protocol_num": number,
         "protocol_ver_id": if source.is_ipv4() { 4 } else { 6 },
     });
-    if let Some(flow) = record["community_id"].as_str().filter(|flow| !flow.is_empty()) {
-        connection["community_uid"] = flow.into();
-    }
     let mut event = json!({
         "category_uid": 4,
         "class_uid": 4001,
@@ -163,10 +166,12 @@ fn convert(hits: &[Value]) -> (Vec<Value>, BTreeMap<&'static str, usize>) {
         ("ip" = inline(Option<String>), Query, description = "Source address, or several, comma-separated."),
         ("port" = inline(Option<String>), Query, description = "Port the client reached, or several."),
         ("proto" = inline(Option<String>), Query, description = "tcp or udp."),
+        ("after" = inline(Option<String>), Query, description = "The x-export-next of the page before, with the same filters."),
     ),
     responses(
-        (status = 200, description = "Newline-delimited JSON, oldest first. x-export-state says whether the search was whole (complete, limited, unknown); x-export-read, x-export-rows and x-export-skipped count records read, events written and records left out by reason.", body = String, content_type = "application/x-ndjson"),
-        (status = 400, description = "Rejected: an unknown filter or a time that is not one.", body = String, content_type = "text/plain"),
+        (status = 200, description = "Newline-delimited JSON, oldest first. x-export-state is complete, or limited with x-export-next for the following page; x-export-read, x-export-rows and x-export-skipped count records read, events written and records left out by reason. The window and the paging go by the time a record was taken in, seconds after its own time, which the event carries.", body = String, content_type = "application/x-ndjson"),
+        (status = 400, description = "Rejected: an unknown filter, a time that is not one, or a cursor of another list.", body = String, content_type = "text/plain"),
+        (status = 410, description = "The snapshot behind `after` has expired: start again.", body = String, content_type = "text/plain"),
         (status = 502, description = "Elasticsearch refused or failed the query.", body = String, content_type = "text/plain"),
     ),
     security(("serviceToken" = [])),
@@ -190,25 +195,24 @@ pub async fn network_activity(
             ..Default::default()
         });
     };
+    // The paging sets size and snapshot; oldest first, so that a page follows the one before it.
     let body = json!({
-        "size": cap,
-        "track_total_hits": cap + 1,
-        "sort": [{"@timestamp": {"order": "desc"}}, {"log.offset": {"order": "desc", "unmapped_type": "long"}}],
+        "sort": [{"@timestamp": {"order": "asc"}}],
         "_source": ["portbridge.time", "portbridge.event", "portbridge.proto", "portbridge.port", "portbridge.src_ip",
-                    "portbridge.src_port", "portbridge.via_port", "portbridge.community_id"],
+                    "portbridge.src_port", "portbridge.via_port"],
         "query": {"bool": {"filter": filters}}
     });
-    let result = match state.es.search_index(&["portbridge-v2-*"], body).await {
-        Ok(result) => result,
+    let after = q.after.as_deref().filter(|cursor| !cursor.is_empty());
+    let page = match state.es.search_cursor_whole(&["portbridge-v2-*"], body, cap as u64, after).await {
+        Ok(page) => page,
         Err(error) => {
             audit(Vec::new(), "error");
-            return Err((StatusCode::BAD_GATEWAY, error.to_string()));
+            return Err(store_error(error));
         }
     };
-    let hits = result["hits"]["hits"].as_array().map(Vec::as_slice).unwrap_or_default();
-    let hits = &hits[..hits.len().min(cap)];
-    let status = export_state(&result, hits.len(), cap);
-    let (events, skipped) = convert(hits);
+    let status = if page.next.is_some() { "limited" } else { "complete" };
+    let (events, skipped) = convert(&page.hits);
+    let hits = &page.hits;
     let skipped = skipped.iter().map(|(reason, count)| format!("{reason}={count}")).collect::<Vec<_>>().join(",");
     audit(vec![format!("read={}", hits.len()), format!("written={}", events.len()), format!("state={status}")], "success");
 
@@ -219,6 +223,9 @@ pub async fn network_activity(
     out.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
     out.insert("x-export-schema", HeaderValue::from_static("ocsf-1.10.0"));
     out.insert("x-export-state", HeaderValue::from_static(status));
+    if let Some(next) = page.next.as_deref().and_then(|next| HeaderValue::from_str(next).ok()) {
+        out.insert("x-export-next", next);
+    }
     out.insert("x-export-read", hits.len().into());
     out.insert("x-export-rows", events.len().into());
     out.insert("x-export-limit", cap.into());
@@ -238,7 +245,7 @@ mod tests {
         // Everything a record may carry, plus things that must never come out.
         json!({"time": "2026-12-01T10:00:00Z", "sensor": "portbridge", "event": event, "proto": proto, "port": 22,
                "src_ip": source, "src_port": 40000, "via_port": 51000, "target": "10.8.0.2:19022", "os": "Linux",
-               "community_id": "1:abc=", "password": "SEEDED-SECRET", "payload": "SEEDED-SECRET"})
+               "community_id": "1:SEEDED-FLOW=", "community_id_relayed": "1:SEEDED-FLOW=", "password": "SEEDED-SECRET", "payload": "SEEDED-SECRET"})
     }
 
     /// What OCSF 1.10.0 requires of a Network Activity event and of the objects used here
@@ -278,7 +285,7 @@ mod tests {
         assert_eq!(events[0]["time"], 1_796_119_200_000_i64);
         assert!(events[0].get("message").is_none() && events[1]["message"].is_string());
         let all = serde_json::to_string(&events).unwrap();
-        assert!(!all.contains("SEEDED-SECRET") && !all.contains("10.8.0.2") && !all.contains("Linux"), "{all}");
+        assert!(!all.contains("SEEDED") && !all.contains("10.8.0.2") && !all.contains("Linux"), "{all}");
     }
 
     #[test]
@@ -305,6 +312,19 @@ mod tests {
         events.iter().for_each(assert_required);
         assert_eq!(events.len(), 2);
         assert!(events[1].get("dst_endpoint").is_none(), "no destination is made up");
+    }
+
+    #[test]
+    fn a_record_without_source_port_or_community_id_is_still_an_event() {
+        let mut bare = record("connect", "tcp", "198.51.100.7");
+        let fields = bare.as_object_mut().unwrap();
+        ["src_port", "community_id", "via_port", "os"].iter().for_each(|key| {
+            fields.remove(*key);
+        });
+        let (events, skipped) = convert(&[hit("a", bare)]);
+        assert!(skipped.is_empty());
+        assert_required(&events[0]);
+        assert_eq!(events[0]["src_endpoint"], json!({"ip": "198.51.100.7"}));
     }
 
     #[test]

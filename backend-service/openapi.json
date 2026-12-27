@@ -7938,6 +7938,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "The x-export-next of the page before, with the same filters.",
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -7949,7 +7958,7 @@
                 }
               }
             },
-            "description": "Newline-delimited JSON, oldest first. x-export-state says whether the search was whole (complete, limited, unknown); x-export-read, x-export-rows and x-export-skipped count records read, events written and records left out by reason."
+            "description": "Newline-delimited JSON, oldest first. x-export-state is complete, or limited with x-export-next for the following page; x-export-read, x-export-rows and x-export-skipped count records read, events written and records left out by reason. The window and the paging go by the time a record was taken in, seconds after its own time, which the event carries."
           },
           "400": {
             "content": {
@@ -7959,7 +7968,7 @@
                 }
               }
             },
-            "description": "Rejected: an unknown filter or a time that is not one."
+            "description": "Rejected: an unknown filter, a time that is not one, or a cursor of another list."
           },
           "401": {
             "content": {
@@ -7970,6 +7979,16 @@
               }
             },
             "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          },
+          "410": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The snapshot behind `after` has expired: start again."
           },
           "502": {
             "content": {

@@ -938,7 +938,17 @@ impl Es {
     /// this one, or None once the walk has ended (the snapshot is then closed).
     /// `body` carries the query and the sort; this adds the snapshot, the size
     /// and the search_after position.
-    pub async fn search_cursor(&self, indices: &[&str], mut body: Value, size: u64, after: Option<&str>) -> anyhow::Result<CursorPage> {
+    pub async fn search_cursor(&self, indices: &[&str], body: Value, size: u64, after: Option<&str>) -> anyhow::Result<CursorPage> {
+        self.cursor_page(indices, body, size, after, false).await
+    }
+
+    /// [`Es::search_cursor`] for a walk that must not lose a shard quietly: a
+    /// page that could not be answered whole is an error.
+    pub(crate) async fn search_cursor_whole(&self, indices: &[&str], body: Value, size: u64, after: Option<&str>) -> anyhow::Result<CursorPage> {
+        self.cursor_page(indices, body, size, after, true).await
+    }
+
+    async fn cursor_page(&self, indices: &[&str], mut body: Value, size: u64, after: Option<&str>, whole: bool) -> anyhow::Result<CursorPage> {
         // A cursor is signed for these indices and this list's sort and
         // `_source` filter, so one opened elsewhere is refused (store_window.rs).
         let scope = crate::store_window::cursor_scope(indices, &body);
@@ -975,7 +985,11 @@ impl Es {
         if let Some(object) = body.as_object_mut() {
             object.remove("from");
         }
-        let (status, json) = turn.answer(self.searched(&["_search"], turn.params(), &body)).await?;
+        let mut params: Vec<(&str, &str)> = turn.params().to_vec();
+        if whole {
+            params.push(("allow_partial_search_results", "false"));
+        }
+        let (status, json) = turn.answer(self.searched(&["_search"], &params, &body)).await?;
         if !status.is_success() {
             if json.to_string().contains("search_context_missing") {
                 anyhow::bail!(crate::store_window::CURSOR_EXPIRED);
