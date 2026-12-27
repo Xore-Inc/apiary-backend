@@ -875,6 +875,8 @@ const ADMIN_READ_ROUTES: &[&str] = &[
     "/api/v1/canarytokens",
     "/api/v1/canarytokens/{id}/download",
     "/api/v1/canarytokens/self-tests",
+    // One token with its places, retirement and firings (APIARY#4474, #4475).
+    "/api/v1/canarytokens/{id}",
 ];
 
 /// Stores behind `/api/v1/store/{name}` (and `/{name}/{id}`) only an
@@ -1601,6 +1603,7 @@ mod tests {
         assert!(admin_only_read(&get, Some("/api/v1/store/{name}/{id}"), "/api/v1/store/workbench-runs/r1"));
         assert!(admin_only_read(&get, Some("/api/v1/canarytokens/{id}/download"), "/api/v1/canarytokens/t1/download"));
         assert!(admin_only_read(&get, Some("/api/v1/canarytokens"), "/api/v1/canarytokens"));
+        assert!(admin_only_read(&get, Some("/api/v1/canarytokens/{id}"), "/api/v1/canarytokens/t1"));
         for open in ["/api/v1/canarytokens/types", "/api/v1/canarytokens/page"] {
             assert!(!admin_only_read(&get, Some(open), open), "{open}");
         }

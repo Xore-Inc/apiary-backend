@@ -2249,7 +2249,7 @@
             "serviceToken": []
           }
         ],
-        "summary": "The canarytokens page in one answer: the mintable types, the newest tokens and the last year's firings.",
+        "summary": "The canarytokens page in one answer: the mintable types, the tokens with their places, the counts over all of them and the last year's firings.",
         "tags": [
           "operations"
         ]
@@ -2374,6 +2374,75 @@
         ]
       }
     },
+    "/api/v1/canarytokens/{id}": {
+      "get": {
+        "operationId": "get_api_v1_canarytokens__id_",
+        "parameters": [
+          {
+            "description": "Canarytoken id.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "`{token, placements, retirement, actions, categories, replaces, replacedBy, firings: {total, rows}}`; `placements` includes the removed ones, `total` counts every firing on record."
+          },
+          "401": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          },
+          "404": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No such token."
+          },
+          "502": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Elasticsearch refused or failed a query."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "One canarytoken with its placements, retirement and firings (APIARY#4474, #4475); administrators only.",
+        "tags": [
+          "operations"
+        ]
+      }
+    },
     "/api/v1/canarytokens/{id}/download": {
       "get": {
         "operationId": "get_api_v1_canarytokens__id__download",
@@ -2468,6 +2537,202 @@
         ]
       }
     },
+    "/api/v1/canarytokens/{id}/placements": {
+      "post": {
+        "operationId": "post_api_v1_canarytokens__id__placements",
+        "parameters": [
+          {
+            "description": "Canarytoken id.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {}
+            }
+          },
+          "description": "`{category, label, team}`; `category` one of the detail answer's `categories`, `label` and `team` short names, never a path or an address.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "`{changed, placement}`; `changed` is false when this place was already confirmed."
+          },
+          "400": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Rejected: the input is not acceptable."
+          },
+          "401": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          },
+          "404": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No such token."
+          },
+          "409": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The token is retired or being retired."
+          },
+          "415": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The `Content-Type` is not `application/json`; the extractor refused the body before the handler ran."
+          },
+          "422": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Well-formed but unprocessable; the extractor refused the body before the handler ran."
+          },
+          "502": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Elasticsearch refused or failed the query."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "Confirm where a canarytoken was put (APIARY#4474); administrators only, audited.",
+        "tags": [
+          "operations"
+        ]
+      }
+    },
+    "/api/v1/canarytokens/{id}/placements/{placement_id}/remove": {
+      "post": {
+        "operationId": "post_api_v1_canarytokens__id__placements__placement_id__remove",
+        "parameters": [
+          {
+            "description": "Canarytoken id.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Placement id.",
+            "in": "path",
+            "name": "placement_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "`{changed}`; false when it was already removed."
+          },
+          "401": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          },
+          "404": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No such token or placement."
+          },
+          "502": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Elasticsearch refused or failed the query."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "Record that a placement is gone (APIARY#4474); it stays in the history. Administrators only, audited.",
+        "tags": [
+          "operations"
+        ]
+      }
+    },
     "/api/v1/canarytokens/{id}/retire": {
       "post": {
         "operationId": "post_api_v1_canarytokens__id__retire",
@@ -2482,6 +2747,15 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {}
+            }
+          },
+          "description": "`{reason}`; required except for a self-test token, which may be retired with no body.",
+          "required": true
+        },
         "responses": {
           "200": {
             "content": {
@@ -2490,6 +2764,16 @@
               }
             },
             "description": "Retired (or already retired): the record as stored, credential redacted."
+          },
+          "400": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Rejected: no reason, or a path or address as the reason."
           },
           "401": {
             "content": {
@@ -2519,7 +2803,27 @@
                 }
               }
             },
-            "description": "Not a self-test token: retiring real tokens is APIARY#4475."
+            "description": "Being retired by another request right now."
+          },
+          "415": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The `Content-Type` is not `application/json`; the extractor refused the body before the handler ran."
+          },
+          "422": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Well-formed but unprocessable; the extractor refused the body before the handler ran."
           },
           "502": {
             "content": {
@@ -2529,7 +2833,7 @@
                 }
               }
             },
-            "description": "Elasticsearch (or a sibling it proxies) refused or failed the query."
+            "description": "Not confirmed: the record says whether nothing was deleted or it is not known. Asking again is safe."
           },
           "503": {
             "content": {
@@ -2551,7 +2855,7 @@
             "serviceToken": []
           }
         ],
-        "summary": "Retire a self-test canarytoken at its upstream authority (APIARY#4522); the record and its fires are kept.",
+        "summary": "Retire a canarytoken at the token service (APIARY#4475); the record, its places and its firings are kept. Administrators only, audited.",
         "tags": [
           "operations"
         ]

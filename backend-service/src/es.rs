@@ -652,14 +652,27 @@ impl Es {
         seq_no: i64,
         primary_term: i64,
     ) -> Result<(), WriteError> {
+        self.write_if_unchanged(index, id, doc, (seq_no, primary_term), None).await
+    }
+
+    /// [`Self::index_doc_cas`] that a following search already sees.
+    pub async fn index_doc_cas_listed(&self, index: &str, id: &str, doc: Value, seq_no: i64, primary_term: i64) -> Result<(), WriteError> {
+        self.write_if_unchanged(index, id, doc, (seq_no, primary_term), Some(("refresh", "true"))).await
+    }
+
+    async fn write_if_unchanged(
+        &self,
+        index: &str,
+        id: &str,
+        doc: Value,
+        (seq_no, primary_term): (i64, i64),
+        more: Option<(&str, &str)>,
+    ) -> Result<(), WriteError> {
         let (seq_no, primary_term) = (seq_no.to_string(), primary_term.to_string());
+        let mut params = vec![("if_seq_no", seq_no.as_str()), ("if_primary_term", primary_term.as_str())];
+        params.extend(more);
         let response = self
-            .send(
-                Method::POST,
-                &[index, "_doc", id],
-                &[("if_seq_no", &seq_no), ("if_primary_term", &primary_term)],
-                Some(&doc),
-            )
+            .send(Method::POST, &[index, "_doc", id], &params, Some(&doc))
             .await
             .map_err(|error| WriteError::Other(error.into()))?;
         let status = response.status();
