@@ -713,6 +713,26 @@ pub async fn overview(state: &AppState) -> Result<Value, Refused> {
     }))
 }
 
+/// What an unconfirmed retirement means and what to do about it, in the
+/// words the token's page shows.
+fn headline(state: &str, outcome: &str) -> String {
+    if outcome.is_empty() {
+        return state.to_string();
+    }
+    if outcome != NO_ANSWER && outcome != UNCLEAR {
+        return format!("{state}: {outcome}");
+    }
+    let next = if outcome == UNCLEAR {
+        " If the answer stays the same, treat the token as still working and remove the placed copies."
+    } else {
+        ""
+    };
+    format!(
+        "{state}: {outcome}. It is not known whether the token still works, so nothing new can be downloaded or placed. \
+         Choose Check again to ask the token service once more.{next}"
+    )
+}
+
 fn retirement_answer(record: &Value) -> Value {
     let r = &record["retirement"];
     let started = r.is_object() || retired(record);
@@ -724,7 +744,7 @@ fn retirement_answer(record: &Value) -> Value {
     let by = if r.is_object() { text(r, "requested_by") } else { text(record, "retired_by") };
     json!({
         "state": state,
-        "headline": if outcome.is_empty() { state.to_string() } else { format!("{state}: {outcome}") },
+        "headline": headline(state, outcome),
         "about": line(&[&format!("asked by {by}"), text(r, "reason")]),
         "requestedAt": text(r, "requested_at"),
         "reason": text(r, "reason"),

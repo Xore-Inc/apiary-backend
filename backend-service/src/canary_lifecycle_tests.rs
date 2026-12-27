@@ -241,6 +241,16 @@ async fn unknown_after_an_error_is_unclear_without_a_record_that_the_pair_was_is
     assert!(out_of_service(&record));
 }
 
+#[test]
+fn an_unconfirmed_retirement_says_what_it_means_and_what_to_do() {
+    for outcome in [NO_ANSWER, UNCLEAR] {
+        let words = headline("retirement unconfirmed", outcome);
+        assert!(words.contains("not known whether the token still works") && words.contains("Check again"), "{words}");
+    }
+    assert!(headline("retirement unconfirmed", UNCLEAR).contains("remove the placed copies"));
+    assert_eq!(headline("retired", ACKNOWLEDGED), format!("retired: {ACKNOWLEDGED}"));
+}
+
 #[tokio::test]
 async fn nothing_is_claimed_when_nothing_was_deleted() {
     // The service does not know the token with this credential.
