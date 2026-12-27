@@ -92,6 +92,7 @@ const ADMIN_READS: &[&str] = &[
     "/api/v1/store/problem-reports",
     "/api/v1/store/canarytokens",
     "/api/v1/canarytokens",
+    "/api/v1/canarytokens/none",
     "/api/v1/canarytokens/none/download",
     "/api/v1/ioc/password/toor",
 ];

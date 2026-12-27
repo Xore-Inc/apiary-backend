@@ -81,6 +81,24 @@ async fn save(state: &AppState, record: &Value) -> Result<(), String> {
     Err("credential save conflict; retry".to_string())
 }
 
+/// APIARY#4474: a bait file was written; which tokens it names now.
+async fn record_token_write(state: &AppState, credential: &Value, content: &str, account: (String, String)) {
+    let Json(all) = list(State(state.clone())).await;
+    let id = credential["id"].as_str().unwrap_or_default();
+    // Every credential that wrote this file: the new text replaces theirs.
+    let mut same_file: Vec<String> = all["credentials"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|other| other["path"] == credential["path"] && other["target"] == credential["target"])
+        .filter_map(|other| other["id"].as_str().map(String::from))
+        .collect();
+    if !same_file.iter().any(|other| other == id) {
+        same_file.push(id.to_string());
+    }
+    crate::canary_lifecycle::record_write(state, &same_file, id, content, account).await;
+}
+
 async fn get(state: &AppState, id: &str) -> Option<Value> {
     state.es.get_doc(INDEX, id).await.ok().flatten()
 }
@@ -331,6 +349,8 @@ pub async fn create(
             "credential was implanted but could not be saved to history -- check before retrying to avoid planting a duplicate".into(),
         ));
     }
+    let account = (body.actor_subject.clone(), body.actor_username.clone());
+    record_token_write(&state, &record, &content, account).await;
     state.audit.log(AuditEvent {
         actor_subject: body.actor_subject,
         actor_username: body.actor_username,
@@ -417,6 +437,8 @@ pub async fn rotate(
             "credential was rotated on the honeypot but the new value could not be saved -- check the honeyfs directly".into(),
         ));
     }
+    let account = (body.actor_subject.clone(), body.actor_username.clone());
+    record_token_write(&state, &record, &content, account).await;
     state.audit.log(AuditEvent {
         actor_subject: body.actor_subject,
         actor_username: body.actor_username,
@@ -472,8 +494,11 @@ pub async fn link_token(
     let token_id = body.token_id.trim().to_string();
     if !token_id.is_empty() {
         let found = state.es.get_doc("dashboard-canarytokens-v1", &token_id).await.ok().flatten();
-        if found.is_none() {
+        let Some(found) = found else {
             return Err((StatusCode::BAD_REQUEST, "unknown canarytoken id".into()));
+        };
+        if crate::canary_lifecycle::out_of_service(&found) {
+            return Err((StatusCode::BAD_REQUEST, "this canarytoken is retired or being retired".into()));
         }
     }
     record["linked_token_id"] = json!(token_id);

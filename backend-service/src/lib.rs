@@ -44,6 +44,7 @@ pub mod attacker_identity;
 pub mod backend_tls;
 pub mod caller_limits;
 pub mod audit;
+pub mod canary_lifecycle;
 pub mod canary_values;
 pub mod canarytokens;
 pub mod charts;
@@ -1317,6 +1318,10 @@ pub fn api_router() -> ContractRouter {
         // APIARY#4522: the canarytoken benchmark's self-test fires and the retirement of its tokens.
         .routes(utoipa_axum::routes!(canarytokens::self_tests))
         .routes(utoipa_axum::routes!(canarytokens::retire))
+        // APIARY#4474, #4475: one token's places, retirement and firings.
+        .routes(utoipa_axum::routes!(canary_lifecycle::detail))
+        .routes(utoipa_axum::routes!(canary_lifecycle::place))
+        .routes(utoipa_axum::routes!(canary_lifecycle::unplace))
         // #1612 misc write paths: honeyfs-implant credential provisioning/
         // rotation (credentials_manager.go/credentials_api.go). Plain HTTP
         // to a WireGuard-reachable URL, no host mount — same tier as

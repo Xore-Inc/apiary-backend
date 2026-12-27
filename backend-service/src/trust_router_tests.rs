@@ -170,6 +170,9 @@ async fn enforce_refuses_a_viewer_whatever_the_role_header_says() {
         ("POST", "/api/v1/alerts/k1/ack"),
         ("POST", "/api/v1/alerts/ack-all"),
         ("POST", "/api/v1/canarytokens"),
+        ("POST", "/api/v1/canarytokens/t1/placements"),
+        ("POST", "/api/v1/canarytokens/t1/placements/pl_1/remove"),
+        ("POST", "/api/v1/canarytokens/t1/retire"),
         ("POST", "/api/v1/config/validate"),
         ("PUT", "/api/v1/preferences"),
         ("POST", "/api/v1/preferences/reset"),
@@ -649,6 +652,11 @@ async fn attribution_on_routes_with_external_dependencies() {
         assert_eq!(status, StatusCode::OK, "{mode:?}: {text}");
         let created = if mode == AssertionMode::Enforce { "alice" } else { "Bob Display" };
         assert_eq!(b.upstream.last("POST", "/dashboard-canarytokens-v1/_doc/tok-1")["created_by"], created, "{mode:?}");
+
+        // The benchmark script retires with no body and no content type: that
+        // still reaches the handler (APIARY#4475).
+        let (status, text) = b.send(Some("admin"), "POST", "/api/v1/canarytokens/none/retire", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{mode:?}: {text}");
     }
 }
 
@@ -860,6 +868,7 @@ async fn enforce_keeps_the_admin_only_reads_from_a_viewer() {
         "/api/v1/store/dead%2Dletters",
         "/api/v1/store/problem%2dreports",
         "/api/v1/canarytokens",
+        "/api/v1/canarytokens/none",
         "/api/v1/canarytokens/none/download",
         "/api/v1/canarytokens/self-tests",
         "/api/v1/store/canarytokens",
@@ -1014,6 +1023,11 @@ async fn a_viewer_reads_a_canarytoken_firing_without_the_token_s_id() {
     assert_eq!((&viewer["tokens"], &viewer["tokensRestricted"]), (&json!([]), &json!(true)));
     assert_eq!((&viewer["triggers"], &viewer["triggersRestricted"]), (&json!([]), &json!(true)));
     assert_eq!(viewer["types"], admin["types"]);
+    // APIARY#4474: a viewer learns no number about the tokens.
+    for key in ["totals", "totalsText", "placements", "triggersTotal"] {
+        assert!(viewer.get(key).is_none(), "{key}: {viewer}");
+    }
+    assert_eq!(admin["totals"]["minted"], 1, "{admin}");
     assert_eq!(admin["triggers"].as_array().map(Vec::len), Some(2), "the firing and the self-test one: {admin}");
     assert_eq!(admin["tokens"].as_array().map(Vec::len), Some(1));
     assert!(admin.get("tokensRestricted").is_none());

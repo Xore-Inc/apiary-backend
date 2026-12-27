@@ -74,7 +74,7 @@ pub const TYPES: &[TokenType] = &[
     TokenType { id: "dns", label: "DNS hostname", description: "A hostname that fires when it is resolved, even when nothing connects to it.", download_fmt: "", content_type: "", filename_suffix: "", requires_upload: false, supports_snippet: false },
 ];
 
-fn base_url() -> Option<String> {
+pub(crate) fn base_url() -> Option<String> {
     let api = std::env::var("CANARYTOKENS_API_URL").ok()?;
     if api.is_empty() {
         return None;
@@ -98,6 +98,11 @@ fn adapter_webhook_url(raw: &str) -> Option<String> {
 
 fn type_info(token_type: &str) -> Option<&'static TokenType> {
     TYPES.iter().find(|entry| entry.id == token_type)
+}
+
+/// Whether a type has a file to download.
+pub(crate) fn has_artifact(token_type: &str) -> bool {
+    type_info(token_type).is_some_and(|info| !info.download_fmt.is_empty())
 }
 
 #[utoipa::path(
@@ -144,6 +149,9 @@ pub struct CreateBody {
     /// family, never `honeypot-v2-*` (no alert, no statistic).
     #[serde(default)]
     pub self_test: bool,
+    /// APIARY#4475: the id of the token this one takes the place of.
+    #[serde(default)]
+    pub replaces: String,
 }
 
 /// APIARY#4522: the memo marker of a self-test (benchmark) token. The adapter
@@ -343,7 +351,7 @@ pub async fn create(
 }
 
 /// One audit line for a change to the tokens: who, what, which, and how it went.
-fn record(state: &AppState, action: &str, account: (String, String), target: String, ok: bool) {
+pub(crate) fn record(state: &AppState, action: &str, account: (String, String), target: String, ok: bool) {
     let (actor_subject, actor_username) = account;
     state.audit.log(crate::audit::AuditEvent {
         actor_subject,
@@ -378,6 +386,12 @@ async fn mint(state: &AppState, body: CreateBody) -> Result<CreatedToken, (Statu
     let info = type_info(&body.token_type)
         .ok_or((StatusCode::BAD_REQUEST, "unsupported token_type".to_string()))?;
     let memo = minted_memo(&body.memo, body.self_test).map_err(|problem| (StatusCode::BAD_REQUEST, problem.to_string()))?;
+    if !body.replaces.is_empty() {
+        let before = state.es.get_doc(CANARY_INDEX, &body.replaces).await.map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
+        if before.is_none() {
+            return Err((StatusCode::BAD_REQUEST, "the token to replace does not exist".to_string()));
+        }
+    }
 
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
@@ -411,13 +425,13 @@ async fn mint(state: &AppState, body: CreateBody) -> Result<CreatedToken, (Statu
         }
         request.json(&payload).send().await
     }
-    .map_err(|error| (StatusCode::BAD_GATEWAY, format!("canarytokens: {error}")))?;
+    .map_err(|error| (StatusCode::BAD_GATEWAY, format!("canarytokens: {}", error.without_url())))?;
 
     let status = response.status();
     let result: Value = response
         .json()
         .await
-        .map_err(|error| (StatusCode::BAD_GATEWAY, format!("canarytokens: malformed generate response: {error}")))?;
+        .map_err(|error| (StatusCode::BAD_GATEWAY, format!("canarytokens: malformed generate response: {}", error.without_url())))?;
     let token = result["token"].as_str().unwrap_or("");
     let auth = result["auth_token"].as_str().unwrap_or("");
     if !status.is_success() || token.is_empty() || auth.is_empty() {
@@ -450,7 +464,7 @@ async fn mint(state: &AppState, body: CreateBody) -> Result<CreatedToken, (Statu
         StatusCode::SERVICE_UNAVAILABLE,
         "canary credential storage is not configured on this host".to_string(),
     ))?;
-    let record = json!({
+    let mut record = json!({
         "id": token,
         "token_type": body.token_type,
         "memo": memo,
@@ -462,6 +476,9 @@ async fn mint(state: &AppState, body: CreateBody) -> Result<CreatedToken, (Statu
         "created_at": created_at,
         "self_test": body.self_test,
     });
+    if !body.replaces.is_empty() {
+        record["replaces"] = json!(body.replaces);
+    }
     state
         .es
         .index_doc_listed(CANARY_INDEX, token, record)
@@ -480,81 +497,46 @@ async fn mint(state: &AppState, body: CreateBody) -> Result<CreatedToken, (Statu
     })
 }
 
+#[derive(Deserialize, Default)]
+pub struct RetireBody {
+    #[serde(default)]
+    pub reason: String,
+}
+
 #[utoipa::path(
     post,
     path = "/api/v1/canarytokens/{id}/retire",
-    summary = "Retire a self-test canarytoken at its upstream authority (APIARY#4522); the record and its fires are kept.",
+    summary = "Retire a canarytoken at the token service (APIARY#4475); the record, its places and its firings are kept. Administrators only, audited.",
     params(
         ("id" = inline(String), Path, description = "Canarytoken id."),
     ),
+    request_body(content = inline(serde_json::Value), description = "`{reason}`; required except for a self-test token, which may be retired with no body."),
     responses(
         (status = 200, description = "Retired (or already retired): the record as stored, credential redacted.", body = inline(serde_json::Value), content_type = "application/json"),
+        (status = 400, description = "Rejected: no reason, or a path or address as the reason.", body = String, content_type = "text/plain"),
         (status = 404, description = "No such record, store, or route for the values given.", body = String, content_type = "text/plain"),
-        (status = 409, description = "Not a self-test token: retiring real tokens is APIARY#4475.", body = String, content_type = "text/plain"),
-        (status = 502, description = "Elasticsearch (or a sibling it proxies) refused or failed the query.", body = String, content_type = "text/plain"),
+        (status = 409, description = "Being retired by another request right now.", body = String, content_type = "text/plain"),
+        (status = 415, description = "The `Content-Type` is not `application/json`; the extractor refused the body before the handler ran.", body = String, content_type = "text/plain"),
+        (status = 422, description = "Well-formed but unprocessable; the extractor refused the body before the handler ran.", body = String, content_type = "text/plain"),
+        (status = 502, description = "Not confirmed: the record says whether nothing was deleted or it is not known. Asking again is safe.", body = String, content_type = "text/plain"),
         (status = 503, description = "A dependency this route needs is not configured or not reachable.", body = String, content_type = "text/plain"),
     ),
     security(("serviceToken" = [])),
 )]
-/// APIARY#4522: a benchmark run retires its tokens when it ends. Only
-/// self-test tokens: retiring a real token needs #4475's lifecycle (pending,
-/// reconciliation, blocked downloads). Upstream `POST /delete` with the
-/// sealed management credential, then `retired_at`/`retired_by` on the
-/// record; a repeat answers the stored record.
+/// APIARY#4475, and APIARY#4522 for the benchmark, which retires its own
+/// tokens with no body and repeats on a 5xx.
 pub async fn retire(
     State(state): State<AppState>,
     binding: crate::trust::ActorBinding,
     Path(id): Path<String>,
+    body: Option<Json<RetireBody>>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     let retired_by = binding.bind("retired_by", crate::trust::ActorField::Username, "")?;
     let account = (binding.bind("actor_subject", crate::trust::ActorField::Subject, "")?, retired_by.clone());
-    let retired = withdraw(&state, &id, retired_by).await;
+    let reason = body.map(|Json(body)| body.reason).unwrap_or_default();
+    let retired = crate::canary_lifecycle::withdraw(&state, &id, &retired_by, &reason).await;
     record(&state, "canarytokens.retire", account, id, retired.is_ok());
     retired.map(Json)
-}
-
-async fn withdraw(state: &AppState, id: &str, retired_by: String) -> Result<Value, (StatusCode, String)> {
-    let record = state
-        .es
-        .get_doc(CANARY_INDEX, id)
-        .await
-        .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?
-        .ok_or((StatusCode::NOT_FOUND, "no such token".to_string()))?;
-    if record["self_test"].as_bool() != Some(true) {
-        return Err((StatusCode::CONFLICT, "only self-test tokens are retired here; retiring real tokens is #4475".into()));
-    }
-    if record["retired_at"].as_str().is_some_and(|at| !at.is_empty()) {
-        return Ok(redact_record(record));
-    }
-    let base = base_url().ok_or((StatusCode::SERVICE_UNAVAILABLE, "not configured".to_string()))?;
-    let auth = open_secret(record["auth_token"].as_str().unwrap_or("")).ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "canary credential could not be read on this host".to_string(),
-    ))?;
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .build()
-        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
-    let upstream = client
-        .post(format!("{base}/delete"))
-        .json(&json!({"token": id, "auth": auth}))
-        .send()
-        .await
-        .map_err(|error| (StatusCode::BAD_GATEWAY, format!("canarytokens: {error}")))?;
-    if !upstream.status().is_success() {
-        return Err((StatusCode::BAD_GATEWAY, format!("canarytokens: delete failed with status {}", upstream.status())));
-    }
-    let retired = json!({"retired_at": chrono::Utc::now().to_rfc3339(), "retired_by": retired_by});
-    state
-        .es
-        .update_doc(CANARY_INDEX, id, retired.clone())
-        .await
-        .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
-    let mut record = record;
-    if let (Some(object), Some(update)) = (record.as_object_mut(), retired.as_object()) {
-        object.extend(update.clone());
-    }
-    Ok(redact_record(record))
 }
 
 #[derive(Deserialize)]
@@ -637,7 +619,7 @@ fn self_test_row(hit: &Value) -> Value {
 /// so the strip has its own test -- the ES document keeps the credential
 /// (create() persists it for download()'s ?auth= use), only responses
 /// drop it.
-fn redact_record(mut record: Value) -> Value {
+pub(crate) fn redact_record(mut record: Value) -> Value {
     if let Some(object) = record.as_object_mut() {
         object.remove("auth_token");
     }
@@ -762,8 +744,8 @@ pub fn page_trigger(row: &Value) -> Value {
 #[utoipa::path(
     get,
     path = "/api/v1/canarytokens/page",
-    summary = "The canarytokens page in one answer: the mintable types, the newest tokens and the last year's firings.",
-    description = "apiary-dashboard#578: the page made three reads and reshaped them itself. The tokens are the store's default page (25, newest first); the firings the newest 50 canarytokens events of the last 365 days, with the newest 50 benchmark (self-test) firings beside them, marked `selfTest` (APIARY#4522). Every firing names its token (`tokenId`). A viewer reads the types alone: `tokens` and `triggers` are empty, and `tokensRestricted` and `triggersRestricted` are true.",
+    summary = "The canarytokens page in one answer: the mintable types, the tokens with their places, the counts over all of them and the last year's firings.",
+    description = "apiary-dashboard#578: the page made three reads and reshaped them itself. The tokens are the newest 1000 (APIARY#4474: with `placement` and `retirement` as text), `placements` the current places, `totals` and `totalsText` count every token; `triggersTotal` counts the real firings; the firings the newest 50 canarytokens events of the last 365 days, with the newest 50 benchmark (self-test) firings beside them, marked `selfTest` (APIARY#4522). Every firing names its token (`tokenId`). A viewer reads the types alone: `tokens` and `triggers` are empty, and `tokensRestricted` and `triggersRestricted` are true.",
     responses(
         (status = 200, description = "Success.", body = inline(serde_json::Value), content_type = "application/json"),
         (status = 502, description = "Elasticsearch refused or failed a query.", body = String, content_type = "text/plain"),
@@ -771,8 +753,6 @@ pub fn page_trigger(row: &Value) -> Value {
     security(("serviceToken" = [])),
 )]
 pub async fn page(State(state): State<AppState>) -> Result<Json<Value>, (StatusCode, String)> {
-    let store: crate::stores::StoreQuery =
-        serde_json::from_value(json!({"offset": 0, "size": 25})).expect("a store query");
     let fired: crate::events::EventsQuery =
         serde_json::from_value(json!({"sensor": "canarytokens", "size": 50, "since": "365d"})).expect("an events query");
     let benchmark = SelfTestQuery { token: String::new(), size: Some(50) };
@@ -783,8 +763,8 @@ pub async fn page(State(state): State<AppState>) -> Result<Json<Value>, (StatusC
     if crate::credential_view::accounts_only() {
         return Ok(Json(json!({"types": types, "tokens": [], "triggers": [], "tokensRestricted": true, "triggersRestricted": true})));
     }
-    let (Json(tokens), Json(fired), benchmark) = tokio::try_join!(
-        crate::stores::generic(State(state.clone()), Path("canarytokens".to_string()), axum::extract::Query(store)),
+    let (tokens, Json(fired), benchmark) = tokio::try_join!(
+        crate::canary_lifecycle::overview(&state),
         crate::events::list(State(state.clone()), axum::extract::Query(fired)),
         async {
             state
@@ -801,11 +781,16 @@ pub async fn page(State(state): State<AppState>) -> Result<Json<Value>, (StatusC
     let mut triggers = rows(&fired, "rows", page_trigger);
     triggers.extend(benchmark["hits"]["hits"].as_array().into_iter().flatten().map(page_self_test));
     triggers.sort_by_key(|a| std::cmp::Reverse(text(a, "triggeredAt")));
-    Ok(Json(json!({
+    let mut page = json!({
         "types": types,
-        "tokens": rows(&tokens, "rows", page_token),
         "triggers": triggers,
-    })))
+        // The real firings of the last year; benchmark firings are listed, not counted.
+        "triggersTotal": fired["total"],
+    });
+    if let (Some(page), Value::Object(tokens)) = (page.as_object_mut(), tokens) {
+        page.extend(tokens);
+    }
+    Ok(Json(page))
 }
 
 /// APIARY#4522: a benchmark (self-test) firing as the page lists it, beside
@@ -929,6 +914,9 @@ pub async fn download(
         .and_then(|hits| hits.first())
         .map(|hit| hit["_source"].clone())
         .ok_or((StatusCode::NOT_FOUND, "no such token".to_string()))?;
+    if crate::canary_lifecycle::out_of_service(&source) {
+        return Err((StatusCode::CONFLICT, "this token is retired or being retired".into()));
+    }
     let token_type = source["token_type"].as_str().unwrap_or("");
     let info = type_info(token_type).ok_or((StatusCode::BAD_REQUEST, "unknown token type".to_string()))?;
     if info.download_fmt.is_empty() {
@@ -938,36 +926,44 @@ pub async fn download(
         StatusCode::SERVICE_UNAVAILABLE,
         "canary credential could not be read on this host".to_string(),
     ))?;
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .build()
-        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
-    let upstream = client
-        .get(format!("{base}/download"))
-        .query(&[("token", id.as_str()), ("auth", auth.as_str()), ("fmt", info.download_fmt)])
-        .send()
-        .await
-        .map_err(|error| (StatusCode::BAD_GATEWAY, format!("canarytokens: {error}")))?;
-    if !upstream.status().is_success() {
-        return Err((StatusCode::BAD_GATEWAY, format!("canarytokens: download failed with status {}", upstream.status())));
-    }
-    let bytes = upstream
-        .bytes()
-        .await
-        .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
+    let bytes = fetch_artifact(&base, &id, &auth, info.download_fmt).await?;
     let filename = format!("canarytoken-{}{}", &id[..id.len().min(12)], info.filename_suffix);
     Ok((
         [
             (header::CONTENT_TYPE, info.content_type.to_string()),
             (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{filename}\"")),
         ],
-        bytes.to_vec(),
+        bytes,
     ))
+}
+
+/// The artifact from the token service. The call's address carries the
+/// token's management credential, so no error names it.
+async fn fetch_artifact(base: &str, id: &str, auth: &str, fmt: &str) -> Result<Vec<u8>, (StatusCode, String)> {
+    let failed = |error: reqwest::Error| (StatusCode::BAD_GATEWAY, format!("canarytokens: {}", error.without_url()));
+    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(20)).build().map_err(failed)?;
+    let upstream = client
+        .get(format!("{base}/download"))
+        .query(&[("token", id), ("auth", auth), ("fmt", fmt)])
+        .send()
+        .await
+        .map_err(failed)?;
+    if !upstream.status().is_success() {
+        return Err((StatusCode::BAD_GATEWAY, format!("canarytokens: download failed with status {}", upstream.status())));
+    }
+    Ok(upstream.bytes().await.map_err(failed)?.to_vec())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_failed_download_names_no_upstream() {
+        let (status, message) = fetch_artifact("http://127.0.0.1:1/root", "tokenid", "s3cretauth", "pdf").await.expect_err("nothing listens");
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(!message.contains("s3cretauth") && !message.contains("tokenid") && !message.contains("127.0.0.1"), "{message}");
+    }
 
     fn image(bytes: &[u8], name: &str, kind: &str) -> CreateBody {
         CreateBody {
@@ -980,6 +976,7 @@ mod tests {
             file_name: name.into(),
             file_content_type: kind.into(),
             self_test: false,
+            replaces: String::new(),
         }
     }
 

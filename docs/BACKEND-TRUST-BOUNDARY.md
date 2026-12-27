@@ -645,11 +645,13 @@ Under `enforce`, for requests on the BFF credential:
   result; the table's `/page` carries none and stays open), raw EML
   (`/api/v1/mail/{id}`), run artifacts (`/api/v1/artifacts/...`),
   `/api/v1/config/history`, the canarytokens (`/api/v1/canarytokens`,
-  `/{id}/download`, `/self-tests`), and the `dead-letters`, `problem-reports`
+  `/{id}`, `/{id}/download`, `/self-tests`), and the `dead-letters`, `problem-reports`
   and `canarytokens` stores. `/api/v1/canarytokens/types` stays a plain read,
   and so does `/api/v1/canarytokens/page`: a viewer's answer has the types,
-  no tokens and no firings (`tokensRestricted` and `triggersRestricted`
-  true). The list is `ADMIN_READ_ROUTES`
+  no tokens, no firings, no placements and no counts (`tokensRestricted`
+  and `triggersRestricted` true). Confirming or removing a placement and
+  retiring a token (APIARY#4474, #4475) are mutations, so admin-only like the
+  rest, and each is audited with the account. The list is `ADMIN_READ_ROUTES`
   and `ADMIN_READ_STORES` in `trust.rs`. Since #4422 a read with no
   assertion is refused there too (401 under `IDENTITY_MODE=enforce`), and no
   service identity reaches them.
