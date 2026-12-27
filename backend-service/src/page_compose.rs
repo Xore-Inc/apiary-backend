@@ -168,7 +168,7 @@ pub async fn settings_page(
         async {
             part(
                 "config",
-                crate::config::get_config(State(state.clone())).await,
+                crate::config::get_config(State(state.clone()), actor.clone()).await,
             )
             .await
         },
