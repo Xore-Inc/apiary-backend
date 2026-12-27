@@ -211,6 +211,8 @@ fn windows(spans: &[Span], min_volume: u64, now: i64) -> Vec<CaptureWindow> {
 
 fn collector_health(collector: &Collector, mut samples: Vec<Sample>, last_ingest: String, now: i64) -> CollectorHealth {
     samples.sort_by_key(|sample| sample.at);
+    // A record read twice by the shipper must not count twice.
+    samples.dedup_by_key(|sample| sample.at);
     let spans = if collector.id == SURICATA.id {
         counter_spans(&samples, collector.interval_s)
     } else {
@@ -387,6 +389,9 @@ mod tests {
         let idle = health((0..4).map(|i| record(1 + i * 900, 0, 0)).collect());
         assert_eq!(idle.state, "insufficient_traffic");
         assert_eq!(health(vec![record(1, 5000, 0)]).state, "incomplete");
+        // Read twice, two records are still half an hour.
+        let twice = health(vec![record(1, 100, 0), record(1, 100, 0), record(901, 100, 0), record(901, 100, 0)]);
+        assert_eq!((twice.windows[0].state.as_str(), twice.windows[0].total), ("incomplete", 200));
     }
 
     #[test]
