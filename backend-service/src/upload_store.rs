@@ -54,6 +54,8 @@ pub enum UploadError {
     TooLarge(u64),
     #[error("the upload is empty")]
     Empty,
+    #[error("this idempotency_key was used for other content")]
+    OtherContent,
     #[error("the upload directory is not available")]
     Unavailable,
     #[error("the upload was interrupted: {0}")]
@@ -74,7 +76,17 @@ fn temp_path(dir: &Path) -> PathBuf {
 
 /// Writes `stream` into `dir` under its SHA-256, refusing more than `max`
 /// bytes. The directory must exist (the host installer creates it).
-pub async fn store_stream<S, E>(mut stream: S, dir: &Path, max: u64) -> Result<Stored, UploadError>
+pub async fn store_stream<S, E>(stream: S, dir: &Path, max: u64) -> Result<Stored, UploadError>
+where
+    S: futures::Stream<Item = Result<axum::body::Bytes, E>> + Unpin,
+    E: std::fmt::Display,
+{
+    store_stream_expecting(stream, dir, max, None).await
+}
+
+/// [`store_stream`] that keeps nothing unless the content has the SHA-256
+/// `expected` names, when it names one (a retry of a finished submission).
+pub async fn store_stream_expecting<S, E>(mut stream: S, dir: &Path, max: u64, expected: Option<&str>) -> Result<Stored, UploadError>
 where
     S: futures::Stream<Item = Result<axum::body::Bytes, E>> + Unpin,
     E: std::fmt::Display,
@@ -107,6 +119,9 @@ where
     file.sync_all().await?;
     drop(file);
     let sha256 = hex(&hasher.finalize());
+    if expected.is_some_and(|expected| expected != sha256) {
+        return Err(UploadError::OtherContent);
+    }
     let path = dir.join(&sha256);
     let created = finish(&temp, &path).await?;
     guard.disarm();
@@ -121,18 +136,20 @@ pub async fn store_bytes(data: &[u8], dir: &Path, max: u64) -> Result<Stored, Up
     store_stream(stream, dir, max).await
 }
 
-/// Renames the finished temporary file to its hash; an existing file with that
-/// hash is kept and the temporary one removed. Readable by the payload
-/// inventory worker (same uid) and the host; never executable.
+/// Publishes the finished temporary file under its hash; an existing file with
+/// that hash is kept. A link, not a rename: of two identical uploads finishing
+/// together exactly one creates the object. Readable by the payload inventory
+/// worker (same uid) and the host; never executable.
 async fn finish(temp: &Path, path: &Path) -> std::io::Result<bool> {
     use std::os::unix::fs::PermissionsExt;
-    if tokio::fs::try_exists(path).await.unwrap_or(false) {
-        tokio::fs::remove_file(temp).await?;
-        return Ok(false);
-    }
     tokio::fs::set_permissions(temp, std::fs::Permissions::from_mode(0o444)).await?;
-    tokio::fs::rename(temp, path).await?;
-    Ok(true)
+    let created = match tokio::fs::hard_link(temp, path).await {
+        Ok(()) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
+        Err(error) => return Err(error),
+    };
+    tokio::fs::remove_file(temp).await?;
+    Ok(created)
 }
 
 struct TempGuard(Option<PathBuf>);

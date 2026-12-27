@@ -136,6 +136,7 @@ pub mod run_viewer_pages;
 pub mod run_viewer_records;
 pub mod run_target;
 pub mod run_tools;
+pub mod upload_ledger;
 pub mod upload_store;
 pub mod live_view;
 pub mod run_share_access;
@@ -1458,6 +1459,7 @@ pub fn api_router() -> ContractRouter {
         // #4222/#4223: operator uploads (admin only, streamed to disk).
         .routes(utoipa_axum::routes!(payload_upload::upload_sample))
         .routes(utoipa_axum::routes!(payload_upload::upload_tool))
+        .routes(utoipa_axum::routes!(upload_ledger::reconciliation))
 }
 
 /// The unauthenticated routes: the two liveness names, readiness, and the

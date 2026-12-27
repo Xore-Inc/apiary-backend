@@ -11877,6 +11877,15 @@
             }
           },
           {
+            "description": "Names this submission (8 to 128 letters, digits, '.', '_', '-'): a retry with the same key and content gets the same receipt (APIARY#4698).",
+            "in": "query",
+            "name": "idempotency_key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "description": "Operator identity the BFF forwards.",
             "in": "header",
             "name": "X-Actor-Username",
@@ -11924,6 +11933,14 @@
             },
             "description": "Not a verified administrator."
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "The idempotency_key was used for other content."
+          },
           "413": {
             "content": {
               "application/json": {
@@ -11946,7 +11963,7 @@
                 "schema": {}
               }
             },
-            "description": "The upload directory is not configured."
+            "description": "The upload directory is not configured, or the upload could not be recorded."
           }
         },
         "security": [
@@ -11959,6 +11976,53 @@
           }
         ],
         "summary": "Upload a new sample or email (.eml/.msg) as an analysis target (#4222). Administrators only; the body is the file, streamed to disk under its SHA-256. An email's attachments become their own payloads and its links URL targets.",
+        "tags": [
+          "stores"
+        ]
+      }
+    },
+    "/api/v1/payloads/upload/reconciliation": {
+      "get": {
+        "operationId": "get_api_v1_payloads_upload_reconciliation",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "The report."
+          },
+          "401": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "The receipts could not be read."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "Where upload receipts and stored files disagree, by count and age (APIARY#4698). Read only; administrators. `available` is false on a service that does not mount the upload directories.",
         "tags": [
           "stores"
         ]
@@ -23146,6 +23210,15 @@
             }
           },
           {
+            "description": "Names this submission; see the sample upload (APIARY#4698).",
+            "in": "query",
+            "name": "idempotency_key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "description": "Operator identity the BFF forwards.",
             "in": "header",
             "name": "X-Actor-Username",
@@ -23190,6 +23263,14 @@
             },
             "description": "Not a verified administrator."
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "The idempotency_key was used for other content."
+          },
           "413": {
             "content": {
               "application/json": {
@@ -23212,7 +23293,7 @@
                 "schema": {}
               }
             },
-            "description": "The tools directory is not configured."
+            "description": "The tools directory is not configured, or the upload could not be recorded."
           }
         },
         "security": [

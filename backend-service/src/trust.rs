@@ -834,6 +834,9 @@ const ADMIN_READ_ROUTES: &[&str] = &[
     // username/password pairs on the overview (#4036).
     "/api/v1/sandbox/vnc",
     "/api/v1/overview/credential-pairs",
+    // What was uploaded for the sandbox, counted against its receipts
+    // (APIARY#4698); uploading is an administrator's.
+    "/api/v1/payloads/upload/reconciliation",
     // Credentials and bait: HoneyFS implants with their bait passwords, and
     // the credential pairs reused across addresses.
     "/api/v1/credentials",
