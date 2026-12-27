@@ -657,6 +657,12 @@ async fn attribution_on_routes_with_external_dependencies() {
         // still reaches the handler (APIARY#4475).
         let (status, text) = b.send(Some("admin"), "POST", "/api/v1/canarytokens/none/retire", None).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{mode:?}: {text}");
+
+        // Refused input is on the audit trail too.
+        let (status, text) = b.send(Some("admin"), "POST", "/api/v1/canarytokens/none/placements",
+            Some(json!({"category": "nonsense", "label": "l", "team": ""}))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{mode:?}: {text}");
+        assert_eq!(b.audited("canarytokens.place")["result"], "error", "{mode:?}");
     }
 }
 

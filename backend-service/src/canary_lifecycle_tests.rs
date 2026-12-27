@@ -54,8 +54,15 @@ fn a_written_file_ends_the_earlier_receipt_and_names_only_what_it_carries() {
 
 #[test]
 fn paths_addresses_and_the_tokens_id_are_refused_as_names() {
-    for bad in ["root/.aws/credentials", r"C:\share", "ops@example.test", "see abcdefghij", "two\nlines"] {
+    let refused = [
+        "root/.aws/credentials", r"C:\share", "ops@example.test", "see abcdefghij", "see ABCDEFGHIJ", "two\nlines",
+        "a\u{202e}b", "a\u{2028}b", "10.0.0.5", "share on 10.0.0.5:445", "(fe80::1)", "files.example.test.", "report.docx",
+    ];
+    for bad in refused {
         assert!(words(bad, "The name", 80, "abcdefghij").is_err(), "{bad}");
+    }
+    for fine in ["finance share", "e.g. the intranet", "floor 3.5", "since 12:30", "team A: mail"] {
+        assert!(words(fine, "The name", 80, "abcdefghij").is_ok(), "{fine}");
     }
     assert!(words(&"x".repeat(81), "The name", 80, "").is_err());
     assert_eq!(words("  Finance share ", "The name", 80, "abcdefghij").expect("fine"), "Finance share");
@@ -113,14 +120,12 @@ struct World {
     docs: HashMap<String, (i64, Value)>,
     /// The service still has the token.
     there: bool,
-    /// The service answers its look-up.
-    reachable: bool,
     /// A delete takes effect.
     deletes: bool,
     /// A delete is answered.
     answers: bool,
-    /// The look-up stops answering once a delete was sent.
-    silent_after_delete: bool,
+    /// Query strings seen by the service.
+    addressed: Vec<String>,
     delete_calls: usize,
 }
 
@@ -130,7 +135,6 @@ async fn world(docs: Vec<Value>) -> (AppState, Service, Shared) {
     let shared: Shared = Arc::new(Mutex::new(World {
         docs: docs.into_iter().map(|d| (d["id"].as_str().expect("id").to_string(), (1, d))).collect(),
         there: true,
-        reachable: true,
         deletes: true,
         answers: true,
         ..Default::default()
@@ -152,20 +156,16 @@ async fn world(docs: Vec<Value>) -> (AppState, Service, Shared) {
 
 fn answer(world: &mut World, method: &str, uri: &axum::http::Uri, body: &str) -> (StatusCode, Value) {
     let path = uri.path();
-    if path == "/service/manage" {
-        return match (world.reachable, world.there) {
-            (false, _) => (StatusCode::BAD_GATEWAY, json!({})),
-            (true, true) => (StatusCode::OK, json!({"canarydrop": {}})),
-            (true, false) => (StatusCode::FORBIDDEN, json!({"detail": "Token not found. Invalid `auth` and `token` pair."})),
-        };
-    }
     if path == "/service/delete" {
         world.delete_calls += 1;
+        world.addressed.extend(uri.query().map(str::to_string));
+        let sent: Value = serde_json::from_str(body).expect("a body");
+        assert!(sent["token"].is_string() && sent["auth"].is_string(), "the credential travels in the body");
+        if !world.there {
+            return (StatusCode::FORBIDDEN, json!({"detail": "Token not found. Invalid `auth` and `token` pair."}));
+        }
         if world.deletes {
             world.there = false;
-        }
-        if world.silent_after_delete {
-            world.reachable = false;
         }
         return if world.answers { (StatusCode::OK, json!({"message": "success"})) } else { (StatusCode::GATEWAY_TIMEOUT, json!({})) };
     }
@@ -203,33 +203,26 @@ async fn an_acknowledged_delete_retires_and_a_repeat_sends_nothing() {
     assert_eq!(shared.lock().expect("world").delete_calls, 1);
 }
 
-#[tokio::test]
-async fn a_lost_answer_is_settled_by_looking() {
-    let (state, service, shared) = world(vec![token("t1")]).await;
-    shared.lock().expect("world").answers = false;
-    let record = retire_it(&state, &service, "ada").await.expect("it is gone");
-    assert_eq!(record["retirement"]["outcome"], GONE);
+/// Nothing listens: a request to it never leaves.
+fn silent() -> Service {
+    Service { base: "http://127.0.0.1:1/root".into(), client: reqwest::Client::new() }
 }
 
 #[tokio::test]
-async fn an_unsettled_delete_stays_unconfirmed_until_the_service_can_be_asked() {
+async fn a_lost_answer_stays_unconfirmed_until_the_service_answers_again() {
     let (state, service, shared) = world(vec![token("t1")]).await;
-    {
-        let mut w = shared.lock().expect("world");
-        w.answers = false;
-        w.silent_after_delete = true;
-    }
+    shared.lock().expect("world").answers = false;
     assert_eq!(retire_it(&state, &service, "ada").await.expect_err("not known").0, StatusCode::BAD_GATEWAY);
     let record = record_of(&shared, "t1");
     assert_eq!(record["retirement"]["state"], "unconfirmed");
     assert!(out_of_service(&record) && !retired(&record));
-    // Still unreachable: nothing more is claimed.
-    retire_it(&state, &service, "bob").await.expect_err("still not known");
+    // Unreachable: the earlier delete stays open, nothing more is claimed.
+    retire_it(&state, &silent(), "bob").await.expect_err("still not known");
     assert_eq!(record_of(&shared, "t1")["retirement"]["state"], "unconfirmed");
-    shared.lock().expect("world").reachable = true;
     let record = retire_it(&state, &service, "bob").await.expect("gone");
+    assert_eq!(record["retirement"]["outcome"], GONE);
     assert_eq!(record["retired_by"], "ada", "who asked first");
-    assert_eq!(shared.lock().expect("world").delete_calls, 1, "the delete was not sent twice");
+    assert!(shared.lock().expect("world").addressed.is_empty(), "nothing travels in an address");
 }
 
 #[tokio::test]
@@ -242,42 +235,35 @@ async fn nothing_is_claimed_when_nothing_was_deleted() {
     assert_eq!((record["retirement"]["outcome"].as_str(), retired(&record)), (Some(UNKNOWN_THERE), false));
 
     // Unreachable before anything was sent: the token is as before.
-    {
-        let mut w = shared.lock().expect("world");
-        w.there = true;
-        w.reachable = false;
-    }
-    retire_it(&state, &service, "ada").await.expect_err("unreachable");
+    shared.lock().expect("world").there = true;
+    retire_it(&state, &silent(), "ada").await.expect_err("unreachable");
     let record = record_of(&shared, "t1");
     assert_eq!(record["retirement"]["outcome"], NOT_REACHED);
     assert!(!out_of_service(&record));
 
-    // The delete is refused: still active, and the next try sends it again.
+    // The delete fails: it may have happened, and the next try sends it again.
     {
         let mut w = shared.lock().expect("world");
-        w.reachable = true;
         w.deletes = false;
         w.answers = false;
     }
-    retire_it(&state, &service, "ada").await.expect_err("not deleted");
-    assert_eq!(record_of(&shared, "t1")["retirement"]["outcome"], NOT_DELETED);
-    assert!(!out_of_service(&record_of(&shared, "t1")));
+    retire_it(&state, &service, "ada").await.expect_err("not known");
+    assert_eq!(record_of(&shared, "t1")["retirement"]["outcome"], NO_ANSWER);
     {
         let mut w = shared.lock().expect("world");
         w.deletes = true;
         w.answers = true;
     }
-    retire_it(&state, &service, "ada").await.expect("retired");
-    assert_eq!(shared.lock().expect("world").delete_calls, 2);
+    let record = retire_it(&state, &service, "ada").await.expect("retired");
+    assert_eq!(record["retirement"]["outcome"], ACKNOWLEDGED);
+    assert_eq!(shared.lock().expect("world").delete_calls, 3);
 }
 
 #[tokio::test]
 async fn a_silent_token_service_leaves_no_credential_in_the_record_or_the_answer() {
     let (state, _, shared) = world(vec![token("t1")]).await;
-    let silent = Service { base: "http://127.0.0.1:1/root".into(), client: reqwest::Client::new() };
-    assert!(matches!(silent.seen("t1", "s3cretauth").await, Seen::Unreachable));
-    assert!(!silent.delete("t1", "s3cretauth").await);
-    let (_, message) = retire_with(&state, &silent, "s3cretauth", "t1", "ada", "leaked").await.expect_err("nothing listens");
+    assert_eq!(silent().delete("t1", "s3cretauth").await, Answer::NotSent);
+    let (_, message) = retire_with(&state, &silent(), "s3cretauth", "t1", "ada", "leaked").await.expect_err("nothing listens");
     let stored = record_of(&shared, "t1").to_string();
     assert!(!message.contains("s3cretauth") && !stored.contains("s3cretauth"), "{message} {stored}");
 }

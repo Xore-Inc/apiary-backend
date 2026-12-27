@@ -139,21 +139,36 @@ fn placement_answer(entry: &Value) -> Value {
     })
 }
 
-/// A short free text an operator types about a token. Paths, addresses and the
-/// token's own id are refused: they are never stored or answered.
+/// A short free text an operator types about a token. Paths, mail, IP and
+/// host addresses and the token's own id are refused: they are never stored or
+/// answered. A dotted word that ends in letters counts as a host name.
 fn words(value: &str, field: &str, most: usize, token_id: &str) -> Result<String, Refused> {
     let value = value.trim();
     let bad = |why: String| Err((StatusCode::BAD_REQUEST, why));
     if value.chars().count() > most {
         return bad(format!("{field} must be at most {most} characters"));
     }
-    if value.chars().any(char::is_control) {
+    // Line and direction marks are not control characters, but change how a line reads.
+    if value.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')) {
         return bad(format!("{field} must be one line of text"));
     }
-    if value.contains(['/', '\\', '@']) || (!token_id.is_empty() && value.contains(token_id)) {
-        return bad(format!("{field} is a short name, not a path or an address"));
+    let names_the_token = !token_id.is_empty() && value.to_lowercase().contains(&token_id.to_lowercase());
+    if value.contains(['/', '\\', '@']) || names_the_token || names_a_host(value) {
+        return bad(format!("{field} must not hold a path or an address"));
     }
     Ok(value.to_string())
+}
+
+/// Whether a word of the text is an IP address or looks like a host name.
+fn names_a_host(value: &str) -> bool {
+    value.split(|c: char| !(c.is_alphanumeric() || matches!(c, '.' | ':' | '-' | '_'))).any(|word| {
+        let word = word.trim_matches(['.', ':', '-']);
+        let bare = word.rsplit_once(':').filter(|(host, port)| host.contains('.') && port.parse::<u16>().is_ok()).map_or(word, |(host, _)| host);
+        bare.parse::<std::net::IpAddr>().is_ok()
+            || bare.rsplit_once('.').is_some_and(|(before, last)| {
+                !before.is_empty() && !before.ends_with('.') && last.chars().count() >= 2 && last.chars().all(char::is_alphabetic)
+            })
+    })
 }
 
 fn push_placement(record: &mut Value, entry: Value) -> Result<(), Refused> {
@@ -289,21 +304,25 @@ pub async fn place(
     Json(body): Json<PlaceBody>,
 ) -> Result<Json<Value>, Refused> {
     let account = account(&binding, "confirmed_by").await?;
-    let category = body.category.trim();
-    if !CATEGORIES.iter().any(|(key, _)| *key == category) {
-        return Err((StatusCode::BAD_REQUEST, "unknown kind of place".into()));
+    // Refused input goes on the audit trail like any other attempt.
+    let done = async {
+        let category = body.category.trim();
+        if !CATEGORIES.iter().any(|(key, _)| *key == category) {
+            return Err((StatusCode::BAD_REQUEST, "unknown kind of place".into()));
+        }
+        let label = words(&body.label, "The name of the place", 80, &id)?;
+        if label.is_empty() {
+            return Err((StatusCode::BAD_REQUEST, "The place needs a short name.".into()));
+        }
+        let team = words(&body.team, "The team", 40, &id)?;
+        let at = now();
+        change(&state, &id, |record| {
+            confirm(record, category, &label, &team, &account.1, &at).map(|(entry, changed)| (changed, (entry, changed)))
+        })
+        .await
     }
-    let label = words(&body.label, "The name of the place", 80, &id)?;
-    if label.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "The place needs a short name.".into()));
-    }
-    let team = words(&body.team, "The team", 40, &id)?;
-    let at = now();
-    let done = change(&state, &id, |record| {
-        confirm(record, category, &label, &team, &account.1, &at).map(|(entry, changed)| (changed, (entry, changed)))
-    })
     .await;
-    canarytokens::record(&state, "canarytokens.place", account, id, done.is_ok());
+    canarytokens::record(&state, "canarytokens.place", account.clone(), id, done.is_ok());
     let (_, (entry, changed)) = done?;
     Ok(Json(json!({"changed": changed, "placement": placement_answer(&entry)})))
 }
@@ -386,13 +405,17 @@ pub async fn record_write(state: &AppState, same_file: &[String], credential: &s
 
 // --- Retiring ---
 
-/// What the token service says about a token.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Seen {
-    Present,
+/// What the token service answered to a delete. The credential travels in the
+/// request body only, never in an address, so no request line carries it.
+#[derive(Debug, PartialEq)]
+enum Answer {
+    Deleted,
     /// Refused as unknown with this credential.
-    Absent,
-    Unreachable,
+    Unknown,
+    /// The request did not reach the service.
+    NotSent,
+    /// Sent, and it is not known whether it happened.
+    Lost,
 }
 
 #[derive(Debug, PartialEq)]
@@ -404,8 +427,7 @@ enum Outcome {
 }
 
 const ACKNOWLEDGED: &str = "the token service acknowledged the delete";
-const GONE: &str = "the token service knew the token before and no longer does";
-const NOT_DELETED: &str = "the token service did not delete it; it is still active";
+const GONE: &str = "the token service no longer knows it, after a delete whose answer was lost";
 const UNKNOWN_THERE: &str = "the token service does not know this token with the stored credential";
 const NOT_REACHED: &str = "the token service could not be reached; nothing was changed";
 const NO_ANSWER: &str = "a delete was sent and it is not known whether it happened";
@@ -447,10 +469,8 @@ fn claim(record: &mut Value, by: &str, reason: &str, at: chrono::DateTime<chrono
     next.insert("reason".into(), first("reason", reason.to_string()));
     next.insert("attempted_at".into(), json!(at.to_rfc3339()));
     next.insert("attempts".into(), Value::Array(attempts));
-    for kept in ["seen_at", "delete_sent_at"] {
-        if let Some(value) = old.get(kept) {
-            next.insert(kept.into(), value.clone());
-        }
+    if let Some(value) = old.get("delete_sent_at") {
+        next.insert("delete_sent_at".into(), value.clone());
     }
     record["retirement"] = Value::Object(next);
     (true, Claim::Go(operation))
@@ -475,7 +495,7 @@ fn finish(record: &mut Value, operation: &str, outcome: &Outcome, at: &str) -> b
             record["retired_at"] = json!(at);
             record["retired_by"] = record["retirement"]["requested_by"].clone();
         }
-        // Seen to be there: an earlier delete is settled, it did not happen.
+        // Nothing was deleted: no delete of this token is open.
         Outcome::Unavailable(_) => {
             if let Some(object) = record["retirement"].as_object_mut() {
                 object.remove("delete_sent_at");
@@ -486,43 +506,32 @@ fn finish(record: &mut Value, operation: &str, outcome: &Outcome, at: &str) -> b
     true
 }
 
-/// Errors of the token service name the address they were for, and that
-/// address carries the token's management credential: it is dropped.
 struct Service {
     base: String,
     client: reqwest::Client,
 }
 
 impl Service {
-    async fn seen(&self, id: &str, auth: &str) -> Seen {
-        let answer = self.client.get(format!("{}/manage", self.base)).query(&[("token", id), ("auth", auth)]).send().await;
-        match answer {
-            Ok(answer) if answer.status().is_success() => Seen::Present,
+    async fn delete(&self, id: &str, auth: &str) -> Answer {
+        let sent = self.client.post(format!("{}/delete", self.base)).json(&json!({"token": id, "auth": auth})).send().await;
+        match sent {
+            Ok(answer) if answer.status().is_success() => Answer::Deleted,
             // The service's own refusal of an unknown token and credential
             // pair; any other 403 is not an answer about the token.
-            Ok(answer) if answer.status() == reqwest::StatusCode::FORBIDDEN => {
-                match answer.text().await {
-                    Ok(body) if body.contains("Token not found") => Seen::Absent,
-                    _ => Seen::Unreachable,
-                }
-            }
-            _ => Seen::Unreachable,
+            Ok(answer) if answer.status() == reqwest::StatusCode::FORBIDDEN => match answer.text().await {
+                Ok(body) if body.contains("Token not found") => Answer::Unknown,
+                _ => Answer::Lost,
+            },
+            Ok(_) => Answer::Lost,
+            Err(error) if error.is_connect() => Answer::NotSent,
+            Err(_) => Answer::Lost,
         }
-    }
-
-    async fn delete(&self, id: &str, auth: &str) -> bool {
-        self.client
-            .post(format!("{}/delete", self.base))
-            .json(&json!({"token": id, "auth": auth}))
-            .send()
-            .await
-            .is_ok_and(|answer| answer.status().is_success())
     }
 }
 
 /// Retires the token at the token service. A repeat on a retired token answers
-/// the stored record; an unfinished retirement is settled by asking the
-/// service before anything is sent again.
+/// the stored record; an unfinished retirement is settled by sending the delete
+/// again, which the service answers either way.
 pub async fn withdraw(state: &AppState, id: &str, by: &str, reason: &str) -> Result<Value, Refused> {
     let missing = |what: &str| (StatusCode::SERVICE_UNAVAILABLE, what.to_string());
     let stored = state
@@ -563,37 +572,28 @@ async fn retire_with(state: &AppState, service: &Service, auth: &str, id: &str, 
         Claim::Go(operation) => operation,
     };
 
-    let outcome = match service.seen(id, auth).await {
-        Seen::Present => {
-            // Written down before the delete leaves: after a crash the next
-            // request knows that it may have happened.
-            let sent = now();
-            let (_, ours) = change(state, id, |record| {
-                if text(&record["retirement"], "operation_id") != operation {
-                    return Ok((false, false));
-                }
-                record["retirement"]["seen_at"] = json!(sent);
-                record["retirement"]["delete_sent_at"] = json!(sent);
-                Ok((true, true))
-            })
-            .await?;
-            if !ours {
-                return Err((StatusCode::CONFLICT, "another request took this retirement over".into()));
-            }
-            if service.delete(id, auth).await {
-                Outcome::Confirmed(ACKNOWLEDGED)
-            } else {
-                match service.seen(id, auth).await {
-                    Seen::Present => Outcome::Unavailable(NOT_DELETED),
-                    Seen::Absent => Outcome::Confirmed(GONE),
-                    Seen::Unreachable => Outcome::Unconfirmed,
-                }
-            }
+    // A delete sent earlier and not answered may have happened.
+    let earlier = !text(&record["retirement"], "delete_sent_at").is_empty();
+    // Written down before the delete leaves: after a crash the next request
+    // knows that it may have happened.
+    let sent = now();
+    let (_, ours) = change(state, id, |record| {
+        if text(&record["retirement"], "operation_id") != operation {
+            return Ok((false, false));
         }
-        Seen::Absent if !text(&record["retirement"], "seen_at").is_empty() => Outcome::Confirmed(GONE),
-        Seen::Absent if text(&record["retirement"], "delete_sent_at").is_empty() => Outcome::Unavailable(UNKNOWN_THERE),
-        Seen::Unreachable if text(&record["retirement"], "delete_sent_at").is_empty() => Outcome::Unavailable(NOT_REACHED),
-        Seen::Absent | Seen::Unreachable => Outcome::Unconfirmed,
+        record["retirement"]["delete_sent_at"] = json!(sent);
+        Ok((true, true))
+    })
+    .await?;
+    if !ours {
+        return Err((StatusCode::CONFLICT, "another request took this retirement over".into()));
+    }
+    let outcome = match service.delete(id, auth).await {
+        Answer::Deleted => Outcome::Confirmed(ACKNOWLEDGED),
+        Answer::Unknown if earlier => Outcome::Confirmed(GONE),
+        Answer::Unknown => Outcome::Unavailable(UNKNOWN_THERE),
+        Answer::NotSent if !earlier => Outcome::Unavailable(NOT_REACHED),
+        Answer::NotSent | Answer::Lost => Outcome::Unconfirmed,
     };
     let done = now();
     let (record, ()) = change(state, id, |record| Ok((finish(record, &operation, &outcome, &done), ()))).await?;
