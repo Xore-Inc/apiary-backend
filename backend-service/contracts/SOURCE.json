@@ -39,8 +39,8 @@
     "repo": "Xore-Inc/APIARY",
     "path": "modules/sensor-catalog.json",
     "why": "what each sensor is and which fields its events have; compiled into the backend",
-    "commit": "0920ed3bf8ff0d1dc790b1954e8ff9fdc923ce36",
-    "sha256": "8807d5b9eee8fca71939495cb891ae5b737191afaa3a38dd4d3e599c339d7fab"
+    "commit": "3b9e399fd1a25f4b4fcda9e1aacd3fe4664838be",
+    "sha256": "3d89fa66b6876864dfcc1bdaf2e2708b7348cb66ee0eeed89ac280b489b292de"
   },
   "elasticsearch/security.json": {
     "repo": "Xore-Inc/APIARY",
