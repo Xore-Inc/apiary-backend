@@ -118,6 +118,7 @@ pub mod payload_static_analysis;
 pub mod mail_upload;
 pub mod payload_upload;
 pub mod run_again;
+pub mod run_groups;
 pub mod run_options;
 pub mod request_explain;
 pub mod run_report_llm;
@@ -1435,6 +1436,11 @@ pub fn api_router() -> ContractRouter {
         .routes(utoipa_axum::routes!(live_view::artifact))
         // apiary-dashboard#683: a run repeated with exactly its settings.
         .routes(utoipa_axum::routes!(run_again::run_again))
+        // APIARY#4674: two runs of one sample with different settings, as one group.
+        .routes(utoipa_axum::routes!(run_groups::create))
+        .routes(utoipa_axum::routes!(run_groups::preview))
+        .routes(utoipa_axum::routes!(run_groups::get))
+        .routes(utoipa_axum::routes!(run_groups::cancel))
         // #4182: what a sandbox analyzer of a run recorded, for the run view.
         .routes(utoipa_axum::routes!(run_records::records))
         .routes(utoipa_axum::routes!(run_tags::list, run_tags::create))

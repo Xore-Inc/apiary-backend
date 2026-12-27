@@ -186,6 +186,54 @@ pub struct WorkbenchRun {
     pub archived_at: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub archived_by: String,
+    /// APIARY#4674: the comparison this run is one side of (run_groups.rs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comparison: Option<RunComparison>,
+}
+
+/// A run's place in a comparison (APIARY#4674). While `stage` is `waiting`
+/// nothing of the run has been handed to an analyzer; it already counts toward
+/// its owner's limits.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct RunComparison {
+    pub id: String,
+    /// "a" or "b".
+    pub member: String,
+    pub label: String,
+    /// The run that has to end before this one starts; empty for the first.
+    pub after: String,
+    /// `waiting`, `starting`, `started`, `cancelled` or `expired`.
+    pub stage: String,
+    /// When the stage last changed (RFC 3339).
+    pub stage_at: String,
+    /// SHA-256 of the guest image when the comparison was submitted and when
+    /// this run started; empty when the host reported none.
+    pub image_planned: String,
+    pub image_started: String,
+}
+
+impl WorkbenchRun {
+    fn comparison_stage(&self) -> &str {
+        self.comparison.as_ref().map(|c| c.stage.as_str()).unwrap_or("")
+    }
+
+    /// Whether the run waits for the other side of its comparison.
+    pub fn is_held(&self) -> bool {
+        self.comparison_stage() == "waiting"
+    }
+
+    /// Whether its requests are being written right now.
+    pub fn is_starting(&self) -> bool {
+        self.comparison_stage() == "starting"
+    }
+
+    pub fn set_comparison_stage(&mut self, stage: &str, now: &str) {
+        if let Some(comparison) = &mut self.comparison {
+            comparison.stage = stage.into();
+            comparison.stage_at = now.into();
+        }
+    }
 }
 
 /// Archives or restores `run` for `actor` (apiary-dashboard#607). False when

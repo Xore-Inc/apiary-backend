@@ -121,6 +121,21 @@ impl IntoResponse for Refusal {
 }
 
 impl Windows {
+    /// `take` for `n` requests that only make sense together: all or none.
+    fn take_all(&self, kind: Kind, caller: &str, n: usize, now: Instant) -> Result<Vec<Slot>, Limited> {
+        let mut slots = Vec::with_capacity(n);
+        for _ in 0..n {
+            match self.take(kind, caller, now) {
+                Ok(slot) => slots.push(slot),
+                Err(limited) => {
+                    slots.into_iter().for_each(|slot| self.give_back(slot));
+                    return Err(limited);
+                }
+            }
+        }
+        Ok(slots)
+    }
+
     fn take(&self, kind: Kind, caller: &str, now: Instant) -> Result<Slot, Limited> {
         let mut book = locked(&self.book);
         // An account with nothing left in the window is forgotten.
@@ -154,6 +169,11 @@ fn windows() -> &'static Windows {
 /// Counts one request against the account.
 pub fn take(kind: Kind, caller: &str) -> Result<Slot, Limited> {
     windows().take(kind, caller, Instant::now())
+}
+
+/// Counts `n` requests that only make sense together: all of them or none.
+pub fn take_all(kind: Kind, caller: &str, n: usize) -> Result<Vec<Slot>, Limited> {
+    windows().take_all(kind, caller, n, Instant::now())
 }
 
 /// Uncounts a request that started nothing.
@@ -253,6 +273,19 @@ mod tests {
         windows.take(Kind::Run, "bob", start + Duration::from_secs(100)).expect("own window");
         windows.take(Kind::GhidraSubmit, "alice", start + Duration::from_secs(100)).expect("own window");
         windows.take(Kind::Run, "alice", start + WINDOW).expect("the first one has left the window");
+    }
+
+    #[test]
+    fn requests_that_belong_together_are_counted_all_or_not_at_all() {
+        let windows = Windows::default();
+        let now = Instant::now();
+        for _ in 0..PER_WINDOW - 1 {
+            windows.take(Kind::Run, "alice", now).expect("within the limit");
+        }
+        windows.take_all(Kind::Run, "alice", 2, now).unwrap_err();
+        // The one that is left was not used up by the refusal.
+        assert_eq!(windows.take_all(Kind::Run, "alice", 1, now).unwrap().len(), 1);
+        windows.take(Kind::Run, "alice", now).unwrap_err();
     }
 
     #[test]
