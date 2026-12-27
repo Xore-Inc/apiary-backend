@@ -92,6 +92,8 @@ pub enum Kind {
     Domain,
     /// A captured URL, matched exactly: only the downloaded lists know URLs.
     Url,
+    /// A network, by its AS number: only the downloaded lists know networks.
+    Asn,
 }
 
 /// The longest URL asked about; a longer one is no list entry.
@@ -150,12 +152,16 @@ pub fn bodies(kind: Kind, values: &[String]) -> (Value, Value) {
         Kind::Ip => "network",
         Kind::Sha256 => "sha256",
         Kind::Domain => "domain",
-        Kind::Url => "value",
+        Kind::Url | Kind::Asn => "value",
     };
     let mut query = json!({"terms": {field: values}});
-    if kind == Kind::Url {
+    if let Some(row_type) = match kind {
+        Kind::Url => Some("url"),
+        Kind::Asn => Some("asn"),
+        _ => None,
+    } {
         // `value` also holds the addresses and names of other rows.
-        query = json!({"bool": {"filter": [{"term": {"type": "url"}}, query]}});
+        query = json!({"bool": {"filter": [{"term": {"type": row_type}}, query]}});
     }
     let ioc = json!({
         "size": HIT_CAP,
@@ -284,7 +290,7 @@ pub fn assemble(kind: Kind, values: &[String], rep_rows: &[Value], ioc_rows: &[V
                 }
             }
             // A path's case is part of the address.
-            Kind::Url => {
+            Kind::Url | Kind::Asn => {
                 let key = text(&row["value"]);
                 if values.contains(&key) {
                     add(&key, feed_entry(row));
@@ -358,6 +364,7 @@ pub fn parse_list(kind: Kind, raw: &str) -> Result<Vec<String>, String> {
     for entry in entries {
         let value = match kind {
             Kind::Url => return Err("url: not a list".into()),
+            Kind::Asn => entry.parse::<u32>().map(|n| n.to_string()).map_err(|_| "asns: not an AS number".to_string())?,
             Kind::Ip => entry.parse::<IpAddr>().map(|ip| ip.to_string()).map_err(|_| "ips: not an IP address".to_string())?,
             Kind::Sha256 => {
                 let v = entry.to_lowercase();
@@ -379,22 +386,24 @@ pub struct ReputationQuery {
     pub hashes: Option<String>,
     pub domains: Option<String>,
     pub url: Option<String>,
+    pub asns: Option<String>,
 }
 
-#[utoipa::path(get, path = "/api/v1/reputation", summary = "Reputation of IP addresses, payload SHA-256 hashes, domains and captured URLs: every upstream feed and lookup service that knows them (#4339).",
+#[utoipa::path(get, path = "/api/v1/reputation", summary = "Reputation of IP addresses, payload SHA-256 hashes, domains, captured URLs and networks: every upstream feed and lookup service that knows them (#4339).",
     params(
         ("ips" = inline(Option<String>), Query, description = "Comma-separated IP addresses, at most 100."),
         ("hashes" = inline(Option<String>), Query, description = "Comma-separated SHA-256 hashes, at most 100."),
         ("domains" = inline(Option<String>), Query, description = "Comma-separated domain names, at most 100."),
-        ("url" = inline(Option<String>), Query, description = "One captured URL, matched exactly against the downloaded URL lists.")
+        ("url" = inline(Option<String>), Query, description = "One captured URL, matched exactly against the downloaded URL lists."),
+        ("asns" = inline(Option<String>), Query, description = "Comma-separated AS numbers (digits only), at most 100.")
     ),
     responses(
         (status = 200, description = "{checked_at, rows: {<indicator>: {level (malicious|suspicious|benign|unknown), flagged, sources: [{source, kind (feed|lookup), verdict, score, summary, version, looked_up_at, reference, malware, tags, pulses: [{id, name, url}], ports, cves, details}]}}}. An indicator no source knows is absent.", body = inline(serde_json::Value), content_type = "application/json"),
-        (status = 400, description = "A value is not an address, hash or domain, or a list or the URL is too long.", body = String),
+        (status = 400, description = "A value is not an address, hash, domain or AS number, or a list or the URL is too long.", body = String),
     ), security(("serviceToken" = [])))]
 pub async fn reputation(State(state): State<AppState>, Query(query): Query<ReputationQuery>) -> Result<Json<Value>, (StatusCode, String)> {
     let mut rows = serde_json::Map::new();
-    for (kind, raw) in [(Kind::Ip, &query.ips), (Kind::Sha256, &query.hashes), (Kind::Domain, &query.domains), (Kind::Url, &query.url)] {
+    for (kind, raw) in [(Kind::Ip, &query.ips), (Kind::Sha256, &query.hashes), (Kind::Domain, &query.domains), (Kind::Url, &query.url), (Kind::Asn, &query.asns)] {
         let values = parse_list(kind, raw.as_deref().unwrap_or("")).map_err(|message| (StatusCode::BAD_REQUEST, message))?;
         for (value, rep) in lookup(&state, kind, &values).await {
             rows.insert(value, serde_json::to_value(rep).unwrap_or(Value::Null));
@@ -506,5 +515,21 @@ mod tests {
         assert_eq!(row["level"], "malicious", "{out}");
         let sources: Vec<&str> = row["sources"].as_array().unwrap().iter().map(|s| s["source"].as_str().unwrap()).collect();
         assert_eq!(sources, vec!["urlhaus"]);
+    }
+
+    #[tokio::test]
+    async fn a_listed_network_is_answered_by_its_number() {
+        let docs = vec![
+            (IOC_INDEX, "1", json!({"source": "spamhaus-asndrop", "type": "asn", "value": "64500", "verdict": "malicious", "threat": "network on Spamhaus ASN-DROP: EXAMPLE"})),
+            // The same text in a row of another kind is not this network.
+            (IOC_INDEX, "2", json!({"source": "other", "type": "domain", "value": "64501", "verdict": "malicious"})),
+        ];
+        let state = crate::caller_limits_router_tests::state(&crate::test_store::serve(docs).await);
+        let query = ReputationQuery { asns: Some("64500,64501".into()), ..Default::default() };
+        let Json(out) = reputation(State(state), Query(query)).await.unwrap();
+        assert_eq!(out["rows"]["64500"]["level"], "malicious", "{out}");
+        assert_eq!(out["rows"]["64500"]["sources"][0]["source"], "spamhaus-asndrop");
+        assert!(out["rows"].get("64501").is_none(), "{out}");
+        assert!(parse_list(Kind::Asn, "AS64500").is_err());
     }
 }

@@ -14933,6 +14933,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "Comma-separated AS numbers (digits only), at most 100.",
+            "in": "query",
+            "name": "asns",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -14952,7 +14961,7 @@
                 }
               }
             },
-            "description": "A value is not an address, hash or domain, or a list or the URL is too long."
+            "description": "A value is not an address, hash, domain or AS number, or a list or the URL is too long."
           },
           "401": {
             "content": {
@@ -14974,7 +14983,7 @@
             "serviceToken": []
           }
         ],
-        "summary": "Reputation of IP addresses, payload SHA-256 hashes, domains and captured URLs: every upstream feed and lookup service that knows them (#4339).",
+        "summary": "Reputation of IP addresses, payload SHA-256 hashes, domains, captured URLs and networks: every upstream feed and lookup service that knows them (#4339).",
         "tags": [
           "other"
         ]
