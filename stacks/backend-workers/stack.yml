@@ -70,7 +70,7 @@ x-es-ca: &es-ca
 services:
   # hp-apiary-worker: the ES write loops (#1610).
   worker:
-    image: ghcr.io/xore-inc/honeypot-backend-service@sha256:aa43d5a147a8f012488e2f1f19ae39c3ccfef968246c7e4d26801a072b351712
+    image: ghcr.io/xore-inc/honeypot-backend-service@sha256:daa88484472245bbc084bd33d25d8e63f7ee71fe2c385ce74665337fbbf390e1
     environment:
       LISTEN_ADDR: 127.0.0.1:8099
       ELASTICSEARCH_URL: https://elasticsearch:9200
@@ -211,7 +211,7 @@ services:
 
   # hp-apiary-worker-importer: result spools and capture side files into ES.
   importer:
-    image: ghcr.io/xore-inc/honeypot-backend-service@sha256:aa43d5a147a8f012488e2f1f19ae39c3ccfef968246c7e4d26801a072b351712
+    image: ghcr.io/xore-inc/honeypot-backend-service@sha256:daa88484472245bbc084bd33d25d8e63f7ee71fe2c385ce74665337fbbf390e1
     environment:
       LISTEN_ADDR: 127.0.0.1:8098
       ELASTICSEARCH_URL: https://elasticsearch:9200
@@ -309,7 +309,7 @@ services:
   # hp-apiary-worker-enrichment: sensor logs in, enriched copies out; no
   # network at all.
   enrichment:
-    image: ghcr.io/xore-inc/honeypot-backend-service@sha256:aa43d5a147a8f012488e2f1f19ae39c3ccfef968246c7e4d26801a072b351712
+    image: ghcr.io/xore-inc/honeypot-backend-service@sha256:daa88484472245bbc084bd33d25d8e63f7ee71fe2c385ce74665337fbbf390e1
     environment:
       # Loopback only, as under network_mode: none (the image default is
       # 0.0.0.0:8081).
@@ -353,7 +353,7 @@ services:
 
   # hp-apiary-worker-payload-inventory: the payload stores into ES.
   payload-inventory:
-    image: ghcr.io/xore-inc/honeypot-backend-service@sha256:aa43d5a147a8f012488e2f1f19ae39c3ccfef968246c7e4d26801a072b351712
+    image: ghcr.io/xore-inc/honeypot-backend-service@sha256:daa88484472245bbc084bd33d25d8e63f7ee71fe2c385ce74665337fbbf390e1
     environment:
       LISTEN_ADDR: 127.0.0.1:8097
       ELASTICSEARCH_URL: https://elasticsearch:9200
@@ -418,7 +418,7 @@ services:
   # hp-apiary-cowrie-download-readable: makes Cowrie's tmp* downloads
   # world-readable for the readers above.
   cowrie-download-readable:
-    image: ghcr.io/xore-inc/honeypot-backend-service@sha256:aa43d5a147a8f012488e2f1f19ae39c3ccfef968246c7e4d26801a072b351712
+    image: ghcr.io/xore-inc/honeypot-backend-service@sha256:daa88484472245bbc084bd33d25d8e63f7ee71fe2c385ce74665337fbbf390e1
     user: "2000:2000"
     entrypoint: ["/bin/sh", "-c"]
     command:
