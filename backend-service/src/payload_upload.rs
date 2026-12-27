@@ -481,6 +481,20 @@ mod tests {
         assert_eq!(s.upload("bad key", Body::from("inert")).await.unwrap_err(), StatusCode::BAD_REQUEST);
     }
 
+    /// The attempt that did not create the file finishes the receipt first.
+    #[tokio::test]
+    async fn new_is_kept_when_the_other_attempt_finishes_first() {
+        let s = Setup::new("order").await;
+        let es = &s.state.es;
+        let doc = json!({"uploaded_at": "2026-12-27T12:00:00Z"});
+        let first = upload_ledger::open(es, Kind::Sample, "sub-a", "submission-1", doc.clone()).await.unwrap();
+        let second = upload_ledger::open(es, Kind::Sample, "sub-a", "submission-1", doc).await.unwrap();
+        let sha = "a".repeat(64);
+        assert!(second.complete(es, json!({"sha256": sha, "new": false})).await.unwrap());
+        assert!(first.complete(es, json!({"sha256": sha, "new": true})).await.unwrap());
+        assert_eq!(s.store.receipts()[0].1["new"], true);
+    }
+
     #[tokio::test]
     async fn an_interrupted_submission_is_not_counted_and_a_retry_completes_it() {
         let s = Setup::new("interrupted").await;

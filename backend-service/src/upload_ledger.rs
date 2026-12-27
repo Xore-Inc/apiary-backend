@@ -125,7 +125,17 @@ impl Receipt {
                 break;
             };
             if doc["state"] == "stored" {
-                return if doc["sha256"] == fields["sha256"] { Ok(true) } else { Err(LedgerError::OtherContent) };
+                if doc["sha256"] != fields["sha256"] {
+                    return Err(LedgerError::OtherContent);
+                }
+                // Of two attempts at once one created the file, and either
+                // may finish the receipt first: "new" holds once one saw it.
+                if fields["new"] == true && doc["new"] == false {
+                    if let Err(error) = es.update_doc(self.index, &self.id, json!({"new": true})).await {
+                        tracing::warn!(index = self.index, "upload receipt not updated: {error:?}");
+                    }
+                }
+                return Ok(true);
             }
             if let (Some(doc), Some(fields)) = (doc.as_object_mut(), fields.as_object()) {
                 doc.extend(fields.clone());
