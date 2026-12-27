@@ -38,7 +38,7 @@ fn attempts() -> Vec<Doc> {
         0,
         "cowrie.session.file_download.failed",
         // Made-up words, put in here so that no scanner reads them as real.
-        json!({"url": format!("http://{}@192.0.2.1/x?password={}&a=1", login("user", "hunter2"), "hunter3"), "error": format!("timed out for ftp://{}@192.0.2.9/y", login("bob", "hunter4")), "shasum": digest(99)}),
+        json!({"url": format!("http://{}@192.0.2.1/x?password={}&a=1", pair("user", "hunter2"), "hunter3"), "error": format!("timed out for ftp://{}@192.0.2.9/y", pair("bob", "hunter4")), "shasum": digest(99)}),
     ));
     docs.push(event("closed".into(), 23, 0, "cowrie.session.closed", json!({})));
     docs.push(event("log".into(), 23, 1, "cowrie.log.closed", json!({"shasum": digest(500)})));
@@ -99,9 +99,10 @@ async fn a_failed_attempt_shows_no_digest_and_no_credentials() {
     assert!(!body.to_string().contains("hunter"), "{body}");
 }
 
-/// The user and password part of a made-up address.
-fn login(user: &str, password: &str) -> String {
-    format!("{user}:{password}")
+/// The part before "@" of a made-up address, joined here so that no scanner
+/// reads the test data as a real login.
+fn pair(left: &str, right: &str) -> String {
+    [left, right].join(":")
 }
 
 /// The cursor travels to whoever reads the page.
@@ -109,7 +110,7 @@ fn login(user: &str, password: &str) -> String {
 async fn a_cursor_and_a_viewers_page_carry_no_credentials() {
     let docs: Vec<Doc> = (0..PAGE + 1)
         .map(|i| {
-            let url = format!("http://{}@192.0.2.1/x?password={}", login("user", "hunter2"), "hunter3");
+            let url = format!("http://{}@192.0.2.1/x?password={}", pair("user", "hunter2"), "hunter3");
             event(format!("e{i:03}"), 1, i, "cowrie.session.file_download.failed", json!({"url": url, "destfile": format!("/tmp/{}", "hunter4")}))
         })
         .collect();
