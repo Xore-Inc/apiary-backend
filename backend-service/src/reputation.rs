@@ -90,7 +90,12 @@ pub enum Kind {
     Ip,
     Sha256,
     Domain,
+    /// A captured URL, matched exactly: only the downloaded lists know URLs.
+    Url,
 }
+
+/// The longest URL asked about; a longer one is no list entry.
+const URL_MAX: usize = 2048;
 
 fn rank(verdict: &str) -> u8 {
     match verdict {
@@ -145,10 +150,16 @@ pub fn bodies(kind: Kind, values: &[String]) -> (Value, Value) {
         Kind::Ip => "network",
         Kind::Sha256 => "sha256",
         Kind::Domain => "domain",
+        Kind::Url => "value",
     };
+    let mut query = json!({"terms": {field: values}});
+    if kind == Kind::Url {
+        // `value` also holds the addresses and names of other rows.
+        query = json!({"bool": {"filter": [{"term": {"type": "url"}}, query]}});
+    }
     let ioc = json!({
         "size": HIT_CAP,
-        "query": {"terms": {field: values}},
+        "query": query,
         "_source": ["source", "type", "value", "network", "verdict", "threat", "malware", "tags", "confidence", "reference", "ioc_version", "first_seen", "last_seen",
                     "pulse_id", "pulse_name", "pulse_url", "pulse_author"],
     });
@@ -272,6 +283,13 @@ pub fn assemble(kind: Kind, values: &[String], rep_rows: &[Value], ioc_rows: &[V
                     add(&key, feed_entry(row));
                 }
             }
+            // A path's case is part of the address.
+            Kind::Url => {
+                let key = text(&row["value"]);
+                if values.contains(&key) {
+                    add(&key, feed_entry(row));
+                }
+            }
         }
     }
     per.into_iter()
@@ -324,6 +342,14 @@ fn dedupe(values: impl Iterator<Item = String>) -> Vec<String> {
 /// IPv4/IPv6 addresses in canonical spelling, a SHA-256 in lower case, a domain
 /// in lower case; anything else is a 400.
 pub fn parse_list(kind: Kind, raw: &str) -> Result<Vec<String>, String> {
+    // A URL may hold a comma, so it is one value, never a list.
+    if kind == Kind::Url {
+        return match raw.len() {
+            0 => Ok(vec![]),
+            1..=URL_MAX => Ok(vec![raw.to_string()]),
+            _ => Err("url: too long".into()),
+        };
+    }
     let entries: Vec<&str> = raw.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
     if entries.len() > MAX_VALUES {
         return Err(format!("at most {MAX_VALUES} values per kind"));
@@ -331,6 +357,7 @@ pub fn parse_list(kind: Kind, raw: &str) -> Result<Vec<String>, String> {
     let mut out = Vec::with_capacity(entries.len());
     for entry in entries {
         let value = match kind {
+            Kind::Url => return Err("url: not a list".into()),
             Kind::Ip => entry.parse::<IpAddr>().map(|ip| ip.to_string()).map_err(|_| "ips: not an IP address".to_string())?,
             Kind::Sha256 => {
                 let v = entry.to_lowercase();
@@ -351,21 +378,23 @@ pub struct ReputationQuery {
     pub ips: Option<String>,
     pub hashes: Option<String>,
     pub domains: Option<String>,
+    pub url: Option<String>,
 }
 
-#[utoipa::path(get, path = "/api/v1/reputation", summary = "Reputation of IP addresses, payload SHA-256 hashes and domains: every upstream feed and lookup service that knows them (#4339).",
+#[utoipa::path(get, path = "/api/v1/reputation", summary = "Reputation of IP addresses, payload SHA-256 hashes, domains and captured URLs: every upstream feed and lookup service that knows them (#4339).",
     params(
         ("ips" = inline(Option<String>), Query, description = "Comma-separated IP addresses, at most 100."),
         ("hashes" = inline(Option<String>), Query, description = "Comma-separated SHA-256 hashes, at most 100."),
-        ("domains" = inline(Option<String>), Query, description = "Comma-separated domain names, at most 100.")
+        ("domains" = inline(Option<String>), Query, description = "Comma-separated domain names, at most 100."),
+        ("url" = inline(Option<String>), Query, description = "One captured URL, matched exactly against the downloaded URL lists.")
     ),
     responses(
         (status = 200, description = "{checked_at, rows: {<indicator>: {level (malicious|suspicious|benign|unknown), flagged, sources: [{source, kind (feed|lookup), verdict, score, summary, version, looked_up_at, reference, malware, tags, pulses: [{id, name, url}], ports, cves, details}]}}}. An indicator no source knows is absent.", body = inline(serde_json::Value), content_type = "application/json"),
-        (status = 400, description = "A value is not an address, hash or domain, or a list is too long.", body = String),
+        (status = 400, description = "A value is not an address, hash or domain, or a list or the URL is too long.", body = String),
     ), security(("serviceToken" = [])))]
 pub async fn reputation(State(state): State<AppState>, Query(query): Query<ReputationQuery>) -> Result<Json<Value>, (StatusCode, String)> {
     let mut rows = serde_json::Map::new();
-    for (kind, raw) in [(Kind::Ip, &query.ips), (Kind::Sha256, &query.hashes), (Kind::Domain, &query.domains)] {
+    for (kind, raw) in [(Kind::Ip, &query.ips), (Kind::Sha256, &query.hashes), (Kind::Domain, &query.domains), (Kind::Url, &query.url)] {
         let values = parse_list(kind, raw.as_deref().unwrap_or("")).map_err(|message| (StatusCode::BAD_REQUEST, message))?;
         for (value, rep) in lookup(&state, kind, &values).await {
             rows.insert(value, serde_json::to_value(rep).unwrap_or(Value::Null));
@@ -460,5 +489,22 @@ mod tests {
         assert!(parse_list(Kind::Domain, "bad domain.com").is_err());
         let many = (0..=MAX_VALUES).map(|i| format!("10.0.0.{i}")).collect::<Vec<_>>().join(",");
         assert!(parse_list(Kind::Ip, &many).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_captured_download_address_is_looked_up_in_the_url_lists() {
+        let url = "http://192.0.2.9/Bin/x.sh?a=1,2";
+        let docs = vec![
+            (IOC_INDEX, "1", json!({"source": "urlhaus", "type": "url", "value": url, "domain": "192.0.2.9", "verdict": "malicious", "threat": "malware_download", "ioc_version": "v1"})),
+            // Another path on the same server is not this address.
+            (IOC_INDEX, "2", json!({"source": "openphish", "type": "url", "value": "http://192.0.2.9/bin/x.sh?a=1,2", "domain": "192.0.2.9", "verdict": "malicious"})),
+        ];
+        let state = crate::caller_limits_router_tests::state(&crate::test_store::serve(docs).await);
+        let query = axum::extract::Query::try_from_uri(&format!("/api/v1/reputation?url={}", crate::services_control::urlencode(url)).parse().unwrap()).unwrap();
+        let Json(out) = reputation(State(state), query).await.unwrap();
+        let row = &out["rows"][url];
+        assert_eq!(row["level"], "malicious", "{out}");
+        let sources: Vec<&str> = row["sources"].as_array().unwrap().iter().map(|s| s["source"].as_str().unwrap()).collect();
+        assert_eq!(sources, vec!["urlhaus"]);
     }
 }
