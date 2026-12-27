@@ -310,23 +310,26 @@ fn sandbox_request_roots() -> Vec<Root> {
 /// directory wins, mirrors Go). Also computes `incomplete` the same way
 /// normalizeSandboxResult does, since the source JSON doesn't carry it
 /// (Go's own json:"-" tag).
-fn local_sandbox_results() -> Vec<Value> {
+///
+/// Only files written since `since_ms` are read, and one at a time: a results
+/// folder only grows, and a listing with content stops filling it in once a
+/// total budget is spent, so new results went missing.
+fn local_sandbox_results(since_ms: i64) -> Vec<Value> {
     let mut rows = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    let filter = ListFilter { suffix: ".json".into(), ..Default::default() }.with_content(MAX_SPOOL_READ_BYTES);
+    let filter = ListFilter { suffix: ".json".into(), ..Default::default() };
     for root in sandbox_results_roots() {
         let Ok(entries) = host().list(root, &filter) else {
             continue;
         };
         for entry in entries {
-            if !(entry.name.starts_with("linux-") || entry.name.starts_with("windows-")) {
+            if !is_result_since(&entry.name, entry.size, entry.modified_ms, since_ms) {
                 continue;
             }
+            let body = host().read(root, &entry.name, MAX_SPOOL_READ_BYTES).ok();
             // Envelope only (#4196): the timeline and event lists are never built.
-            let Some(mut value) = entry
-                .content
-                .as_deref()
-                .and_then(|body| result_envelope::parse(body, SANDBOX_FIELDS))
+            let Some(mut value) = body
+                .and_then(|(body, _)| result_envelope::parse(&body, SANDBOX_FIELDS))
                 .map(Value::Object)
             else {
                 continue;
@@ -352,6 +355,21 @@ fn local_sandbox_results() -> Vec<Value> {
         }
     }
     rows
+}
+
+/// Whether a listed file can hold a result for a run made at `since_ms`: a
+/// sandbox result by name, small enough to read whole, and not older than the
+/// run. A file without a readable time is read.
+fn is_result_since(name: &str, size: u64, modified_ms: Option<i64>, since_ms: i64) -> bool {
+    (name.starts_with("linux-") || name.starts_with("windows-"))
+        && size <= MAX_SPOOL_READ_BYTES
+        && modified_ms.is_none_or(|at| at >= since_ms)
+}
+
+/// A result is written after its run is made; the hour before covers clock
+/// steps. An unreadable time reads everything.
+fn results_since_ms(run_created_at: &str) -> i64 {
+    chrono::DateTime::parse_from_rfc3339(run_created_at).map_or(0, |made| made.timestamp_millis() - 3_600_000)
 }
 
 /// loadSandboxStatus: merges every configured backend's status.json
@@ -993,7 +1011,8 @@ pub fn reconcile_run(run: WorkbenchRun) -> (WorkbenchRun, bool) {
     {
         return (run, false);
     }
-    reconcile_observations(run, &local_sandbox_results(), &sandbox_status())
+    let results = local_sandbox_results(results_since_ms(&run.created_at));
+    reconcile_observations(run, &results, &sandbox_status())
 }
 
 fn reconcile_observations(mut run: WorkbenchRun, sandbox_results: &[Value], status: &Value) -> (WorkbenchRun, bool) {
@@ -2623,6 +2642,19 @@ mod tests {
 
 #[cfg(test)]
 mod named_result_tests {
+    #[test]
+    fn results_are_read_by_age_and_size_not_by_the_folders_total() {
+        let since = results_since_ms("2026-12-27T00:00:00Z");
+        let made = since + 3_600_000;
+        // However much the folder already holds, a new result is read.
+        assert!(is_result_since("windows-new.json", 1_000_000, Some(made + 1), since));
+        assert!(is_result_since("linux-new.json", MAX_SPOOL_READ_BYTES, None, since));
+        assert!(!is_result_since("windows-old.json", 1, Some(since - 1), since));
+        assert!(!is_result_since("windows-huge.json", MAX_SPOOL_READ_BYTES + 1, Some(made), since));
+        assert!(!is_result_since("status.json", 1, Some(made), since));
+        assert_eq!(results_since_ms("not a time"), 0);
+    }
+
     use super::*;
 
     /// #4667: "capa timed out" used to read as "0 capa capabilit(ies)".
