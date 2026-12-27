@@ -25,10 +25,13 @@ fn download(id: &str, second: usize, micros: usize, n: usize) -> Doc {
     event(id.into(), second, micros, "cowrie.session.file_download", json!({"url": format!("http://192.0.2.1/{n}"), "shasum": digest(n)}))
 }
 
-/// The case of the issue's review: 21 files, one failed attempt, one retry of a
-/// file already fetched, which arrives after the session closed.
+/// The case of the issue's review: 21 files (one of them uploaded), one failed
+/// attempt, one retry of a file already fetched, which arrives after the session
+/// closed.
 fn attempts() -> Vec<Doc> {
-    let mut docs: Vec<Doc> = (1..=21).map(|n| download(&format!("d{n:02}"), n, 0, n)).collect();
+    let mut docs: Vec<Doc> = (1..=20).map(|n| download(&format!("d{n:02}"), n, 0, n)).collect();
+    // An upload names a file and no URL.
+    docs.push(event("u".into(), 21, 0, "cowrie.session.file_upload", json!({"filename": "a.sh", "outfile": "x", "shasum": digest(21)})));
     docs.push(event(
         "f".into(),
         22,
@@ -65,7 +68,7 @@ async fn every_attempt_keeps_its_row_and_a_replay_adds_none() {
     let mut docs = attempts();
     docs.extend([inventory(1, false), inventory(2, true)]);
     // The last event delivered twice more, under ids of its own.
-    for id in ["r-again", "r-once-more"] {
+    for id in ["r-again", "a-first-by-id"] {
         docs.push(event(id.into(), 30, 0, "cowrie.session.file_download", json!({"url": "http://192.0.2.1/1", "shasum": digest(1), "duplicate": true, "late": true})));
     }
     let (status, body) = get(docs, &address("")).await;
@@ -77,7 +80,11 @@ async fn every_attempt_keeps_its_row_and_a_replay_adds_none() {
     assert_eq!((&rows[0]["capture"], &rows[1]["capture"], &rows[2]["capture"]), (&json!("stored"), &json!("truncated"), &json!("absent")));
     assert_eq!(rows[0]["late"], Value::Null, "nothing said is not \"not late\"");
     assert_eq!(rows[0]["session_closed_at"], "2026-12-20T10:00:23.000000Z");
+    let upload = &rows[20];
+    assert_eq!((&upload["direction"], &upload["outcome"], &upload["name"], &upload["url"]), (&json!("upload"), &json!("completed"), &json!("a.sh"), &Value::Null));
+    assert_eq!(upload["sha256"], json!(digest(21)));
     let retry = &rows[22];
+    assert_eq!(retry["id"], "a-first-by-id", "the row does not change with the order the store answers in");
     assert_eq!((&retry["late"], &retry["seen_before"], &retry["sha256"]), (&json!(true), &json!(true), &json!(digest(1))));
     assert_eq!(retry["session_closed_at"], "2026-12-20T10:00:23.000000Z", "a late result does not move the session's end");
 }
@@ -90,6 +97,28 @@ async fn a_failed_attempt_shows_no_digest_and_no_credentials() {
     assert!(failed["url"].as_str().unwrap().starts_with("http://192.0.2.1/x?password="), "{failed}");
     assert!(failed["error"].as_str().unwrap().contains("ftp://192.0.2.9/y"), "{failed}");
     assert!(!body.to_string().contains("hunter"), "{body}");
+}
+
+/// The cursor travels to whoever reads the page.
+#[tokio::test]
+async fn a_cursor_and_a_viewers_page_carry_no_credentials() {
+    let docs: Vec<Doc> = (0..PAGE + 1)
+        .map(|i| {
+            let url = format!("http://user:{}@192.0.2.1/x?password={}", "hunter2", "hunter3");
+            event(format!("e{i:03}"), 1, i, "cowrie.session.file_download.failed", json!({"url": url, "destfile": format!("/tmp/{}", "hunter4")}))
+        })
+        .collect();
+    let (status, body) = get(docs.clone(), &address("")).await;
+    assert_eq!(status, 200, "{body}");
+    let next = body["next"].as_str().expect("a second page");
+    let carried = String::from_utf8(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(next).unwrap()).unwrap();
+    assert!(!carried.contains("hunter") && !carried.contains("192.0.2.1"), "{carried}");
+    let state = crate::caller_limits_router_tests::state(&serve(docs).await);
+    let request = Request::builder().uri(address("")).header("x-service-token", "bff-token-for-limits").header("x-actor-username", "vera").header("x-actor-role", "viewer").body(Body::empty()).unwrap();
+    let response = crate::router(state).oneshot(request).await.unwrap();
+    assert_eq!(response.status().as_u16(), 200, "a viewer reads what the session page shows");
+    let text = String::from_utf8(to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap();
+    assert!(!text.contains("hunter2") && !text.contains("hunter3"), "{text}");
 }
 
 #[tokio::test]

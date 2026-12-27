@@ -6,6 +6,7 @@
 //! address. What the sensor reported, whether the bytes are in the inventory
 //! and whether the report came late are told apart. Nothing is fetched.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound;
 
@@ -15,6 +16,7 @@ use axum::Json;
 use base64::Engine;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use crate::{session_scope, AppState};
 
@@ -32,7 +34,9 @@ pub struct TransfersQuery {
 /// What makes one reported attempt: the sensor's time to the microsecond, its
 /// session, the event and what it names. The same event delivered again has all
 /// of them and is one row; `@timestamp` alone would merge a loop's retries.
-type Key = (String, String, String, String, String, String);
+/// The last part is a digest of what the event names: a page cursor carries the
+/// key, and a URL can hold a password.
+type Key = (String, String, String, String);
 
 #[derive(Default)]
 struct History {
@@ -99,14 +103,8 @@ fn history(hits: &[Value]) -> History {
         let digest = sha256(&record["shasum"]).filter(|_| outcome == "completed");
         let url = without_userinfo(text(&record["url"]));
         let url_shown = (!url.is_empty()).then(|| crate::secrets_boundary::redact_values(&url));
-        let key = (
-            at.clone(),
-            session.clone(),
-            event.to_string(),
-            text(&record["url"]).to_string(),
-            digest.clone().unwrap_or_default(),
-            format!("{}\0{}", text(&record["filename"]), text(&record["destfile"])),
-        );
+        let named = [text(&record["url"]), digest.as_deref().unwrap_or_default(), text(&record["filename"]), text(&record["destfile"])].join("\0");
+        let key = (at.clone(), session.clone(), event.to_string(), Sha256::digest(named).iter().map(|b| format!("{b:02x}")).collect());
         let row = json!({
             "id": hit["_id"], "at": at, "session": session, "sensor": source["event"]["sensor"],
             "direction": direction, "outcome": outcome, "error": shown(&record["error"]), "url": url_shown,
@@ -116,8 +114,17 @@ fn history(hits: &[Value]) -> History {
             // Only a late event says so; an older sensor says nothing at all.
             "late": (record["late"] == true).then_some(true),
         });
-        if history.rows.insert(key, row).is_some() {
-            history.replayed += 1;
+        match history.rows.entry(key) {
+            Entry::Vacant(free) => {
+                free.insert(row);
+            }
+            // The same row whichever delivery the store names first.
+            Entry::Occupied(mut kept) => {
+                history.replayed += 1;
+                if row["id"].as_str() < kept.get()["id"].as_str() {
+                    kept.insert(row);
+                }
+            }
         }
     }
     history
