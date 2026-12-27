@@ -464,15 +464,15 @@ async fn a_failed_run_does_not_hide_or_stop_the_other() {
 /// The checks of a single run are made again when the second one starts.
 #[tokio::test]
 async fn a_second_run_that_may_no_longer_start_does_not() {
-    for (account, change) in [("not-ready", (|_| ready(false)) as fn(&Bench)), ("sample-gone", |bench| std::fs::remove_file(folder().join("samples").join(&bench.sample)).unwrap())] {
-        let bench = Bench::new(account).await;
+    for (case, change) in [("not-ready", (|_| ready(false)) as fn(&Bench)), ("sample-gone", |bench| std::fs::remove_file(folder().join("samples").join(&bench.sample)).unwrap())] {
+        let bench = Bench::new(case).await;
         let group = bench.submit("operation-check-again").await;
         bench.finish(&bench.take_up(), "completed");
         change(&bench);
         bench.advance().await;
-        assert!(bench.waiting().is_none(), "{account}");
+        assert!(bench.waiting().is_none(), "{case}");
         let shown = bench.group(group["id"].as_str().unwrap()).await;
-        assert_eq!(states(&shown), ["completed", "failed"], "{account}: {shown}");
+        assert_eq!(states(&shown), ["completed", "failed"], "{case}: {shown}");
         assert!(shown["members"][1]["reason"].as_str().unwrap().contains("not started: "), "{shown}");
     }
 }

@@ -817,11 +817,15 @@ pub fn idempotency_key(
 pub const SUBMIT_WINDOW_SECONDS: i64 = 30;
 
 /// The run id for a submit (#4582): the identical-submit key, the window it
-/// falls in, and a salt (empty for the window's own id). Ids stay
-/// `run_` + 64 hex.
-pub fn run_id_for(idempotency: &str, window: i64, salt: &str) -> String {
-    let digest = Sha256::digest(format!("{idempotency}\x00{window}\x00{salt}").as_bytes());
-    format!("run_{}", to_hex(&digest))
+/// falls in, and for a repeat in the same window what tells it apart (nothing
+/// for the window's own id). Ids stay `run_` + 64 hex.
+pub fn run_id_for(idempotency: &str, window: i64, repeat: Option<&str>) -> String {
+    let mut digest = Sha256::new();
+    digest.update(format!("{idempotency}\x00{window}\x00"));
+    if let Some(repeat) = repeat {
+        digest.update(repeat);
+    }
+    format!("run_{}", to_hex(&digest.finalize()))
 }
 
 /// The windows an identical submit at `unix_seconds` may share a run with:
@@ -927,11 +931,14 @@ mod registry_tests {
     #[test]
     fn an_identical_submit_shares_a_run_only_within_its_window() {
         let key = "k".repeat(64);
-        let a = run_id_for(&key, 100, "");
+        let a = run_id_for(&key, 100, None);
         assert!(valid_run_id(&a));
-        assert_eq!(a, run_id_for(&key, 100, ""), "the same window is the same run");
-        assert_ne!(a, run_id_for(&key, 101, ""), "a later window is a new run");
-        assert_ne!(a, run_id_for(&key, 100, "1"), "a salted id is a new run");
+        assert_eq!(a, run_id_for(&key, 100, None), "the same window is the same run");
+        assert_ne!(a, run_id_for(&key, 101, None), "a later window is a new run");
+        assert_ne!(a, run_id_for(&key, 100, Some("1")), "a repeat is a new run");
+        // Ids that are already stored stay the same.
+        let stored = format!("run_{}", to_hex(&Sha256::digest(b"key\x0042\x00")));
+        assert_eq!(run_id_for("key", 42, None), stored);
         assert_eq!(submit_windows(SUBMIT_WINDOW_SECONDS * 7), [7, 6]);
         assert_eq!(submit_windows(SUBMIT_WINDOW_SECONDS * 7 + SUBMIT_WINDOW_SECONDS - 1), [7, 6]);
     }
