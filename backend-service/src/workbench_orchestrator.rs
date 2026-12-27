@@ -2059,6 +2059,11 @@ pub async fn sweep_expired_runs(state: &AppState, now: chrono::DateTime<chrono::
             tracing::warn!(run = %run.id, %error, "workbench-retention: purge log not written; run kept for the next pass");
             continue;
         }
+        // Its notes go with the run (APIARY#4666); first, so a failure keeps both.
+        if let Err(error) = state.es.delete_doc(crate::run_notes::NOTES_INDEX, &run.id).await {
+            tracing::warn!(run = %run.id, %error, "workbench-retention: notes not deleted; run kept for the next pass");
+            continue;
+        }
         match state.es.delete_doc(crate::workbench_es::RUNS_INDEX, &run.id).await {
             Ok(()) => deleted += 1,
             Err(error) => tracing::warn!(run = %run.id, %error, "workbench-retention: delete failed"),

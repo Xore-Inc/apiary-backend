@@ -863,6 +863,8 @@ const ADMIN_READ_ROUTES: &[&str] = &[
     "/api/v1/workbench/runs/{id}/viewer/{analyzer_id}/debug",
     "/api/v1/workbench/runs/{id}/viewer/{analyzer_id}/pages",
     "/api/v1/workbench/runs/{id}/viewer/{analyzer_id}/behaviours",
+    // APIARY#4666: analysts' notes.
+    "/api/v1/workbench/runs/{id}/viewer/{analyzer_id}/notes",
     "/api/v1/config/history",
     // Who gets the alert mail, and the alert silences (APIARY#4477).
     "/api/v1/alert-delivery",

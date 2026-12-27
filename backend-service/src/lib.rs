@@ -142,6 +142,7 @@ pub mod run_share_access;
 pub mod run_share_token;
 pub mod run_shares;
 pub mod run_tags;
+pub mod run_notes;
 pub mod preferences;
 pub mod problem_reports;
 pub mod record_fields;
@@ -1439,6 +1440,8 @@ pub fn api_router() -> ContractRouter {
         .routes(utoipa_axum::routes!(run_records::records))
         .routes(utoipa_axum::routes!(run_tags::list, run_tags::create))
         .routes(utoipa_axum::routes!(run_tags::delete))
+        .routes(utoipa_axum::routes!(run_notes::list, run_notes::create))
+        .routes(utoipa_axum::routes!(run_notes::edit, run_notes::delete))
         // apiary-dashboard#612: the sandbox run viewer's shell and Results menu.
         .routes(utoipa_axum::routes!(run_viewer::viewer))
         .routes(utoipa_axum::routes!(run_viewer::results))
