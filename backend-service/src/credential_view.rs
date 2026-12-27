@@ -94,6 +94,67 @@ pub fn is_secret_key(key: &str) -> bool {
         || key.ends_with("_passwd")
 }
 
+/// Names under which a sensor keeps a captured access key, token, cookie or the
+/// like (#90), and their coded forms. Matched as a whole name or its ending,
+/// `-` read as `_`: `x-api-key`, `session_token`, not `token_type`.
+pub(crate) const ACCESS_NAMES: &[&str] = &["api_key", "apikey", "token", "secret", "secret_key", "access_key", "authorization", "cookie", "cookies", "private_key", "passphrase"];
+
+/// Names under which a sensor keeps what a visitor wrote into a message.
+pub(crate) const MESSAGE_NAMES: &[&str] = &["content", "sip_message"];
+
+pub(crate) fn is_access_name(key: &str) -> bool {
+    let key = key.to_ascii_lowercase().replace('-', "_");
+    let key = key.strip_suffix("_b64").unwrap_or(&key);
+    ACCESS_NAMES.iter().any(|name| key == *name || key.strip_suffix(name).is_some_and(|rest| rest.ends_with('_')))
+}
+
+/// Whether a viewer is not shown the values under a name, wherever a list or a
+/// search is built over it.
+pub(crate) fn is_hidden_name(name: &str) -> bool {
+    is_secret_key(name) || is_access_name(name) || MESSAGE_NAMES.contains(&name) || name == "payload"
+}
+
+const MESSAGE_NOTE: &str = "[message of ";
+
+/// What a viewer reads of a message: that there is one and how long it is.
+fn message_note(text: &str, coded: bool) -> String {
+    let bytes = if coded { text.len() / 4 * 3 - text.bytes().rev().take_while(|b| *b == b'=').count().min(2) } else { text.len() };
+    format!("{MESSAGE_NOTE}{bytes} bytes, administrators only]")
+}
+
+/// Takes from one sensor record, in place, what only an administrator reads
+/// besides passwords: captured access values (#90) and the text of messages. The
+/// field stays, with a note that there is something. Only for sensors'
+/// records: the answers' own `content` or `token` fields are not touched.
+pub(crate) fn hide_record_values(record: &mut Value) {
+    match record {
+        Value::Object(map) => {
+            let coded = map.get("content_encoding").and_then(Value::as_str) == Some("base64");
+            // `data` holds protocol bytes in most records; for HL7 it is the message.
+            let hl7 = map.get("proto").and_then(Value::as_str) == Some("hl7");
+            // A canarytoken firing's token is taken out with its links (`strip_canary_ids`),
+            // which needs it to still be there.
+            let firing = is_canary_fire(map);
+            for (key, child) in map.iter_mut() {
+                let message = MESSAGE_NAMES.contains(&key.as_str()) || key == "payload" || (hl7 && key == "data");
+                match child {
+                    Value::String(text) if message => {
+                        if !text.is_empty() && !text.starts_with(MESSAGE_NOTE) {
+                            *text = message_note(text, coded && key == "content");
+                        }
+                    }
+                    Value::Null => {}
+                    Value::String(text) if text.is_empty() => {}
+                    _ if is_access_name(key) && !(firing && CANARY_ID_KEYS.contains(&key.as_str())) => *child = Value::String(REDACT_MARKER.to_string()),
+                    _ => hide_record_values(child),
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(hide_record_values),
+        _ => {}
+    }
+}
+
 /// The fields of a canarytoken firing that name the token itself.
 pub(crate) const CANARY_ID_KEYS: &[&str] = &["token", "manage_url", "manageUrl", "tokenId", "token_url"];
 
@@ -204,6 +265,11 @@ fn is_stored_event(map: &Map<String, Value>) -> bool {
 fn redact_stored_event(map: &mut Map<String, Value>) {
     crate::secrets_boundary::scrub_record(map);
     map.values_mut().for_each(mark_passwords);
+    for record in ["honeypot", "zeek"] {
+        if let Some(record) = map.get_mut(record) {
+            hide_record_values(record);
+        }
+    }
 }
 
 fn mark_passwords(value: &mut Value) {
@@ -610,9 +676,37 @@ mod tests {
     #[test]
     fn a_token_field_of_another_sensor_is_not_a_canarytoken() {
         let mut doc = json!({"honeypot": {"sensor": "api-honeypot", "token": "exampletoken0123456789abc", "path": "/v1"}});
-        let before = doc.clone();
         strip_secrets(&mut doc);
-        assert_eq!(doc, before);
+        // Hidden as a captured token (#90), not cut down as a firing.
+        assert_eq!(doc, json!({"honeypot": {"sensor": "api-honeypot", "token": "[redacted]", "path": "/v1"}}));
+    }
+
+    #[test]
+    fn messages_and_captured_keys_say_that_they_are_there() {
+        let mut doc = json!({"event": {"sensor": "amqp"}, "honeypot": {
+            "content": "meet at noon", "headers": {"X-Api-Key": "hush-a", "Cookie": "hush-b", "Accept": "text/plain"},
+            "session_token": "hush-c", "secret_b64": "aHVzaA==", "token_type": "bearer", "nested": [{"private_key": {"pem": "hush-d"}}]},
+            "zeek": {"payload": "hush-e", "payload_len": 6}});
+        let coded = json!({"proto": "amqp", "content": "aHVzaC1m", "content_encoding": "base64", "api_key": ""});
+        let hl7 = json!({"proto": "hl7", "event": "message", "data": "hush-g"});
+        for record in [coded, hl7] {
+            let mut seen = record.clone();
+            hide_record_values(&mut seen);
+            assert!(!seen.to_string().contains("hush") && !seen.to_string().contains("aHVz"), "{seen}");
+            assert!(seen.to_string().contains("[message of 6 bytes, administrators only]"), "{seen}");
+        }
+        strip_secrets(&mut doc);
+        let once = doc.clone();
+        strip_secrets(&mut doc);
+        assert_eq!(doc, once, "both layers may run");
+        assert!(!doc.to_string().contains("hush"), "{doc}");
+        assert_eq!(doc["honeypot"]["content"], "[message of 12 bytes, administrators only]");
+        assert_eq!((&doc["honeypot"]["headers"]["Accept"], &doc["honeypot"]["token_type"], &doc["zeek"]["payload_len"]), (&json!("text/plain"), &json!("bearer"), &json!(6)));
+        // An answer's own `content` is not a captured message.
+        let mut own = json!({"content": "how to read this page", "token": "page-3"});
+        let before = own.clone();
+        strip_secrets(&mut own);
+        assert_eq!(own, before);
     }
 
     #[test]
@@ -739,9 +833,9 @@ mod tests {
         assert_eq!((doc["honeypot"].get("memo"), doc["source"]["ip"].as_str()), (None, Some("192.0.2.7")));
         // Another sensor's document keeps every text.
         let mut other = json!({"honeypot": {"sensor": "cowrie", "token": id}, "url": {"path": format!("/{id}")}});
-        let before = other.clone();
         strip_secrets(&mut other);
-        assert_eq!(other, before);
+        // Its texts stay; its token is a captured one (#90).
+        assert_eq!((other["url"]["path"].as_str(), other["honeypot"]["token"].as_str()), (Some(format!("/{id}").as_str()), Some("[redacted]")));
     }
 
     #[tokio::test]
