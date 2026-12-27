@@ -50,8 +50,9 @@ pub struct FileDispositions {
     pub empty: u64,
     /// Complete and in the payload inventory.
     pub admitted: u64,
-    /// Complete and stored, but text, which the inventory does not list.
-    pub kept_not_payload: u64,
+    /// Complete and in the stored extractions but not in the inventory, which
+    /// leaves text out.
+    pub stored_only: u64,
     /// Complete, not stored yet, younger than the deadline.
     pub pending: u64,
     /// Complete and in neither store after the deadline: unexplained.
@@ -161,7 +162,7 @@ fn tally(result: &Value, inventoried: &HashSet<String>, stored: &HashSet<String>
         if inventoried.contains(&content.hash) {
             out.admitted += n;
         } else if stored.contains(&content.hash) {
-            out.kept_not_payload += n;
+            out.stored_only += n;
         } else if content.first_millis < overdue_before_millis {
             out.unresolved += n;
         } else {
@@ -231,7 +232,7 @@ impl FileDispositions {
     fn report(&self) -> DispositionReport {
         let outcomes = [
             ("admitted", "In the inventory", self.admitted),
-            ("kept_not_payload", "Stored; text, so not listed as a payload", self.kept_not_payload),
+            ("stored_only", "Stored, but not in the payload inventory", self.stored_only),
             ("pending", "Waiting to be stored", self.pending),
             ("unresolved", "Unexplained: complete, overdue and not stored", self.unresolved),
             ("skipped_own_service", "Not extracted: our own service traffic", self.skipped_own_service),
@@ -320,14 +321,14 @@ mod tests {
             gap_and_cut_off: 1,
             timed_out: 1,
             admitted: 2,
-            kept_not_payload: 1,
+            stored_only: 1,
             pending: 2,
             unresolved: 2,
             ..Default::default()
         };
         assert_eq!(got, want);
         let parts = got.skipped_own_service + got.not_recorded + got.cut_off + got.gap + got.gap_and_cut_off
-            + got.timed_out + got.admitted + got.kept_not_payload + got.pending + got.unresolved;
+            + got.timed_out + got.admitted + got.stored_only + got.pending + got.unresolved;
         assert_eq!(parts, got.observed);
         let report = got.report();
         assert_eq!(report.outcomes.iter().map(|o| o.files).sum::<u64>(), report.observed);
