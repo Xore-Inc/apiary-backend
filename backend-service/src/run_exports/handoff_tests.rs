@@ -25,6 +25,11 @@ fn nothing_hidden() -> Hidden {
     Hidden::default()
 }
 
+/// Both lists set, and neither names anything of the fixtures.
+fn own() -> Own {
+    Own { domains: vec!["ours.invalid".into()], addresses_listed: true }
+}
+
 /// Every name and byte of a bundle and of its preview.
 fn everything(kind: &str, id: &str, plan: &Plan) -> String {
     let mut out = described(kind, id, plan).to_string();
@@ -58,7 +63,7 @@ fn no_string_outside_the_listed_forms_gets_into_the_bundle() {
         record["later_field"] = json!({"deeper": [MARK]});
         record["sandbox"]["later_field"] = json!(MARK);
         record["cape"]["report"]["later_field"] = json!(MARK);
-        let all = everything(kind, id, &plan(kind, id, &record, &nothing_hidden(), REVISION));
+        let all = everything(kind, id, &plan(kind, id, &record, &nothing_hidden(), &own(), REVISION));
         assert!(!all.to_ascii_uppercase().contains(MARK), "{kind}");
     }
 }
@@ -73,7 +78,7 @@ fn listed_facts_are_in_and_the_rest_is_counted() {
     record["sandbox"]["iocs"]["download_urls"] = json!(["http://example.net/RESTRICTED-MARK?t=1"]);
     record["sandbox"]["iocs"]["static_download_urls"] = json!([]);
     record["sandbox"]["ids"]["signatures"] = json!([{"signature": "RESTRICTED-MARK seen", "severity": 2}]);
-    let plan = plan("sandbox", id, &record, &nothing_hidden(), REVISION);
+    let plan = plan("sandbox", id, &record, &nothing_hidden(), &own(), REVISION);
     let all = everything("sandbox", id, &plan);
     for fact in ["evil.example.net", "T1547.001", record["sandbox"]["hashes"]["sha256"].as_str().unwrap(), "Profile     internal-handoff rev 1", "Signatures: left out"] {
         assert!(all.contains(fact), "{fact}");
@@ -95,14 +100,50 @@ fn listed_facts_are_in_and_the_rest_is_counted() {
 }
 
 #[test]
+fn our_own_addresses_and_names_never_get_in() {
+    let _own = crate::dashboard::override_self_ips("203.0.113.10, 198.51.100.0/24");
+    let (id, mut record) = golden("sandbox");
+    record["sandbox"]["iocs"]["dns_domains"] = json!(["example.org", "deep.Update.Example.org", "c2.example.net", "notexample.org"]);
+    record["sandbox"]["iocs"]["download_urls"] = json!(["http://deep.example.org/x", "http://203.0.113.10/x"]);
+    record["sandbox"]["files_written"] = json!([{"path": "/tmp/example.org-203.0.113.10"}]);
+    record["sandbox"]["platform"] = json!("example.org");
+    let own = Own { domains: names(" *.example.org.\nexample.invalid"), addresses_listed: Own::configured().addresses_listed };
+    assert!(own.addresses_listed);
+    let plan = plan("sandbox", id, &record, &nothing_hidden(), &own, REVISION);
+    let all = everything("sandbox", id, &plan).to_ascii_lowercase();
+    for ours in ["203.0.113.10", "198.51.100.20", "deep.update", "deep.example.org", " example.org", "\"example.org"] {
+        assert!(!all.contains(ours), "{ours}");
+    }
+    for theirs in ["c2.example.net", "notexample.org", "192.0.2.55"] {
+        assert!(all.contains(theirs), "{theirs}");
+    }
+    assert!(plan.categories.contains(&row("indicator-domains", "omitted", Some(2), "own-name")), "{:?}", plan.categories);
+}
+
+#[test]
+fn without_the_lists_no_address_and_no_name_is_passed_on() {
+    let _private = crate::dashboard::override_self_ips("10.0.0.1");
+    assert!(!Own::configured().addresses_listed);
+    let (id, record) = golden("sandbox");
+    let plan = plan("sandbox", id, &record, &nothing_hidden(), &Own { domains: Vec::new(), addresses_listed: false }, REVISION);
+    let all = everything("sandbox", id, &plan);
+    for value in ["c2.example.net", "update.example.org", "203.0.113.10", "192.0.2.55"] {
+        assert!(!all.contains(value), "{value}");
+    }
+    for reason in ["own-names-not-configured", "own-addresses-not-configured"] {
+        assert!(plan.categories.iter().any(|row| row["reason"] == reason && row["state"] == "review"), "{reason}");
+    }
+}
+
+#[test]
 fn a_hidden_name_is_neither_in_the_bundle_nor_counted() {
     let (id, mut record) = golden("sandbox");
     let hidden = Hidden::new(BTreeSet::new(), BTreeSet::from(["quiet.example.org".to_owned()]));
     record["sandbox"]["iocs"]["download_urls"] = json!([]);
-    let without = plan("sandbox", id, &record, &hidden, REVISION);
+    let without = plan("sandbox", id, &record, &hidden, &own(), REVISION);
     record["sandbox"]["iocs"]["dns_domains"].as_array_mut().unwrap().push(json!("abc.quiet.example.org"));
     record["sandbox"]["iocs"]["download_urls"] = json!(["http://abc.quiet.example.org/x"]);
-    let with = plan("sandbox", id, &record, &hidden, REVISION);
+    let with = plan("sandbox", id, &record, &hidden, &own(), REVISION);
     assert!(!everything("sandbox", id, &with).contains("quiet.example.org"));
     // Not in a count and not in the plan's id either.
     assert_eq!((with.id, with.categories), (without.id, without.categories));
@@ -111,12 +152,12 @@ fn a_hidden_name_is_neither_in_the_bundle_nor_counted() {
 #[test]
 fn a_plan_is_the_same_twice_and_changes_with_the_run_or_the_rules() {
     let (id, mut record) = golden("sandbox");
-    let first = plan("sandbox", id, &record, &nothing_hidden(), REVISION);
-    let again = plan("sandbox", id, &record, &nothing_hidden(), REVISION);
+    let first = plan("sandbox", id, &record, &nothing_hidden(), &own(), REVISION);
+    let again = plan("sandbox", id, &record, &nothing_hidden(), &own(), REVISION);
     assert_eq!((first.id.clone(), entries(&first)), (again.id.clone(), entries(&again)));
-    assert_ne!(first.id, plan("sandbox", id, &record, &nothing_hidden(), REVISION + 1).id);
+    assert_ne!(first.id, plan("sandbox", id, &record, &nothing_hidden(), &own(), REVISION + 1).id);
     record["sandbox"]["iocs"]["dns_domains"].as_array_mut().unwrap().push(json!("new.example.net"));
-    assert_ne!(first.id, plan("sandbox", id, &record, &nothing_hidden(), REVISION).id);
+    assert_ne!(first.id, plan("sandbox", id, &record, &nothing_hidden(), &own(), REVISION).id);
 }
 
 /// An Elasticsearch with one sandbox record, made for a run of alice's.
@@ -217,7 +258,7 @@ fn golden_handoffs_are_what_the_code_renders() {
     let update = std::env::var_os("UPDATE_RUN_EXPORTS_GOLDEN").is_some();
     let mut stale = Vec::new();
     for (kind, id) in [("sandbox", "windows-20261213T010000Z-0123456789ab"), ("cape", "ab6c0e2b8f4ad1e1c3b4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f7081920")] {
-        for file in plan(kind, id, &golden(kind).1, &nothing_hidden(), REVISION).files {
+        for file in plan(kind, id, &golden(kind).1, &nothing_hidden(), &own(), REVISION).files {
             let name = format!("{kind}.handoff.{}", file.path.trim_start_matches("report/"));
             if !["report.txt", "stix-2.1.json", "misp-event.json"].iter().any(|kept| name.ends_with(kept)) {
                 continue;

@@ -56,7 +56,12 @@ read -rs v; printf %s "$v" | docker secret create backend-api_<name>_v1 -; unset
 | `canary_secret_key` | `CANARY_SECRET_KEY` |
 | `live_view_key` | `LIVE_VIEW_KEY` |
 
-The values are in the essentials backup. To replace one, create `_v2` the same way, bump the name
+The values are in the essentials backup.
+
+The internal handoff bundle of a run never carries our own addresses or domain names. It needs
+both lists: `self_ips`, and our domain names in `HONEYPOT_SELF_DOMAINS` (or `_FILE`, commas or one
+per line; every name under a listed one counts). `stack.yml` does not set the second one yet;
+until it is set, the bundle leaves every domain name out. To replace one, create `_v2` the same way, bump the name
 in `stack.yml` and deploy.
 
 ## Rollback

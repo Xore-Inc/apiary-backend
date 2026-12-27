@@ -12,6 +12,10 @@
 //! rendered, so nothing left out can come back in a report's text or a name.
 //! The record, the sample, captures, the model's summary and detection rules
 //! are not read at all. The full archive (`run_zip`) is never used instead.
+//!
+//! Our own addresses (`HONEYPOT_SELF_IPS`) and domain names
+//! (`HONEYPOT_SELF_DOMAINS`, and every name under one) never get in. While one
+//! of the two lists is not set, that kind of indicator is left out altogether.
 
 use std::io::Write;
 
@@ -54,13 +58,50 @@ fn hash(value: String, length: usize) -> String {
     }
 }
 
+/// What is ours, so that it is never passed on.
+struct Own {
+    /// Our domain names, lower case.
+    domains: Vec<String>,
+    /// Whether the address list names any public address of ours.
+    addresses_listed: bool,
+}
+
+impl Own {
+    fn configured() -> Self {
+        let env = |name: &str| std::env::var(name).ok();
+        let raw = crate::trust::secret(&env, &|path| std::fs::read_to_string(path), "HONEYPOT_SELF_DOMAINS");
+        let addresses_listed = crate::dashboard::self_addresses()
+            .iter()
+            .any(|entry| entry.split('/').next().and_then(|address| address.parse().ok()).is_some_and(super::public));
+        // A list that cannot be read is a list that is not set.
+        Own { domains: names(&raw.ok().flatten().unwrap_or_default()), addresses_listed }
+    }
+
+    fn name(&self, domain: &str) -> bool {
+        self.domains.iter().any(|own| domain.strip_suffix(own.as_str()).is_some_and(|rest| rest.is_empty() || rest.ends_with('.')))
+    }
+}
+
+/// Domain names separated by commas or whitespace.
+fn names(raw: &str) -> Vec<String> {
+    raw.split(|c: char| c == ',' || c.is_whitespace())
+        .map(|name| name.trim_start_matches("*.").trim_matches('.').to_ascii_lowercase())
+        .filter(|name| name.contains('.'))
+        .collect()
+}
+
 /// What happens to an indicator: its category, and why it is left out.
-fn indicator(ioc: &Ioc) -> (&'static str, Option<(&'static str, &'static str)>) {
+fn indicator(ioc: &Ioc, own: &Own) -> (&'static str, Option<(&'static str, &'static str)>) {
+    let left = |state, reason| Some((state, reason));
     // Every kind is named: a new one does not compile until it is decided.
     match ioc.kind {
         IocKind::Sha256 | IocKind::Sha1 | IocKind::Md5 => ("indicator-hashes", None),
+        IocKind::Ipv4 | IocKind::Ipv6 if !own.addresses_listed => ("indicator-addresses", left("review", "own-addresses-not-configured")),
+        IocKind::Ipv4 | IocKind::Ipv6 if crate::dashboard::is_self_address(&ioc.value) => ("indicator-addresses", left("omitted", "own-address")),
         IocKind::Ipv4 | IocKind::Ipv6 => ("indicator-addresses", None),
-        IocKind::Domain if INTERNAL.iter().any(|end| ioc.value.ends_with(end)) => ("indicator-domains", Some(("review", "may-be-an-internal-name"))),
+        IocKind::Domain if own.domains.is_empty() => ("indicator-domains", left("review", "own-names-not-configured")),
+        IocKind::Domain if own.name(&ioc.value) => ("indicator-domains", left("omitted", "own-name")),
+        IocKind::Domain if INTERNAL.iter().any(|end| ioc.value.ends_with(end)) => ("indicator-domains", left("review", "may-be-an-internal-name")),
         IocKind::Domain => ("indicator-domains", None),
         IocKind::Url => ("indicator-urls", Some(("omitted", "may-carry-credentials"))),
         IocKind::FilePath => ("indicator-file-paths", Some(("omitted", "may-name-the-analysis-environment"))),
@@ -83,7 +124,7 @@ fn row(category: &str, state: &str, count: Option<usize>, reason: &str) -> Value
 /// The facts of the profile, and what was left out of them. `hidden` is what
 /// this installation never passes on: such a value is taken out before
 /// anything is counted.
-fn cut(full: Facts, hidden: &Hidden, revision: u32) -> (Facts, Vec<Value>) {
+fn cut(full: Facts, hidden: &Hidden, own: &Own, revision: u32) -> (Facts, Vec<Value>) {
     let mut rows = Vec::new();
     let platform = full.platform.to_ascii_lowercase();
     let platform_listed = PLATFORMS.contains(&platform.as_str());
@@ -96,7 +137,7 @@ fn cut(full: Facts, hidden: &Hidden, revision: u32) -> (Facts, Vec<Value>) {
         if hidden.mentioned(&ioc.value) {
             continue;
         }
-        let (category, left_out) = indicator(&ioc);
+        let (category, left_out) = indicator(&ioc, own);
         let (state, reason) = left_out.unwrap_or(("included", "listed"));
         *counts.entry((category, state, reason)).or_insert(0usize) += 1;
         if left_out.is_none() {
@@ -149,11 +190,11 @@ fn cut(full: Facts, hidden: &Hidden, revision: u32) -> (Facts, Vec<Value>) {
     (facts, rows)
 }
 
-fn plan(kind: &str, id: &str, record: &Value, hidden: &Hidden, revision: u32) -> Plan {
+fn plan(kind: &str, id: &str, record: &Value, hidden: &Hidden, own: &Own, revision: u32) -> Plan {
     let mut record = record.clone();
     crate::exports::mask_own_in(&mut record);
     let full = if kind == "cape" { super::cape_facts(id, &record) } else { super::sandbox_facts(id, &record) };
-    let (facts, categories) = cut(full, hidden, revision);
+    let (facts, categories) = cut(full, hidden, own, revision);
     let files = super::render(&facts);
     let digests: Vec<Value> = files.iter().map(|file| json!({"path": file.path, "sha256": hex(&Sha256::digest(&file.bytes))})).collect();
     let id = hex(&Sha256::digest(json!([PROFILE, revision, SCHEMA, kind, id, digests, categories]).to_string().as_bytes()));
@@ -211,7 +252,7 @@ async fn current(
     let record = crate::run_zip::read_record(state.clone(), headers, verified, kind, id).await?;
     // Without the list of what is never passed on, nothing is.
     let hidden = canary_values::current(state).await.map_err(|_| (StatusCode::BAD_GATEWAY, "the bundle could not be prepared".to_owned()))?;
-    Ok(plan(kind, id, &record, &hidden, REVISION))
+    Ok(plan(kind, id, &record, &hidden, &Own::configured(), REVISION))
 }
 
 #[utoipa::path(
