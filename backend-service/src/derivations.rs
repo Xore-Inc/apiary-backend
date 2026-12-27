@@ -23,8 +23,9 @@ use crate::AppState;
 /// Runs read per call; a hash named by more says so (`truncated`).
 const MAX_RUNS: usize = 1000;
 const PAGE: usize = 50;
-/// CAPE cuts a collected file at its upload limit: from there on the digest is
-/// that of a part.
+/// CAPE's upload limit (`upload_max_size`, the default the sandbox keeps). A
+/// file that ran into it is stored cut, a marker appended, so at or above this
+/// size the digest is that of a part.
 const CAPE_UPLOAD_LIMIT: u64 = 100_000_000;
 
 #[derive(Deserialize)]
@@ -49,6 +50,10 @@ struct Run {
     kind: &'static str,
     run: String,
     run_id: String,
+    /// The run document the links are read from.
+    evidence: String,
+    /// The version the analyzer recorded in it.
+    revision: String,
     at: String,
     /// The sample's SHA-256; none for a run that opened a URL.
     parent: Option<String>,
@@ -69,7 +74,9 @@ fn items(value: &Value) -> impl Iterator<Item = &Value> {
     value.as_array().into_iter().flatten()
 }
 
-fn run_of(source: &Value) -> Option<Run> {
+fn run_of(hit: &Value) -> Option<Run> {
+    let source = &hit["_source"];
+    let evidence = hit["_id"].as_str().unwrap_or_default().to_string();
     let at = source["@timestamp"].as_str().unwrap_or_default().to_string();
     if let Some(cape) = source.get("cape") {
         let sample = sha256(&cape["sha256"]);
@@ -97,7 +104,10 @@ fn run_of(source: &Value) -> Option<Run> {
         return Some(Run {
             kind: "cape",
             run: sample.clone()?,
-            run_id: cape["run_id"].as_str().unwrap_or_default().to_string(),
+            // One result per sample, shared by every run of it: none to name.
+            run_id: String::new(),
+            evidence,
+            revision: report["info"]["version"].as_str().unwrap_or_default().to_string(),
             at,
             parent: sample.filter(|_| report["target"]["category"] != "url"),
             children,
@@ -120,7 +130,9 @@ fn run_of(source: &Value) -> Option<Run> {
     Some(Run {
         kind: "sandbox",
         run: sandbox["job"].as_str()?.to_string(),
-        run_id: sandbox["run_id"].as_str().unwrap_or_default().to_string(),
+        run_id: crate::workbench_orchestrator::named_run_id(sandbox).unwrap_or_default().to_string(),
+        evidence,
+        revision: sandbox["version"].as_str().unwrap_or_default().to_string(),
         at,
         parent: sha256(&sandbox["sha256"]).filter(|_| sandbox["target"]["kind"] != "url"),
         children,
@@ -156,6 +168,7 @@ fn rows(runs: &[Run], hash: &str, children: bool) -> BTreeMap<Key, Value> {
             );
             let mut row = json!({
                 "sha256": other, "kind": run.kind, "run": run.run, "run_id": run.run_id, "at": run.at,
+                "analyzer_version": run.revision, "evidence": run.evidence,
                 "operation": child.operation, "name": child.name, "path": child.path,
                 "size": child.size, "pid": child.pid,
             });
@@ -192,11 +205,14 @@ fn query(hash: &str, children: bool) -> Value {
         "@timestamp".to_string(),
         "sandbox.job".to_string(),
         "sandbox.run_id".to_string(),
+        "sandbox.run_options.requested.run_id".to_string(),
+        "sandbox.run_options.run_id".to_string(),
+        "sandbox.version".to_string(),
         "sandbox.sha256".to_string(),
         "sandbox.target.kind".to_string(),
         "sandbox.downloads".to_string(),
         "cape.sha256".to_string(),
-        "cape.run_id".to_string(),
+        "cape.report.info.version".to_string(),
         "cape.report.target.category".to_string(),
     ];
     // Named one by one: a collected file's record also holds its content.
@@ -227,7 +243,7 @@ fn store_failed(error: impl std::fmt::Display) -> (StatusCode, String) {
         ("after" = inline(Option<String>), Query, description = "The `next` of the page before."),
     ),
     responses(
-        (status = 200, description = "Success: `{sha256, direction, rows: [{sha256, kind, run, run_id, at, operation, name, path, size, pid, same_as_parent?}], next, truncated}`. `sha256` of a row is the other end of the link, null for a run that opened a URL.", body = inline(serde_json::Value), content_type = "application/json"),
+        (status = 200, description = "Success: `{sha256, direction, rows: [{sha256, kind, run, run_id, at, analyzer_version, evidence, operation, name, path, size, pid, same_as_parent?}], next, truncated}`. `sha256` of a row is the other end of the link, null for a run that opened a URL.", body = inline(serde_json::Value), content_type = "application/json"),
         (status = 400, description = "Rejected: not a payload id, a direction, or a `next` of this route.", body = String, content_type = "text/plain"),
         (status = 502, description = "Elasticsearch failed.", body = String, content_type = "text/plain"),
     ),
@@ -269,7 +285,7 @@ pub async fn derivations(
         _ => return Err(store_failed("partial answer")),
     };
     let truncated = result["hits"]["total"]["value"].as_u64().unwrap_or_default() > hits.len() as u64;
-    let runs: Vec<Run> = hits.iter().filter_map(|hit| run_of(&hit["_source"])).collect();
+    let runs: Vec<Run> = hits.iter().filter_map(run_of).collect();
     let all = rows(&runs, &hash, children);
     let mut page = all.range((from, Bound::Unbounded));
     let shown: Vec<(&Key, &Value)> = page.by_ref().take(PAGE).collect();
@@ -309,7 +325,7 @@ mod tests {
                         holds(doc, &field.split('.').collect::<Vec<_>>(), wanted.as_str().unwrap())
                     })
                 })
-                .map(|doc| json!({"_source": doc}))
+                .map(|doc| json!({"_id": format!("doc:{}", doc["@timestamp"].as_str().unwrap_or_default()), "_source": doc}))
                 .collect();
             axum::Json(json!({"hits": {"total": {"value": hits.len()}, "hits": hits}, "_shards": {"failed": 0}}))
         };
@@ -321,7 +337,7 @@ mod tests {
     }
 
     fn cape(sample: &str, at: &str, category: &str, dropped: Value) -> Value {
-        json!({"@timestamp": at, "cape": {"sha256": sample, "report": {"target": {"category": category}, "dropped": dropped}}})
+        json!({"@timestamp": at, "cape": {"sha256": sample, "report": {"info": {"version": "2.5"}, "target": {"category": category}, "dropped": dropped}}})
     }
 
     fn browser_run(job: &str, sample: &str, kind: &str, at: &str, downloads: Value) -> Value {
@@ -330,7 +346,7 @@ mod tests {
 
     async fn read(es: &crate::es::Es, hash: &str, children: bool) -> Vec<Value> {
         let result = es.search_index(&["sandbox-analysis-v1", "cape-analysis-v1"], query(hash, children)).await.unwrap();
-        let runs: Vec<Run> = items(&result["hits"]["hits"]).filter_map(|hit| run_of(&hit["_source"])).collect();
+        let runs: Vec<Run> = items(&result["hits"]["hits"]).filter_map(run_of).collect();
         rows(&runs, hash, children).into_values().collect()
     }
 
@@ -349,6 +365,8 @@ mod tests {
         assert_eq!(found, [(DROPPER_B, "downloaded"), (DROPPER_A, "dropped")]);
         assert_eq!(parents[1]["path"], "C:\\one\\a.dll");
         assert_eq!(parents[1]["pid"], 7);
+        assert_eq!((&parents[1]["analyzer_version"], &parents[1]["evidence"]), (&json!("2.5"), &json!("doc:2026-12-01T00:00:00Z")));
+        assert_eq!(parents[1]["run_id"], "", "a shared result names no run");
         let same_name = read(&es, OTHER, false).await;
         assert_eq!(same_name.len(), 1);
         assert_eq!(same_name[0]["sha256"], DROPPER_B);
