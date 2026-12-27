@@ -683,11 +683,11 @@ mod tests {
 
     #[test]
     fn messages_and_captured_keys_say_that_they_are_there() {
-        let mut doc = json!({"event": {"sensor": "amqp"}, "honeypot": {
+        let mut doc = json!({"event": {"sensor": "another-decoy"}, "honeypot": {
             "content": "meet at noon", "headers": {"X-Api-Key": "hush-a", "Cookie": "hush-b", "Accept": "text/plain"},
             "session_token": "hush-c", "secret_b64": "aHVzaA==", "token_type": "bearer", "nested": [{"private_key": {"pem": "hush-d"}}]},
             "zeek": {"payload": "hush-e", "payload_len": 6}});
-        let coded = json!({"proto": "amqp", "content": "aHVzaC1m", "content_encoding": "base64", "api_key": ""});
+        let coded = json!({"proto": "other", "content": "aHVzaC1m", "content_encoding": "base64", "api_key": ""});
         let hl7 = json!({"proto": "hl7", "event": "message", "data": "hush-g"});
         for record in [coded, hl7] {
             let mut seen = record.clone();

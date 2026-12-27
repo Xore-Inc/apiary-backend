@@ -674,10 +674,9 @@ const TELLING_KEYS: &[&str] = &[
     "honeypot.token", "honeypot.token_type", "zeek.password", "zeek.passwd", "portbridge.password", "huginn.password",
     // dionaea's SIP calls: their parameter names are the caller's.
     "honeypot.data.call_id", "honeypot.data.method", "honeypot.data.from.uri.host", "honeypot.data.to.uri.host", "honeypot.data.contact.uri.host",
-    // Messages and captured access values (#90). HL7's message is in `data`.
-    "honeypot.content", "honeypot.sip_message", "honeypot.payload", "zeek.payload", "honeypot.api_key", "honeypot.secret", "honeypot.authorization",
-    "honeypot.cookie", "honeypot.cookies", "honeypot.private_key", "honeypot.passphrase", "honeypot.headers.authorization", "honeypot.headers.cookie",
-    "honeypot.headers.Authorization", "honeypot.headers.Cookie",
+    // Messages and captured access values (#90) that these sensors write; HL7's
+    // message is in `data`, which `plain` leaves out by its protocol.
+    "honeypot.content", "honeypot.sip_message", "honeypot.payload", "zeek.payload", "zeek.cookie",
 ];
 
 /// Documents whose every value a viewer reads as it is stored.
@@ -1781,7 +1780,7 @@ mod tests {
     #[test]
     fn the_shortcut_keys_are_never_changed_for_a_viewer() {
         for key in SHOWN_KEYS {
-            assert!(!is_secret_key(key) && !PAIR_LIST_KEYS.contains(key) && !BODY_FIELDS.contains(key) && !CANARY_ID_KEYS.contains(key), "{key}");
+            assert!(!is_hidden_name(key) && !PAIR_LIST_KEYS.contains(key) && !BODY_FIELDS.contains(key) && !CANARY_ID_KEYS.contains(key), "{key}");
             assert!(ENVELOPE_FIELDS.contains(key) || !REDACT_KEYS.iter().any(|word| key.contains(word)), "{key}");
         }
     }
@@ -1821,8 +1820,10 @@ mod tests {
             record("http-honeypot", json!({"username": "nettle", "password": "hush14", "path": "/oak", "headers": {"Cookie": "hush15", "Accept": "poplar"},
                 "form": {"session_id": "hush16", "comment": "quince"}, "body": "user=nettle&password=hush17"})),
         ];
-        docs.push(record("amqp", json!({"content": "hush30 walnut", "session_token": "hush31", "headers": {"cookie": "hush32", "x-api-key": "hush33"}, "queue": "yew"})));
+        docs.push(record("another-decoy", json!({"content": "hush30 walnut", "session_token": "hush31", "headers": {"cookie": "hush32", "x-api-key": "hush33"}, "queue": "yew"})));
         docs.push(record("multipot", json!({"proto": "hl7", "event": "message", "data": "hush34"})));
+        docs.push(record("zeek", json!({"note": "plain"})));
+        docs.last_mut().unwrap()["zeek"] = json!({"cookie": "hush36", "payload": "hush37", "uri": "/yew"});
         docs.push(record("sentrypeer", json!({"sip_message": "hush35", "sip_method": "MESSAGE"})));
         for body in [
             "user=rowan&password=[redacted]&next=%2F", "user=rowan&%70assword=hush18", "csrf_token\"[redacted]&:hush19", "%70asswordspin \"hush20\"", "compass=sorrel",
