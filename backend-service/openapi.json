@@ -11300,7 +11300,7 @@
         "operationId": "get_api_v1_overview_page",
         "parameters": [
           {
-            "description": "The region: head, activity, origins or vectors.",
+            "description": "The region: head, activity, origins or vectors; or description.",
             "in": "query",
             "name": "part",
             "required": true,
@@ -11393,7 +11393,7 @@
             "serviceToken": []
           }
         ],
-        "summary": "One region of the overview's live view, composed, filtered and written out here (apiary-dashboard#578): head (tiles, description, protocol timeline, recent events), activity (heatmap of the selected sensors), origins (map pins) or vectors (attack vectors of the selected sensors).",
+        "summary": "One region of the overview's live view, composed, filtered and written out here (apiary-dashboard#578): head (tiles, description, protocol timeline, recent events), activity (heatmap of the selected sensors), origins (map pins) or vectors (attack vectors of the selected sensors); description is the subtitle alone.",
         "tags": [
           "platform"
         ]
@@ -11402,7 +11402,26 @@
     "/api/v1/overview/views": {
       "get": {
         "operationId": "get_api_v1_overview_views",
-        "parameters": [],
+        "parameters": [
+          {
+            "description": "health, threats, behavior or evidence; absent is every part at once.",
+            "in": "query",
+            "name": "view",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "threats: who, traffic or exploits; behavior: input, fingerprints or decoys; blank is the first.",
+            "in": "query",
+            "name": "section",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -11410,7 +11429,17 @@
                 "schema": {}
               }
             },
-            "description": "{dashboard: GET /api/v1/overview/dashboard, payloads: GET /api/v1/payloads?size=15&aggs=sources, campaigns: GET /api/v1/campaigns?size=15, charts: {<chart name>: GET /api/v1/charts/<chart name>} for os-distribution, tcp-stack-clusters, ics-functions, decoy-requests, decoy-client-fingerprints, ja4h-fingerprints, ja4l-fingerprints, ja4x-fingerprints, tls-fingerprints, ssh-fingerprints, endlessh-held-histogram, dionaea-cves, ml-backlog, netflow-bytes, netflow-packets and anomaly-trend}."
+            "description": "{dashboard: GET /api/v1/overview/dashboard, payloads: GET /api/v1/payloads?size=15&aggs=sources, campaigns: GET /api/v1/campaigns?size=15, charts: {<chart name>: GET /api/v1/charts/<chart name>}}. With a view, only what that region draws is read: the rest is null and `charts` holds its charts alone."
+          },
+          "400": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Rejected: no such view or section."
           },
           "401": {
             "content": {
@@ -11442,7 +11471,7 @@
             "serviceToken": []
           }
         ],
-        "summary": "The overview's views in one read (apiary-dashboard#578).",
+        "summary": "The overview's drill-down views, or one region of them (apiary-dashboard#578, APIARY#4679).",
         "tags": [
           "platform"
         ]
