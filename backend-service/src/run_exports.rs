@@ -20,6 +20,9 @@ use sha1::{Digest, Sha1};
 
 use crate::run_viewer::{list, text};
 
+/// The smaller bundle for an internal handoff (APIARY#4700).
+pub mod handoff;
+
 /// Names the code that rendered an export; part of every id it mints.
 pub const GENERATOR: &str = "apiary-backend run-exports 1";
 
@@ -49,15 +52,19 @@ pub fn build(kind: &str, id: &str, record: &Value) -> Vec<ExportFile> {
     let mut record = record.clone();
     crate::exports::mask_own_in(&mut record);
     let record = &record;
-    let facts = if kind == "cape" { cape_facts(id, record) } else { sandbox_facts(id, record) };
+    render(&if kind == "cape" { cape_facts(id, record) } else { sandbox_facts(id, record) })
+}
+
+/// The files of a set of facts.
+fn render(facts: &Facts) -> Vec<ExportFile> {
     let pretty = |v: Value| format!("{}\n", serde_json::to_string_pretty(&v).unwrap_or_default()).into_bytes();
     vec![
-        ExportFile { path: "report/report.txt", bytes: text_report(&facts).into_bytes(), what: "the text report" },
-        ExportFile { path: "report/summary.json", bytes: pretty(summary(&facts)), what: "the JSON summary" },
-        ExportFile { path: "report/iocs.json", bytes: pretty(iocs_json(&facts)), what: "the indicators of compromise, JSON" },
-        ExportFile { path: "report/iocs.csv", bytes: iocs_csv(&facts).into_bytes(), what: "the indicators of compromise, CSV" },
-        ExportFile { path: "report/stix-2.1.json", bytes: pretty(stix_bundle(&facts)), what: "a STIX 2.1 bundle" },
-        ExportFile { path: "report/misp-event.json", bytes: pretty(misp_event(&facts)), what: "a MISP event" },
+        ExportFile { path: "report/report.txt", bytes: text_report(facts).into_bytes(), what: "the text report" },
+        ExportFile { path: "report/summary.json", bytes: pretty(summary(facts)), what: "the JSON summary" },
+        ExportFile { path: "report/iocs.json", bytes: pretty(iocs_json(facts)), what: "the indicators of compromise, JSON" },
+        ExportFile { path: "report/iocs.csv", bytes: iocs_csv(facts).into_bytes(), what: "the indicators of compromise, CSV" },
+        ExportFile { path: "report/stix-2.1.json", bytes: pretty(stix_bundle(facts)), what: "a STIX 2.1 bundle" },
+        ExportFile { path: "report/misp-event.json", bytes: pretty(misp_event(facts)), what: "a MISP event" },
     ]
 }
 
@@ -83,6 +90,9 @@ struct Facts {
     techniques: Vec<String>,
     signatures: Vec<Signature>,
     iocs: Vec<Ioc>,
+    /// The reduced profile these facts were cut to (`handoff`), or "" for all
+    /// of them.
+    profile: &'static str,
 }
 
 struct Signature {
@@ -295,6 +305,7 @@ fn sandbox_facts(id: &str, record: &Value) -> Facts {
             .filter(|g| !g.name.is_empty())
             .collect(),
         iocs: iocs.done(),
+        profile: "",
     }
 }
 
@@ -378,6 +389,7 @@ fn cape_facts(id: &str, record: &Value) -> Facts {
             .filter(|g| !g.name.is_empty())
             .collect(),
         iocs: iocs.done(),
+        profile: "",
     }
 }
 
@@ -401,7 +413,9 @@ fn uuid_v5(namespace: &[u8; 16], name: &str) -> String {
 impl Facts {
     /// A stable id for `what` of this run, under this generator.
     fn uuid(&self, what: &str) -> String {
-        uuid_v5(&NAMESPACE, &format!("{}:{}:{GENERATOR}:{what}", self.kind, self.id))
+        // A reduced export is another document: it gets ids of its own.
+        let profile = if self.profile.is_empty() { String::new() } else { format!("{}:", self.profile) };
+        uuid_v5(&NAMESPACE, &format!("{}:{}:{GENERATOR}:{profile}{what}", self.kind, self.id))
     }
 
     /// The time every export is stamped with: when the run ended (or started).
@@ -423,7 +437,7 @@ fn summary(f: &Facts) -> Value {
         let n = counts.entry(ioc.kind.name()).or_insert(json!(0));
         *n = json!(n.as_u64().unwrap_or(0) + 1);
     }
-    json!({
+    let mut out = json!({
         "schema": "apiary.run-summary/1",
         "id": f.uuid("summary"),
         "generator": GENERATOR,
@@ -436,7 +450,15 @@ fn summary(f: &Facts) -> Value {
         "techniques": f.techniques,
         "signatures": f.signatures.iter().map(|s| json!({"name": s.name, "description": s.description, "severity": s.severity})).collect::<Vec<_>>(),
         "ioc_counts": counts,
-    })
+    });
+    if !f.profile.is_empty() {
+        // Left out is not the same as none found.
+        out["profile"] = json!(f.profile);
+        if let Some(out) = out.as_object_mut() {
+            out.remove("signatures");
+        }
+    }
+    out
 }
 
 fn iocs_json(f: &Facts) -> Value {
@@ -479,6 +501,7 @@ fn text_report(f: &Facts) -> String {
     out += &format!("{}\n\n", "=".repeat(19 + f.name.chars().count()));
     line(&mut out, "Run", &format!("{} {}", f.kind, f.id));
     line(&mut out, "Engine", f.engine());
+    line(&mut out, "Profile", f.profile);
     line(&mut out, "Verdict", &[f.verdict_label.as_str(), f.score.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(", "));
     line(&mut out, "Platform", &f.platform);
     line(&mut out, "File type", &f.file_type);
@@ -491,7 +514,11 @@ fn text_report(f: &Facts) -> String {
     for t in &f.techniques {
         out += &format!("  {t}\n");
     }
-    out += &format!("\nSignatures ({})\n", f.signatures.len());
+    if f.profile.is_empty() {
+        out += &format!("\nSignatures ({})\n", f.signatures.len());
+    } else {
+        out += "\nSignatures: left out by this profile\n";
+    }
     for s in &f.signatures {
         let detail = if s.description.is_empty() { String::new() } else { format!(": {}", s.description) };
         out += &format!("  [severity {}] {}{detail}\n", s.severity, s.name);
