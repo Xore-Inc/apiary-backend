@@ -2,6 +2,8 @@
 
 use super::*;
 use crate::caller_limits_router_tests::state;
+use crate::trust::testkit::Signer;
+use crate::trust::{AssertionMode, Rotating, Trust};
 use axum::body::Body;
 use axum::http::Request;
 use std::collections::BTreeSet;
@@ -147,17 +149,31 @@ async fn the_download_is_the_previewed_plan_for_a_reader_of_the_run_and_is_logge
     let url = store(record.clone()).await;
     let app = state(&url);
     let audit = app.audit.clone();
+    // Verified identities, as production reads them: a viewer is a viewer.
+    let user = Arc::new(Signer::generate());
+    let mut app = app;
+    app.trust = Arc::new(Trust {
+        bff: Some(Rotating::new("bff-token-for-limits".into())),
+        mode: AssertionMode::Enforce,
+        keys: Some(Rotating::new(user.public())),
+        dev: None,
+        callers: Vec::new(),
+        identity: crate::service_identity::Identity::default(),
+    });
     let app = crate::router(app);
-    let get = |uri: String, actor: &'static str| {
-        let app = app.clone();
+    let get_as = |uri: String, actor: &'static str, role: &'static str| {
+        let (app, user) = (app.clone(), user.clone());
         async move {
-            let request = Request::builder().uri(uri).header("x-service-token", "bff-token-for-limits").header("x-actor-username", actor).body(Body::empty()).unwrap();
+            let path = uri.split('?').next().unwrap().to_owned();
+            let assertion = user.mint_as(actor, role, "GET", &path, chrono::Utc::now().timestamp());
+            let request = Request::builder().uri(uri).header("x-service-token", "bff-token-for-limits").header("x-actor-assertion", assertion).body(Body::empty()).unwrap();
             let response = app.oneshot(request).await.unwrap();
             let status = response.status();
             (status, axum::body::to_bytes(response.into_body(), 1 << 22).await.unwrap().to_vec())
         }
     };
     let base = "/api/v1/run-reports/sandbox/linux-1/handoff";
+    let get = |uri: String, actor: &'static str| get_as(uri, actor, "viewer");
 
     let (status, body) = get(base.into(), "alice").await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
@@ -184,6 +200,7 @@ async fn the_download_is_the_previewed_plan_for_a_reader_of_the_run_and_is_logge
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert!(!body.windows(2).any(|w| w == b"PK"));
     }
+    assert_eq!(get_as(base.into(), "carol", "admin").await.0, StatusCode::OK);
     assert_eq!(get(format!("{base}/zip"), "alice").await.0, StatusCode::BAD_REQUEST);
     // The run changed since the preview: refused, and no other bundle instead.
     record.lock().unwrap()["sandbox"]["iocs"]["dns_domains"].as_array_mut().unwrap().push(json!("new.example.net"));

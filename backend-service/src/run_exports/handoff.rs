@@ -83,7 +83,7 @@ fn row(category: &str, state: &str, count: Option<usize>, reason: &str) -> Value
 /// The facts of the profile, and what was left out of them. `hidden` is what
 /// this installation never passes on: such a value is taken out before
 /// anything is counted.
-fn cut(full: Facts, hidden: &Hidden) -> (Facts, Vec<Value>) {
+fn cut(full: Facts, hidden: &Hidden, revision: u32) -> (Facts, Vec<Value>) {
     let mut rows = Vec::new();
     let platform = full.platform.to_ascii_lowercase();
     let platform_listed = PLATFORMS.contains(&platform.as_str());
@@ -133,7 +133,7 @@ fn cut(full: Facts, hidden: &Hidden) -> (Facts, Vec<Value>) {
         platform: if platform_listed { platform } else { String::new() },
         techniques,
         iocs,
-        profile: "internal-handoff rev 1",
+        profile: format!("{PROFILE} rev {revision}"),
         // Not listed: never carried over.
         file_type: String::new(),
         signatures: Vec::new(),
@@ -153,7 +153,7 @@ fn plan(kind: &str, id: &str, record: &Value, hidden: &Hidden, revision: u32) ->
     let mut record = record.clone();
     crate::exports::mask_own_in(&mut record);
     let full = if kind == "cape" { super::cape_facts(id, &record) } else { super::sandbox_facts(id, &record) };
-    let (facts, categories) = cut(full, hidden);
+    let (facts, categories) = cut(full, hidden, revision);
     let files = super::render(&facts);
     let digests: Vec<Value> = files.iter().map(|file| json!({"path": file.path, "sha256": hex(&Sha256::digest(&file.bytes))})).collect();
     let id = hex(&Sha256::digest(json!([PROFILE, revision, SCHEMA, kind, id, digests, categories]).to_string().as_bytes()));

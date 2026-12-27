@@ -92,7 +92,7 @@ struct Facts {
     iocs: Vec<Ioc>,
     /// The reduced profile these facts were cut to (`handoff`), or "" for all
     /// of them.
-    profile: &'static str,
+    profile: String,
 }
 
 struct Signature {
@@ -305,7 +305,7 @@ fn sandbox_facts(id: &str, record: &Value) -> Facts {
             .filter(|g| !g.name.is_empty())
             .collect(),
         iocs: iocs.done(),
-        profile: "",
+        profile: String::new(),
     }
 }
 
@@ -389,7 +389,7 @@ fn cape_facts(id: &str, record: &Value) -> Facts {
             .filter(|g| !g.name.is_empty())
             .collect(),
         iocs: iocs.done(),
-        profile: "",
+        profile: String::new(),
     }
 }
 
@@ -501,7 +501,7 @@ fn text_report(f: &Facts) -> String {
     out += &format!("{}\n\n", "=".repeat(19 + f.name.chars().count()));
     line(&mut out, "Run", &format!("{} {}", f.kind, f.id));
     line(&mut out, "Engine", f.engine());
-    line(&mut out, "Profile", f.profile);
+    line(&mut out, "Profile", &f.profile);
     line(&mut out, "Verdict", &[f.verdict_label.as_str(), f.score.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(", "));
     line(&mut out, "Platform", &f.platform);
     line(&mut out, "File type", &f.file_type);
