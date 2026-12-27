@@ -53,6 +53,8 @@ pub mod config;
 pub mod config_history;
 pub mod agent_intrusion;
 pub mod analyzer_readiness;
+pub mod archive_selection;
+mod archive_zip;
 pub mod campaign_correlator;
 pub mod correlator;
 pub mod correlations;
@@ -1405,6 +1407,11 @@ pub fn api_router() -> ContractRouter {
         // backend-service-mounted, which has the write-capable spool mounts.
         .routes(utoipa_axum::routes!(workbench_api::analyzers))
         .routes(utoipa_axum::routes!(workbench_api::list_runs, workbench_api::create_run))
+        // APIARY#4675: list a captured archive, choose members, then queue them.
+        .routes(utoipa_axum::routes!(archive_selection::list, archive_selection::create))
+        .routes(utoipa_axum::routes!(archive_selection::read))
+        .routes(utoipa_axum::routes!(archive_selection::approve))
+        .routes(utoipa_axum::routes!(archive_selection::decline))
         // apiary-dashboard#578: every analysis path's runs, merged, paged and formatted here.
         .routes(utoipa_axum::routes!(analysis_runs::list))
         .routes(utoipa_axum::routes!(analysis_runs::counts))
