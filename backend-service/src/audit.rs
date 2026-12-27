@@ -6,21 +6,28 @@
 //! APIARY#4694: a failed write never blocks the change that made the event,
 //! so the writer says how it is doing: [`AuditLogger::health`] and the
 //! `apiary_backend_audit_*` metrics. More than one process writes the same
-//! file, so rotating and appending happen under a file lock.
+//! file, so rotating and appending happen under a file lock. Nobody waits long
+//! for it: a record that cannot get it is appended without rotating. The counts
+//! are this process's; whether the shared volume takes writes is tried when
+//! the health is read, so that also covers the other writer.
 
 use crate::contract;
 use axum::extract::{Query, State};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::fs::TryLockError;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use crate::AppState;
 
 const AUDIT_MAX_BYTES: u64 = 8 << 20;
 const MAX_KEEP_FILES: usize = 100;
+/// The longest a change waits for another process's hold on the files.
+const LOCK_WAIT: Duration = Duration::from_millis(500);
 /// What can stop a record from reaching the disk. Fixed, so they can label a
 /// metric: no path, account or event content.
 const CAUSES: [&str; 4] = ["directory", "encode", "open", "write"];
@@ -54,6 +61,8 @@ struct Health {
     outages: u64,
     rotations: u64,
     rotation_failures: u64,
+    rotation_failing: bool,
+    lock_timeouts: u64,
     last_written: Option<String>,
     last_failed: Option<String>,
 }
@@ -97,13 +106,40 @@ impl AuditLogger {
     /// Held while the files are moved, appended to or read, against the other
     /// processes on the same volume. Without it (an unwritable directory, a
     /// file system with no locks) the work goes on; the append itself then
-    /// reports what is wrong.
-    fn file_lock(&self) -> Option<std::fs::File> {
+    /// reports what is wrong. Err when another process still holds it after
+    /// [`LOCK_WAIT`].
+    fn file_lock(&self) -> Result<Option<std::fs::File>, ()> {
+        let Ok(file) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(self.beside(".lock")) else {
+            return Ok(None);
+        };
+        let deadline = Instant::now() + LOCK_WAIT;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Some(file)),
+                Err(TryLockError::WouldBlock) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+                Err(TryLockError::WouldBlock) => return Err(()),
+                Err(TryLockError::Error(_)) => return Ok(None),
+            }
+        }
+    }
+
+    fn beside(&self, suffix: &str) -> PathBuf {
         let mut name = self.path.as_os_str().to_owned();
-        name.push(".lock");
-        let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(PathBuf::from(name)).ok()?;
-        file.lock().ok()?;
-        Some(file)
+        name.push(suffix);
+        PathBuf::from(name)
+    }
+
+    /// Whether a record could be written now: a few bytes go to the volume and
+    /// the live file is opened for appending.
+    fn writable(&self) -> bool {
+        let probe = self.beside(&format!(".probe-{}", std::process::id()));
+        let written = std::fs::File::create(&probe).and_then(|mut file| file.write_all(b"audit\n").and_then(|()| file.sync_data()));
+        let _ = std::fs::remove_file(&probe);
+        let appendable = match std::fs::OpenOptions::new().append(true).open(&self.path) {
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+            Ok(_) => true,
+        };
+        written.is_ok() && appendable
     }
 
     /// Append one event. Audit failures never block the mutation that
@@ -141,13 +177,23 @@ impl AuditLogger {
         }
         let mut line = serde_json::to_string(event).map_err(|error| (encode, error.into()))?;
         line.push('\n');
-        let _files = self.file_lock();
-        match rotate(&self.path, self.max_bytes, self.keep) {
-            Ok(rotated) => health.rotations += u64::from(rotated),
-            // The record still goes into the file that could not be moved.
-            Err(error) => {
-                health.rotation_failures += 1;
-                tracing::warn!(%error, "[E-AUDIT] the audit file was not rotated");
+        let files = self.file_lock();
+        if files.is_err() {
+            // Rotating now could move the holder's files; appending is safe.
+            health.lock_timeouts += 1;
+        } else {
+            match rotate(&self.path, self.max_bytes, self.keep) {
+                Ok(rotated) => {
+                    health.rotations += u64::from(rotated);
+                    health.rotation_failing = false;
+                }
+                // The record still goes into the file that could not be moved.
+                Err(error) => {
+                    health.rotation_failures += 1;
+                    if !std::mem::replace(&mut health.rotation_failing, true) {
+                        tracing::warn!(%error, "[E-AUDIT] the audit file was not rotated");
+                    }
+                }
             }
         }
         let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&self.path).map_err(|error| (open, error))?;
@@ -164,7 +210,6 @@ impl AuditLogger {
         if limit == 0 {
             return Vec::new();
         }
-        let _health = self.health_lock();
         let _files = self.file_lock();
         let mut events = Vec::with_capacity(limit.min(256));
         for path in self.files() {
@@ -183,9 +228,11 @@ impl AuditLogger {
 
     /// Whether records reach the disk, and how far back they go. No activity
     /// is `accepted` 0 with `degraded` false; a delivery failure is `failed`
-    /// and `degraded`. Counts are this process's; the files are everyone's.
+    /// and `degraded`. Counts are this process's; the files, and so
+    /// `writable`, are everyone's.
     pub fn health(&self) -> Value {
         let health = self.health_lock();
+        let writable = self.writable();
         let _files = self.file_lock();
         let kept: Vec<PathBuf> = self.files().filter(|path| path.exists()).collect();
         let oldest = kept.last().and_then(|path| {
@@ -194,7 +241,8 @@ impl AuditLogger {
             serde_json::from_str::<Value>(&first).ok()?["time"].as_str().map(str::to_string)
         });
         json!({
-            "degraded": health.degraded,
+            "degraded": health.degraded || !writable,
+            "writable": writable,
             "counted_since": self.started,
             "accepted": health.accepted,
             "written": health.written,
@@ -205,6 +253,7 @@ impl AuditLogger {
             "last_failed_at": health.last_failed,
             "rotations": health.rotations,
             "rotation_failures": health.rotation_failures,
+            "lock_timeouts": health.lock_timeouts,
             "file_max_bytes": self.max_bytes,
             "keep_files": self.keep,
             "files_present": kept.len(),
@@ -230,6 +279,7 @@ impl AuditLogger {
         series("degraded", "gauge", &plain(u64::from(health.degraded)));
         series("rotations_total", "counter", &plain(health.rotations));
         series("rotation_failures_total", "counter", &plain(health.rotation_failures));
+        series("lock_timeouts_total", "counter", &plain(health.lock_timeouts));
         out
     }
 }
@@ -362,7 +412,7 @@ mod tests {
     fn a_write_waits_for_the_process_that_holds_the_files() {
         let path = dir("held").join("audit.jsonl");
         let (holder, writer) = (AuditLogger::bounded(&path, 2_000, 1), AuditLogger::bounded(&path, 2_000, 1));
-        let held = holder.file_lock().expect("a lock");
+        let held = holder.file_lock().expect("not busy").expect("a lock");
         std::thread::scope(|scope| {
             let write = scope.spawn(|| writer.log(event(1)));
             std::thread::sleep(std::time::Duration::from_millis(200));
@@ -370,6 +420,23 @@ mod tests {
             drop(held);
         });
         assert_eq!(actions(&writer), [1]);
+    }
+
+    /// Held for longer than anybody waits: the record is kept, nothing is moved.
+    #[test]
+    fn a_change_does_not_hang_on_a_lock_that_is_never_freed() {
+        let path = dir("stuck").join("audit.jsonl");
+        let writer = AuditLogger::bounded(&path, 1, 1);
+        writer.log(event(0));
+        let held = AuditLogger::bounded(&path, 1, 1).file_lock().expect("not busy").expect("a lock");
+        let began = Instant::now();
+        writer.log(event(1));
+        assert!(began.elapsed() >= LOCK_WAIT && began.elapsed() < LOCK_WAIT * 4);
+        assert!(!generation(&path, 1).exists());
+        drop(held);
+        assert_eq!(actions(&writer), [1, 0]);
+        let health = writer.health();
+        assert_eq!((health["written"].as_u64(), health["lock_timeouts"].as_u64(), health["failed"].as_u64()), (Some(2), Some(1), Some(0)));
     }
 
     #[test]
@@ -393,8 +460,9 @@ mod tests {
         let base = dir("outage");
         std::fs::write(base.join("state"), "a file where the directory should be").unwrap();
         let logger = AuditLogger::bounded(base.join("state/audit.jsonl"), 1 << 20, 1);
+        // Seen before this process wrote anything, as when the other one did.
         let idle = logger.health();
-        assert_eq!((idle["accepted"].as_u64(), idle["degraded"].as_bool()), (Some(0), Some(false)));
+        assert_eq!((idle["accepted"].as_u64(), idle["writable"].as_bool(), idle["degraded"].as_bool()), (Some(0), Some(false), Some(true)));
         (0..3).for_each(|n| logger.log(event(n)));
         let down = logger.health();
         assert_eq!(down["degraded"], true);
@@ -403,7 +471,7 @@ mod tests {
         std::fs::remove_file(base.join("state")).unwrap();
         logger.log(event(3));
         let up = logger.health();
-        assert_eq!(up["degraded"], false);
+        assert_eq!((up["writable"].as_bool(), up["degraded"].as_bool()), (Some(true), Some(false)));
         assert_eq!((up["written"].as_u64(), up["outages"].as_u64()), (Some(1), Some(1)));
         // Saying how it is doing writes nothing itself.
         assert_eq!(actions(&logger), [3]);
@@ -414,6 +482,8 @@ mod tests {
     fn metrics_carry_counts_and_fixed_causes_only() {
         let base = dir("metrics");
         let logger = AuditLogger::bounded(base.join("audit.jsonl"), 1 << 20, 1);
+        // Appended to the other counters on /metrics, so both end their lines.
+        assert!(crate::obs::Metrics::default().render().ends_with('\n'));
         logger.log(event(1));
         let text = logger.metrics();
         assert!(text.contains("apiary_backend_audit_written_total 1\n"), "{text}");
