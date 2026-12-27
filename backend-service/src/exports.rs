@@ -376,7 +376,7 @@ pub async fn commands_csv(
         ("q" = inline(Option<String>), Query, description = "Same as /sources/page: address or provider fragment, or exact country code."),
     ),
     responses(
-        (status = 200, description = "CSV of source addresses. X-Export-Limit gives the effective cap, X-Export-Rows the row count and X-Export-State is complete or limited.", body = inline(serde_json::Value), content_type = "text/csv"),
+        (status = 200, description = "CSV of source addresses. sessions_estimated counts distinct sessions approximately, the other numbers are exact. X-Export-Limit gives the effective cap, X-Export-Rows the row count and X-Export-State is complete or limited.", body = inline(serde_json::Value), content_type = "text/csv"),
         (status = 502, description = "Elasticsearch (or a sibling it proxies) refused or failed the query.", body = String, content_type = "text/plain"),
         (status = 400, description = "Rejected: the request was understood but its input is not acceptable.", body = String, content_type = "text/plain"),
     ),
@@ -387,9 +387,11 @@ pub async fn ips_csv(
     Query(query): Query<SourceExport>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
     crate::sources_list::in_time(async {
-        let snapshot = crate::sources_list::sources(&state).await?;
         let cap = export_cap(&state).await;
-        Ok(source_response(&snapshot.listed, query.q.as_deref(), cap))
+        let text = crate::sources_list::needle(query.q.as_deref());
+        let own = crate::dashboard::self_networks();
+        let wanted = crate::source_rows::Wanted { text: &text, without: &own, size: cap, ..Default::default() };
+        Ok(source_response(&crate::sources_list::list(&state, &wanted).await?, cap))
     })
     .await
 }
@@ -399,13 +401,10 @@ pub struct SourceExport {
     q: Option<String>,
 }
 
-pub(crate) fn source_response(listed: &crate::aggregates::SourcesPage, q: Option<&str>, cap: usize) -> axum::response::Response {
-    let (_, matched) = crate::sources_list::filtered(listed, q);
-    // A truncated list may lack matches, whatever the export's own cap.
-    let status = if matched.len() > cap || listed.truncated { "limited" } else { "complete" };
-    let rows: Vec<Vec<String>> = matched.iter()
-        .filter(|row| !crate::dashboard::is_self_address(&row.ip))
-        .take(cap)
+fn source_response(listing: &crate::sources_list::Listing, cap: usize) -> axum::response::Response {
+    // An incomplete list may lack matches, whatever the export's own cap.
+    let status = if listing.matched > cap as u64 || listing.truncated() { "limited" } else { "complete" };
+    let rows: Vec<Vec<String>> = listing.rows.iter()
         .map(|row| {
             vec![
                 row.ip.clone(),
@@ -420,7 +419,7 @@ pub(crate) fn source_response(listed: &crate::aggregates::SourcesPage, q: Option
         })
         .collect();
     let body = csv_body(
-        &["ip", "country", "events", "logins", "sessions", "sensors", "first", "last"], &rows,
+        &["ip", "country", "events", "logins", "sessions_estimated", "sensors", "first", "last"], &rows,
     );
     export_response("honeypot-attack-sources.csv", body, rows.len(), cap, status)
 }

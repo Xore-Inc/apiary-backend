@@ -26,6 +26,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, SecondsFormat, Utc};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -43,6 +44,10 @@ pub(crate) const SOURCE: &str = "source";
 const EDGES_PER_SEARCH: usize = 60_000;
 /// Addresses counted per search, each with up to 30 sensors.
 const COUNTED_PER_SEARCH: usize = 1000;
+/// How far a list can be paged.
+pub(crate) const LAST_ROW: usize = 2_000_000;
+/// No address and no provider name is longer.
+const LONGEST_TEXT: usize = 256;
 const STORED_PER_PAGE: u64 = 10_000;
 /// How long one cycle counts. What is left (a first fill, a long pause of the
 /// worker) follows in the next one; until then the summary is not `complete`.
@@ -57,7 +62,7 @@ fn index_body() -> Value {
             "index.number_of_replicas": 0,
             "index.refresh_interval": "-1",
             // The list is paged to its end; the default stops at 10,000.
-            "index.max_result_window": 2_000_000
+            "index.max_result_window": LAST_ROW
         },
         "mappings": {"dynamic": "strict", "properties": {
             "kind": {"type": "keyword"},
@@ -115,7 +120,8 @@ async fn window(state: &AppState, cutoff: DateTime<Utc>) -> anyhow::Result<(Valu
     aggs.remove("unique");
     aggs.remove("ips");
     let totals = state.es.complete_aggregation(body.clone()).await?;
-    anyhow::ensure!(crate::sources_list::country_totals(&totals).is_some(), "partial country totals");
+    whole(&totals)?;
+    anyhow::ensure!(crate::sources_list::country_totals(&totals["aggregations"]["source_events"]).is_some(), "partial country totals");
 
     body["aggs"] = json!({"ips": {
         "composite": {"size": EDGES_PER_SEARCH, "sources": [{"ip": {"terms": {"field": "source.ip"}}}]},
@@ -254,4 +260,98 @@ pub(crate) async fn refresh_within(state: &AppState, cutoff: DateTime<Utc>, budg
         compared_ms, elapsed_ms = clock.elapsed().as_millis() as u64, "source rows written"
     );
     Ok(())
+}
+
+/// What a reader asks of the rows.
+#[derive(Default)]
+pub(crate) struct Wanted<'a> {
+    /// Part of an address or provider, or a country code; lower case.
+    pub(crate) text: &'a str,
+    /// Only these addresses.
+    pub(crate) only: Option<&'a [String]>,
+    /// Not these addresses and networks.
+    pub(crate) without: &'a [String],
+    pub(crate) from: usize,
+    pub(crate) size: usize,
+}
+
+/// The rows a reader asked for, with the state they belong to.
+pub(crate) struct Rows {
+    pub(crate) rows: Vec<SourceRow>,
+    /// How many rows match, on all pages.
+    pub(crate) matched: u64,
+    /// All rows, matching or not, and their sums.
+    pub(crate) unique: u64,
+    pub(crate) sessions: u64,
+    pub(crate) logins: u64,
+    pub(crate) summary: Summary,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Summary {
+    /// The end of the ten-day window.
+    pub(crate) as_of: DateTime<Utc>,
+    /// Whether every source of the window has its row.
+    pub(crate) complete: bool,
+    /// The sources of the window.
+    pub(crate) sources: u64,
+    pub(crate) countries: Value,
+}
+
+/// The text inside an address or a provider's name, or as a country code.
+/// A viewer is shown all three in full in every row, so a part of them gives
+/// nothing away that the list does not say itself. A row a viewer may not see
+/// has to be left out by the query ([`Wanted::without`]), not after it.
+fn text_clause(text: &str) -> Value {
+    if text.chars().count() > LONGEST_TEXT {
+        return json!({"match_none": {}});
+    }
+    let mut part = String::from("*");
+    for c in text.chars() {
+        if matches!(c, '*' | '?' | '\\') {
+            part.push('\\');
+        }
+        part.push(c);
+    }
+    part.push('*');
+    let holds = |field: &str| crate::viewer_search::decides_nothing(json!({"wildcard": {field: {"value": part}}}));
+    json!({"bool": {"minimum_should_match": 1, "should": [
+        holds("address"), holds("org_search"), {"term": {"country": text.to_uppercase()}}
+    ]}})
+}
+
+/// Rows, totals and summary come from one search, so they are one state.
+fn read_body(wanted: &Wanted) -> Value {
+    let mut filter = vec![json!({"term": {"kind": SOURCE}})];
+    if !wanted.text.is_empty() {
+        filter.push(text_clause(wanted.text));
+    }
+    if let Some(only) = wanted.only {
+        filter.push(json!({"terms": {"ip": only}}));
+    }
+    json!({
+        "from": wanted.from, "size": wanted.size, "track_total_hits": true,
+        "query": {"bool": {"filter": filter, "must_not": [{"terms": {"ip": wanted.without}}]}},
+        "sort": [{"events": "desc"}, {"ip": "asc"}],
+        "aggs": {"all": {"global": {}, "aggs": {
+            "rows": {"filter": {"term": {"kind": SOURCE}}, "aggs": {
+                "sessions": {"sum": {"field": "sessions"}}, "logins": {"sum": {"field": "logins"}}
+            }},
+            "summary": {"filter": {"term": {"kind": SUMMARY}}, "aggs": {"newest": {"top_hits": {"size": 1}}}}
+        }}}
+    })
+}
+
+/// The rows as of the last cycle; `None` before the first one.
+pub(crate) async fn read(state: &AppState, wanted: &Wanted<'_>) -> anyhow::Result<Option<Rows>> {
+    let mut answer = state.es.search_index(&[INDEX], read_body(wanted)).await?;
+    whole(&answer)?;
+    let all = &mut answer["aggregations"]["all"];
+    let Some(summary) = all.pointer_mut("/summary/newest/hits/hits/0/_source").map(Value::take) else { return Ok(None) };
+    let sum = |name: &str| all["rows"][name]["value"].as_f64().unwrap_or_default() as u64;
+    let (unique, sessions, logins) = (all["rows"]["doc_count"].as_u64().unwrap_or_default(), sum("sessions"), sum("logins"));
+    let Value::Array(hits) = answer["hits"]["hits"].take() else { anyhow::bail!("missing source rows") };
+    let rows = hits.into_iter().map(|mut hit| serde_json::from_value(hit["_source"].take())).collect::<Result<_, _>>()?;
+    let matched = answer["hits"]["total"]["value"].as_u64().unwrap_or_default();
+    Ok(Some(Rows { rows, matched, unique, sessions, logins, summary: serde_json::from_value(summary)? }))
 }

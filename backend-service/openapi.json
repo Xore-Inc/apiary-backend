@@ -7833,7 +7833,7 @@
                 "schema": {}
               }
             },
-            "description": "CSV of source addresses. X-Export-Limit gives the effective cap, X-Export-Rows the row count and X-Export-State is complete or limited."
+            "description": "CSV of source addresses. sessions_estimated counts distinct sessions approximately, the other numbers are exact. X-Export-Limit gives the effective cap, X-Export-Rows the row count and X-Export-State is complete or limited."
           },
           "400": {
             "content": {

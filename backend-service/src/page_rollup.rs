@@ -5,7 +5,7 @@
 //! Measured on live Elasticsearch (2026-11-07, read-only `_search` with
 //! `profile`):
 //!
-//!   /api/v1/sources                   8-15 s. One terms over `source.ip`
+//!   /api/v1/sources                   (until APIARY#5013) 8-15 s. One terms over `source.ip`
 //!                                     (1000 buckets, six sub-aggregations)
 //!                                     across every event index for 10 days:
 //!                                     294 shards, about 43 shard-seconds on
@@ -41,8 +41,8 @@
 //! shards, or of a different request than the reader would send itself
 //! (`request`, see [`fingerprint`]) is never served, so a stopped worker
 //! degrades to the old live behaviour rather than to old data. The sources
-//! page is the exception (#4951): its live behaviour cannot finish within a
-//! request, so `sources_list` serves the last snapshot with its age.
+//! page was one of them until it got a document per address (`source_rows.rs`,
+//! APIARY#5013).
 //!
 //! The answer is stored as one JSON string (`answer`), not as an object:
 //! the index has no explicit mapping, and dynamically mapping every page's
@@ -56,7 +56,6 @@ use sha2::{Digest, Sha256};
 use crate::AppState;
 
 pub const INDEX: &str = "page-rollup-v1";
-pub const SOURCES: &str = "sources";
 pub const JA4L_FINGERPRINTS: &str = "ja4l-fingerprints";
 pub const SOURCE_HEALTH: &str = "source-health";
 pub const OVERVIEW_MAIN: &str = "overview-dashboard-main";
@@ -107,7 +106,7 @@ fn page(id: &'static str, indices: &'static [&'static str], body: Value) -> Page
 /// Keep the worker's refresh order. Only it needs the entire registry.
 fn pages() -> Vec<Page> {
     [
-        SOURCES, JA4L_FINGERPRINTS, SOURCE_HEALTH,
+        JA4L_FINGERPRINTS, SOURCE_HEALTH,
         OVERVIEW_MAIN, OVERVIEW_BEHAVIOR, OVERVIEW_KPIS_WINDOW, OVERVIEW_KPIS,
         FACETS_EVENTS, FACETS_EVENTS_PROVIDERS, FILTER_VALUES, TCP_STACK_CLUSTERS,
     ]
@@ -122,7 +121,6 @@ fn pages() -> Vec<Page> {
 /// read so its exclusions and relative windows are also the reader's.
 fn find(id: &str) -> Option<Page> {
     Some(match id {
-        SOURCES => page(SOURCES, crate::es::EVENT_INDICES, crate::sources_list::population_body()),
         JA4L_FINGERPRINTS => page(JA4L_FINGERPRINTS, crate::charts::JA4L_INDICES, crate::charts::ja4l_body()),
         SOURCE_HEALTH => page(SOURCE_HEALTH, crate::es::EVENT_INDICES, crate::health::all_time_body()),
         OVERVIEW_MAIN => page(OVERVIEW_MAIN, crate::es::EVENT_INDICES, crate::dashboard::main_body()),
@@ -146,14 +144,8 @@ fn find(id: &str) -> Option<Page> {
 /// computes it from its own request, so a snapshot written by a worker
 /// that builds the request differently (other code, other
 /// `HONEYPOT_SELF_IPS`) is never served for this reader's request.
-///
-/// The sources page stores ranked rows instead of the raw buckets (#4951).
-/// `layout` keeps a reader of the one from ever serving the other.
 fn fingerprint(page: &Page) -> String {
-    let mut request = json!({"indices": page.indices, "body": page.body});
-    if page.id == SOURCES {
-        request["layout"] = json!("rows");
-    }
+    let request = json!({"indices": page.indices, "body": page.body});
     Sha256::digest(request.to_string().as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -162,17 +154,13 @@ fn document(page: &Page, generated_at: DateTime<Utc>, result: &Value, elapsed_ms
         "aggregations": result["aggregations"],
         "hits": {"total": result["hits"]["total"]},
     });
-    if matches!(page.id, FACETS_EVENTS | FACETS_EVENTS_PROVIDERS | SOURCES | OVERVIEW_MAIN) {
+    if matches!(page.id, FACETS_EVENTS | FACETS_EVENTS_PROVIDERS | OVERVIEW_MAIN) {
         answer["timed_out"] = result["timed_out"].clone();
         answer["_shards"] = json!({"failed": result["_shards"]["failed"]});
         if page.id == OVERVIEW_MAIN {
             answer["_shards"] = result["_shards"].clone();
         }
         answer["terminated_early"] = result["terminated_early"].clone();
-    }
-    if page.id == SOURCES {
-        answer["as_of"] = json!(generated_at.to_rfc3339_opts(SecondsFormat::Millis, true));
-        answer["rows"] = result["rows"].clone();
     }
     json!({
         "page": page.id,
@@ -272,41 +260,6 @@ async fn read_page(state: &AppState, page: &Page) -> Option<Value> {
     answer
 }
 
-/// When the stored snapshot of page `id` was made, whatever its age, if it
-/// answers this reader's request. Reads the small fields only: the sources
-/// document is tens of megabytes. The caller decides how old is too old
-/// (`oldest`) and says so to its own caller.
-pub(crate) async fn stamp(state: &AppState, id: &str, oldest: Duration) -> Option<DateTime<Utc>> {
-    let page = find(id)?;
-    let doc = match state.es.get_doc_fields(INDEX, page.id, "generated_at,schema,request").await {
-        Ok(doc) => doc,
-        Err(error) => {
-            tracing::debug!(%error, page = page.id, "page rollup unreadable");
-            None
-        }
-    };
-    let now = Utc::now();
-    let age = doc.as_ref().and_then(|doc| snapshot_age(doc, now));
-    let served = doc.as_ref().zip(age).filter(|(doc, age)| answers(doc, &page) && *age <= oldest && *age >= -clock_skew());
-    state.observability.metrics.page_read(
-        page.id, age.map(|a| a.num_milliseconds()), age.is_some_and(|a| a > max_age()), served.is_none(),
-    );
-    served.and_then(|(doc, _)| generated_at(doc))
-}
-
-/// The stored answer of page `id` as text, for a reader with its own type
-/// for it, with the time it was made. `None` for another request's document.
-pub(crate) async fn stored(state: &AppState, id: &str) -> anyhow::Result<Option<(DateTime<Utc>, String)>> {
-    let Some(page) = find(id) else { return Ok(None) };
-    let Some(mut doc) = state.es.get_doc_fields(INDEX, page.id, "generated_at,schema,request,answer").await? else {
-        return Ok(None);
-    };
-    Ok(match (answers(&doc, &page), generated_at(&doc), doc["answer"].take()) {
-        (true, Some(made), Value::String(answer)) => Some((made, answer)),
-        _ => None,
-    })
-}
-
 /// #5132: a page that is renamed or removed leaves its document behind, which
 /// nothing renews again and the freshness watch reports for ever. Every
 /// registered page is kept, whether or not its last refresh worked.
@@ -330,15 +283,10 @@ pub async fn write_cycle(state: &AppState) {
         let queue_ms = cycle.elapsed().as_millis() as u64;
         let started = Utc::now();
         let clock = std::time::Instant::now();
-        let answer = if page.id == SOURCES {
-            crate::sources_list::population(state, started).await
-        } else {
-            state.es.search_index(page.indices, page.body.clone()).await
-        };
+        let answer = state.es.search_index(page.indices, page.body.clone()).await;
         let elapsed_ms = clock.elapsed().as_millis() as i64;
         let result = match answer {
-            Ok(result) if complete(&result)
-                && (page.id != SOURCES || crate::sources_list::country_totals(&result).is_some()) => result,
+            Ok(result) if complete(&result) => result,
             Ok(result) => {
                 tracing::warn!(
                     page = page.id, queue_ms, elapsed_ms, partial = true, took_ms = %result["took"],
@@ -417,7 +365,7 @@ mod tests {
 
     #[test]
     fn only_a_recent_snapshot_of_this_schema_is_served() {
-        let page = find(SOURCES).unwrap();
+        let page = find(SOURCE_HEALTH).unwrap();
         let doc = document(&page, at("2026-11-07T22:00:00Z"), &answer(), 1);
         // Up to three cycles old, and a writer clock a little ahead.
         assert!(usable(&doc, &page, at("2026-11-07T22:15:00Z")).is_some());
@@ -448,7 +396,7 @@ mod tests {
 
     #[test]
     fn a_snapshot_of_another_request_is_not_served() {
-        let page = find(SOURCES).unwrap();
+        let page = find(SOURCE_HEALTH).unwrap();
         let doc = document(&page, at("2026-11-07T22:00:00Z"), &answer(), 1);
         let now = at("2026-11-07T22:01:00Z");
         // Written for another page: the fingerprint differs.
@@ -485,7 +433,6 @@ mod tests {
         assert_eq!(
             ids,
             vec![
-                SOURCES,
                 JA4L_FINGERPRINTS,
                 SOURCE_HEALTH,
                 OVERVIEW_MAIN,
@@ -507,8 +454,6 @@ mod tests {
         let unique: std::collections::HashSet<&str> = ids.iter().copied().collect();
         assert_eq!(unique.len(), ids.len(), "one document per page");
         let by_id = |id: &str| pages.iter().find(|page| page.id == id).unwrap().clone();
-        assert_eq!(by_id(SOURCES).indices, crate::es::EVENT_INDICES);
-        assert_eq!(by_id(SOURCES).body, crate::sources_list::population_body());
         assert_eq!(by_id(JA4L_FINGERPRINTS).indices, &["zeek-v1-conn-*"][..]);
         assert_eq!(by_id(JA4L_FINGERPRINTS).body, crate::charts::ja4l_body());
         assert_eq!(by_id(TCP_STACK_CLUSTERS).indices, &["zeek-v1-conn-*"][..]);
