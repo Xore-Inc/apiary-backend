@@ -177,6 +177,9 @@ fn run_answer(run: &WorkbenchRun, time: &TimeDisplay) -> Value {
         "state": run.state,
         "archived": run.archived,
         "title": format!("Run of {}", time.absolute(&run.created_at)),
+        // APIARY#4674: the way back to the comparison this run is one half of.
+        "comparison_href": run.comparison.as_ref().map(|c| format!("/analysis/compare/{}", c.id)),
+        "comparison_label": run.comparison.as_ref().map(|c| format!("{} of a comparison", c.label)),
         "facts": facts,
         "children": run.children.iter().map(|c| child_answer(run, c, time)).collect::<Vec<_>>(),
     })
@@ -331,6 +334,16 @@ mod tests {
         assert_eq!(answer["options"][1]["label"], "12 Dec, 05:44:24 UTC · Deterministic local analysis · completed");
         assert_eq!(answer["run"]["children"][0]["result_href"], "/r/deterministic");
         assert_eq!(answer["run"]["children"][0]["workspace_href"], "");
+        assert_eq!(answer["run"]["comparison_href"], Value::Null);
+    }
+
+    #[test]
+    fn a_run_of_a_comparison_leads_back_to_it() {
+        let mut half = run("run_a", "2026-12-12T05:00:00Z", vec![child("linux-sandbox", "Linux sandbox", "completed")]);
+        half.comparison = Some(crate::workbench_domain::RunComparison { id: "cmp_1".into(), label: "Longer".into(), ..Default::default() });
+        let answer = answer("h", vec![half], &q(None, None), false, &TimeDisplay::absolute_utc());
+        assert_eq!(answer["run"]["comparison_href"], "/analysis/compare/cmp_1");
+        assert_eq!(answer["run"]["comparison_label"], "Longer of a comparison");
     }
 
     #[test]

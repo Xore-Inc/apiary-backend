@@ -192,6 +192,8 @@ struct Setting {
 }
 
 fn words(key: &str) -> String {
+    // The unit stands beside the value (`value_text`).
+    let key = key.strip_suffix("_seconds").or_else(|| key.strip_suffix("_ms")).unwrap_or(key);
     let text = key.replace(['_', '.'], " ");
     let mut chars = text.chars();
     chars.next().map(|first| first.to_uppercase().collect::<String>() + chars.as_str()).unwrap_or_default()
@@ -750,6 +752,7 @@ async fn cancel_member(state: &AppState, run_id: &str, actor: &str) -> anyhow::R
         match orchestrator::child_action(state, run_id, &child.analyzer_id, "cancel", actor).await {
             Ok(_) => cancelled += 1,
             Err(UpdateRunError::Storage(err)) => return Err(err),
+            Err(UpdateRunError::Mutate(_)) if child.state != "queued" => kept.push(format!("{} has already started", child.display_name)),
             Err(UpdateRunError::Mutate(message)) => kept.push(format!("{}: {message}", child.display_name)),
             Err(UpdateRunError::NotFound) => kept.push(format!("{}: no longer stored", child.display_name)),
         }
