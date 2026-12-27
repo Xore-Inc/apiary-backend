@@ -735,8 +735,16 @@ pub async fn add_silence(
     Ok(Json(json!({"id": id})))
 }
 
-fn is_silence_id(id: &str) -> bool {
-    id.len() == 36 && id.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+/// The id in its canonical form, rebuilt from the number it stands for, so
+/// nothing of the request's text reaches the URL.
+fn silence_id(id: &str) -> Option<String> {
+    let hex: String = id.split('-').collect();
+    if id.len() != 36 || hex.len() != 32 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let n = u128::from_str_radix(&hex, 16).ok()?;
+    let h = format!("{n:032x}");
+    Some(format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..]))
 }
 
 #[utoipa::path(
@@ -758,9 +766,7 @@ pub async fn end_silence(
     Query(actor): Query<Actor>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let actor = binding.bind_pair(&actor.actor_subject, &actor.actor_username)?;
-    if !is_silence_id(&id) {
-        return Err((StatusCode::BAD_REQUEST, "not a silence id".to_string()));
-    }
+    let id = silence_id(&id).ok_or((StatusCode::BAD_REQUEST, "not a silence id".to_string()))?;
     let url = service_url().ok_or_else(|| (StatusCode::BAD_GATEWAY, "Alertmanager is not set up".to_string()))?;
     let response = client().delete(format!("{url}/api/v2/silence/{id}")).send().await;
     let ended = response.is_ok_and(|response| response.status().is_success());
@@ -938,7 +944,9 @@ mod tests {
 
     #[test]
     fn a_silence_id_cannot_leave_its_path() {
-        assert!(is_silence_id("0b6f7a1c-2d3e-4f50-9a1b-2c3d4e5f6a7b"));
-        assert!(!is_silence_id("../../-/reload"));
+        let id = "0b6f7a1c-2d3e-4f50-9a1b-2c3d4e5f6a7b";
+        assert_eq!(silence_id(id).as_deref(), Some(id));
+        assert_eq!(silence_id("../../-/reload"), None);
+        assert_eq!(silence_id("0b6f7a1c2d3e4f509a1b2c3d4e5f6a7b0000"), None);
     }
 }

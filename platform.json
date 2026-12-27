@@ -47,6 +47,11 @@
    "stack": "backend-api"
   },
   {
+   "cidr": "10.200.77.0/24",
+   "network": "alerts",
+   "stack": "backend-api"
+  },
+  {
    "cidr": "10.200.68.0/24",
    "network": "isolated",
    "stack": "backend-workers"
