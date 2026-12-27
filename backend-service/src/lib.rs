@@ -127,6 +127,7 @@ pub mod run_records;
 pub mod run_exports;
 pub mod run_family_hints;
 pub mod run_zip;
+pub mod run_compare;
 pub mod run_viewer;
 pub mod run_viewer_network;
 pub mod run_viewer_process_detail;
@@ -1451,6 +1452,7 @@ pub fn api_router() -> ContractRouter {
         .routes(utoipa_axum::routes!(run_viewer_network::network))
         .routes(utoipa_axum::routes!(run_viewer_records::files))
         .routes(utoipa_axum::routes!(run_viewer_records::debug))
+        .routes(utoipa_axum::routes!(run_compare::comparison))
         .routes(utoipa_axum::routes!(run_viewer_pages::pages))
         .routes(utoipa_axum::routes!(run_viewer_pages::behaviours))
         .routes(utoipa_axum::routes!(workbench_api::list_automation_profiles, workbench_api::create_automation_profile))
