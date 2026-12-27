@@ -18532,6 +18532,370 @@
         ]
       }
     },
+    "/api/v1/workbench/comparisons": {
+      "post": {
+        "operationId": "post_api_v1_workbench_comparisons",
+        "parameters": [
+          {
+            "description": "Operator identity the BFF forwards.",
+            "in": "header",
+            "name": "X-Actor-Username",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {}
+            }
+          },
+          "description": "`{operation_id, name, payload_sha256 | target_url + url_mode, tools, privacy, variants: [{label, analyzers | recipe_id + recipe_revision, recipe_name}, …]}`: exactly two variants, each as in `POST /api/v1/workbench/runs`. `operation_id` (16 to 64 letters, digits or `-`) is made once per comparison; sending it again answers the same comparison.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "`{comparison, reused}`, the comparison as `GET /api/v1/workbench/comparisons/{id}` answers it."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Nothing was started: a variant cannot run, both are the same, or there is no room for two runs. `error` says which."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "The operation id was already used for other settings."
+          },
+          "415": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The `Content-Type` is not `application/json`."
+          },
+          "422": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The body is not the expected shape."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "The account cannot start two more runs now; `Retry-After` says when to try again."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Elasticsearch refused or failed."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "Run one sample twice with two different sets of settings (APIARY#4674). Counts as two runs. The second starts when the first has ended; each keeps its own state and result.",
+        "tags": [
+          "reports"
+        ]
+      }
+    },
+    "/api/v1/workbench/comparisons/preview": {
+      "post": {
+        "operationId": "post_api_v1_workbench_comparisons_preview",
+        "parameters": [
+          {
+            "description": "Operator identity the BFF forwards.",
+            "in": "header",
+            "name": "X-Actor-Username",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {}
+            }
+          },
+          "description": "The body of `POST /api/v1/workbench/comparisons`; `operation_id` is not needed.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "`{ok, reasons, variants: [{member, label, ok, reason, sandbox, guest_seconds, image}], differences: [{setting, a, b}], unchanged: [{setting, value}], guest_seconds, guest_text, order_text, left_out: [{analyzer_id, text}], quota: {active, max, runs}}`."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Not two variants, share links, or a name that is too long."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          },
+          "415": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The `Content-Type` is not `application/json`."
+          },
+          "422": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The body is not the expected shape."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Elasticsearch refused or failed."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "What a comparison of two variants of one sample would run (APIARY#4674): their differences, the longest guest time, the limits, and why it cannot be submitted. Starts and stores nothing.",
+        "tags": [
+          "reports"
+        ]
+      }
+    },
+    "/api/v1/workbench/comparisons/{id}": {
+      "get": {
+        "operationId": "get_api_v1_workbench_comparisons__id_",
+        "parameters": [
+          {
+            "description": "Comparison id.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Operator identity the BFF forwards. The owner reads it, or a verified administrator.",
+            "in": "header",
+            "name": "X-Actor-Username",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "`{comparison: {id, name, owner, payload_sha256, url, created_at, state, state_text, cancelled_at, cancelled_by, cancelable, members: [{member, label, run_id, state, state_text, reason, retryable, children, image}], differences, unchanged, image_note, compare: {ready, reason, run_id, analyzer_id, with, with_analyzer}}}`. `compare` holds the parameters of `GET /api/v1/workbench/runs/{id}/viewer/{analyzer_id}/compare`."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "No such comparison in the caller's scope."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Elasticsearch refused or failed."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "A comparison with the state of each of its two runs (APIARY#4674).",
+        "tags": [
+          "reports"
+        ]
+      }
+    },
+    "/api/v1/workbench/comparisons/{id}/cancel": {
+      "post": {
+        "operationId": "post_api_v1_workbench_comparisons__id__cancel",
+        "parameters": [
+          {
+            "description": "Comparison id.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Operator identity the BFF forwards; only the owner cancels.",
+            "in": "header",
+            "name": "X-Actor-Username",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "`{comparison, outcome: [{member, label, cancelled, text}]}`."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "No such comparison of this account."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Elasticsearch refused or failed."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "Cancel what has not started of a comparison (APIARY#4674). A run that is being analysed goes on, as for a single run; one that has ended keeps its result.",
+        "tags": [
+          "reports"
+        ]
+      }
+    },
     "/api/v1/workbench/preset-prefs": {
       "put": {
         "operationId": "put_api_v1_workbench_preset_prefs",

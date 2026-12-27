@@ -80,6 +80,9 @@ url = "2"
 # shapes they name.
 utoipa = { version = "6", features = ["macros"] }
 utoipa-axum = "0.3"
+# APIARY#4674: the kernel's folder watch (inotify), so that a finished sandbox
+# run hands over to the next one at once instead of being polled for.
+nix = { version = "0.32", default-features = false, features = ["inotify"] }
 # #3577: Ed25519 verification of the BFF's actor assertions, plus the
 # AES-GCM (canarytokens) and HMAC (store_window cursors) primitives. Not a
 # new crate: rustls already compiles aws-lc-rs into this binary as its

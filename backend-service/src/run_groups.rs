@@ -18,9 +18,12 @@
 //!   `starting` hands it over. If that process dies in between, the run times
 //!   out and can be retried; it never runs twice.
 //!
-//! [`group_loop`] finishes interrupted submits and starts held runs. It has to
-//! run where the request folders are writable (`WORKER_LOOPS` of the mounted
-//! service), and with the account that submitted the group on record.
+//! [`group_loop`] finishes interrupted submits and starts held runs, under the
+//! account that submitted the group. The end of the first run triggers it: the
+//! host writes the result into a folder this service watches ([`watch`]), and a
+//! cancel or a refresh that ends the run calls [`run_seen`]. A slow regular check
+//! covers what was missed, such as a restart or a timeout. It has to run where
+//! the request folders are writable (`WORKER_LOOPS` of the mounted service).
 
 use std::collections::BTreeMap;
 
@@ -35,6 +38,7 @@ use sha2::{Digest, Sha256};
 use crate::audit::AuditEvent;
 use crate::caller_limits::{self, Kind, Refusal};
 use crate::es::{Es, WriteError};
+use crate::host_fs::{host, HostFs, Root};
 use crate::run_options::{self, RunOptions, RunPrivacy};
 use crate::run_viewer::{error, Failure};
 use crate::trust::VerifiedActor;
@@ -55,9 +59,24 @@ const MAX_NAME_CHARS: usize = 80;
 const LONGEST_HOLD: Duration = Duration::hours(24);
 /// A start that took longer than this was interrupted.
 const LONGEST_START: Duration = Duration::minutes(2);
-const LOOP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
-/// Groups whose runs have left the store are looked for once an hour.
-const TIDY_EVERY: u64 = 240;
+/// The safety net under the triggers.
+const CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
+/// Files that arrive together are looked at once.
+const SETTLE: std::time::Duration = std::time::Duration::from_secs(1);
+/// Groups whose runs have left the store are looked for once a day.
+const TIDY_EVERY: u64 = 288;
+/// Where a host reports the end of an analysis: results, and requests it
+/// could not run (`.request.failed`, `.request.rejected`).
+const WATCHED: &[Root] = &[
+    Root::SandboxResults,
+    Root::WindowsSandboxResults,
+    Root::WindowsSandboxRequests,
+    Root::GhidraResults,
+    Root::GhidraRequests,
+    Root::RevdeckResults,
+    Root::RevdeckRequests,
+];
+static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 #[derive(Deserialize, Serialize, Clone, Debug, Default)]
 #[serde(default)]
@@ -287,16 +306,24 @@ fn what_runs(selections: &[WorkbenchSelection]) -> Value {
         .collect()
 }
 
+/// The sandboxes a comparison leaves out, and why.
+const LEFT_OUT: &[(&str, &str)] = &[(run_options::CAPE_ROUTE, "CAPE"), (run_options::GHOSTS_ROUTE, "The Windows sandbox with internet access (GHOSTS)")];
+const LEFT_OUT_REASON: &str = "does not name the run in its results, so two runs of one sample cannot be told apart";
+
+fn left_out() -> Vec<Value> {
+    LEFT_OUT.iter().map(|(id, name)| json!({"analyzer_id": id, "text": format!("{name} {LEFT_OUT_REASON}.")})).collect()
+}
+
+fn refuse_left_out(selections: &[WorkbenchSelection]) -> Result<(), String> {
+    match LEFT_OUT.iter().find(|(id, _)| selections.iter().any(|selection| selection.analyzer_id == *id)) {
+        Some((_, name)) => Err(format!("{name} {LEFT_OUT_REASON}; leave it out of the comparison")),
+        None => Ok(()),
+    }
+}
+
 /// Why a variant cannot be one side of a comparison, if it cannot.
 fn refuse_routes(selections: &[WorkbenchSelection]) -> Result<(), String> {
-    for selection in selections {
-        if matches!(selection.analyzer_id.as_str(), run_options::CAPE_ROUTE | run_options::GHOSTS_ROUTE) {
-            return Err(format!(
-                "{} does not say in its results which run they belong to, so two runs of one sample cannot be told apart; leave it out of the comparison",
-                selection.analyzer_id
-            ));
-        }
-    }
+    refuse_left_out(selections)?;
     match selections.iter().filter(|s| ROUTES.contains(&s.analyzer_id.as_str())).count() {
         1 => Ok(()),
         0 => Err("choose the sandbox to compare: Linux, Windows or the Browser-only check".into()),
@@ -350,6 +377,11 @@ async fn check(state: &AppState, body: &GroupBody, actor: &str) -> Result<Checke
     let (mut labels, mut variants) = (Vec::new(), Vec::new());
     for (variant, fallback) in body.variants.iter().zip(["Variant A", "Variant B"]) {
         labels.push(line(&variant.label, fallback).map_err(bad)?);
+        // Before the other checks, which would name a less helpful reason.
+        if let Err(reason) = refuse_left_out(&variant.analyzers) {
+            variants.push(Err(reason));
+            continue;
+        }
         let request = CreateRunRequest {
             payload_sha256: body.payload_sha256.clone(),
             target_url: body.target_url.clone(),
@@ -414,7 +446,7 @@ fn message_of(refusal: Refusal) -> Result<String, Refusal> {
     ),
     request_body(content = inline(serde_json::Value), description = "The body of `POST /api/v1/workbench/comparisons`; `operation_id` is not needed."),
     responses(
-        (status = 200, description = "`{ok, reasons, variants: [{member, label, ok, reason, sandbox, guest_seconds, image}], differences: [{setting, a, b}], unchanged: [{setting, value}], guest_seconds, guest_text, order_text, quota: {active, max, runs}}`.", body = inline(serde_json::Value), content_type = "application/json"),
+        (status = 200, description = "`{ok, reasons, variants: [{member, label, ok, reason, sandbox, guest_seconds, image}], differences: [{setting, a, b}], unchanged: [{setting, value}], guest_seconds, guest_text, order_text, left_out: [{analyzer_id, text}], quota: {active, max, runs}}`.", body = inline(serde_json::Value), content_type = "application/json"),
         (status = 400, description = "Not two variants, share links, or a name that is too long.", body = inline(serde_json::Value), content_type = "application/json"),
         (status = 401, description = "No valid service token or actor identity.", body = inline(serde_json::Value), content_type = "application/json"),
         (status = 415, description = "The `Content-Type` is not `application/json`.", body = String, content_type = "text/plain"),
@@ -462,6 +494,7 @@ pub async fn preview(State(state): State<AppState>, headers: HeaderMap, Json(bod
         "guest_seconds": guest,
         "guest_text": format!("At most {} in a guest for both runs together, without start-up and retries.", crate::display::duration_ms(guest as i64 * 1000)),
         "order_text": "The second run starts when the first has ended, whatever its result.",
+        "left_out": left_out(),
         "quota": {"active": active, "max": domain::MAX_RUNS_PER_OWNER, "runs": MEMBERS.len()},
     })))
 }
@@ -533,11 +566,13 @@ pub async fn create(
         Ok(done) => {
             if let Err(err) = start(&state, &done, &done.members[0].run_id).await {
                 tracing::warn!(group = %done.id, error = %err, "comparison: the first run is started by the loop");
+                nudge();
             }
             done
         }
         Err(err) => {
             tracing::warn!(group = %group.id, error = %err, "comparison: its runs are stored by the loop");
+            nudge();
             group
         }
     };
@@ -804,11 +839,13 @@ async fn start(state: &AppState, group: &Group, run_id: &str) -> anyhow::Result<
     };
     let after = run.comparison.as_ref().map(|c| c.after.clone()).unwrap_or_default();
     if !after.is_empty() {
-        // A run that has left the store has ended too.
-        if let Some(first) = workbench_es::view_run_in_scope(&state.es, &after, owner).await? {
-            if !first.children.iter().all(|c| domain::is_terminal_state(&c.state)) {
-                return Ok(false);
-            }
+        // Looked up on the host now: the stored state may lag behind it.
+        match orchestrator::get_run(state, &after, &group.owner).await {
+            Ok(first) if !first.children.iter().all(|c| domain::is_terminal_state(&c.state)) => return Ok(false),
+            // A run that has left the store has ended too.
+            Ok(_) | Err(UpdateRunError::NotFound) => {}
+            Err(UpdateRunError::Mutate(message)) => anyhow::bail!(message),
+            Err(UpdateRunError::Storage(err)) => return Err(err),
         }
     }
     let ready = ready_to_start(&run);
@@ -851,6 +888,7 @@ async fn start(state: &AppState, group: &Group, run_id: &str) -> anyhow::Result<
     let fields = vec![group.id.clone(), run.id.clone()];
     let Ok(classification) = ready else {
         audit(state, None, &group.owner, "workbench_comparison.start_run", fields, "error");
+        run_seen(&run);
         return Ok(false);
     };
     orchestrator::dispatch(state, &mut run, &classification, &domain::registry(&classification)).await;
@@ -875,7 +913,12 @@ async fn settle(state: &AppState, run_id: &str, owner: &str, change: impl Fn(&mu
     })
     .await;
     match settled {
-        Ok(_) | Err(UpdateRunError::NotFound) => Ok(()),
+        // One that no route took has ended already.
+        Ok(run) => {
+            run_seen(&run);
+            Ok(())
+        }
+        Err(UpdateRunError::NotFound) => Ok(()),
         Err(UpdateRunError::Mutate(message)) => anyhow::bail!(message),
         Err(UpdateRunError::Storage(err)) => Err(err),
     }
@@ -886,12 +929,74 @@ async fn settle(state: &AppState, run_id: &str, owner: &str, change: impl Fn(&mu
 /// Finishes interrupted submits, starts held runs, and removes groups whose
 /// runs have left the store.
 pub async fn group_loop(state: AppState) {
-    let mut ticker = tokio::time::interval(LOOP_INTERVAL);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    for round in 0u64.. {
-        ticker.tick().await;
-        crate::isolate::cycle("workbench-comparisons", cycle(&state, round % TIDY_EVERY == 0)).await;
+    if let Err(err) = watch() {
+        tracing::warn!(error = %err, "workbench-comparisons: result folders not watched; the regular check starts held runs");
     }
+    let mut ticker = tokio::time::interval(CHECK_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut checks = 0u64;
+    loop {
+        let tidy = tokio::select! {
+            _ = ticker.tick() => {
+                checks += 1;
+                checks % TIDY_EVERY == 1
+            }
+            () = WAKE.notified() => {
+                tokio::time::sleep(SETTLE).await;
+                false
+            }
+        };
+        crate::isolate::cycle("workbench-comparisons", cycle(&state, tidy)).await;
+    }
+}
+
+/// Has the loop look at the held runs now. Calls before it does count as one.
+fn nudge() {
+    WAKE.notify_one();
+}
+
+/// A request has just read or changed this run: if it is the first of a
+/// comparison and has ended, the second one's turn has come.
+pub(crate) fn run_seen(run: &WorkbenchRun) {
+    let first = run.comparison.as_ref().is_some_and(|comparison| comparison.after.is_empty());
+    if first && run.children.iter().all(|child| domain::is_terminal_state(&child.state)) {
+        nudge();
+    }
+}
+
+/// Whether a file name reports the end of an analysis.
+fn reports_an_end(name: &str) -> bool {
+    name.ends_with(".json") || name.ends_with(".failed") || name.ends_with(".rejected")
+}
+
+/// Watches the folders the hosts report into, on a thread of its own.
+fn watch() -> anyhow::Result<()> {
+    use nix::sys::inotify::{AddWatchFlags, InitFlags, Inotify};
+    if !matches!(host(), HostFs::Local) {
+        anyhow::bail!("the host's files are behind the gateway");
+    }
+    let inotify = Inotify::init(InitFlags::IN_CLOEXEC)?;
+    for root in host().distinct_configured(WATCHED) {
+        if let Err(err) = inotify.add_watch(root.local_dir().as_str(), AddWatchFlags::IN_CLOSE_WRITE | AddWatchFlags::IN_MOVED_TO) {
+            tracing::warn!(folder = root.env(), error = %err, "workbench-comparisons: folder not watched");
+        }
+    }
+    std::thread::Builder::new().name("result-watch".into()).spawn(move || loop {
+        match inotify.read_events() {
+            Ok(events) => {
+                // No name: the kernel dropped events, so look.
+                if events.iter().any(|event| event.name.as_ref().is_none_or(|name| reports_an_end(&name.to_string_lossy()))) {
+                    nudge();
+                }
+            }
+            Err(nix::errno::Errno::EINTR) => {}
+            Err(err) => {
+                tracing::warn!(error = %err, "workbench-comparisons: result folders no longer watched; the regular check starts held runs");
+                return;
+            }
+        }
+    })?;
+    Ok(())
 }
 
 async fn cycle(state: &AppState, tidy: bool) {
