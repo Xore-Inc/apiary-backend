@@ -193,6 +193,8 @@ mod error_scrub_router_tests;
 #[cfg(test)]
 mod caller_limits_router_tests;
 #[cfg(test)]
+mod run_share_projection_tests;
+#[cfg(test)]
 mod test_store;
 #[cfg(test)]
 mod entity_page_tests;
