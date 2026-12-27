@@ -137,6 +137,9 @@ services:
       # stays off until it is switched on in the dashboard.
       ALERTMANAGER_URL: http://alertmanager:9093
       DASHBOARD_LOG_FILE: /logs/dashboard-backend/app.jsonl
+      # APIARY#4694: how far back the audit trail goes, in rotated 8 MiB files
+      # (1 to 100). Both services write the one file, so both say the same.
+      DASHBOARD_AUDIT_KEEP_FILES: "1"
       TZ: Europe/Berlin
     secrets:
       - {<<: *secret, source: api_es_password, target: es_password}
@@ -224,6 +227,8 @@ services:
       PAYLOAD_DIRS: /dionaea-lib/binaries,/cowrie-downloads
       SCRIPT_PAYLOAD_DIR: /state/script-payloads
       DASHBOARD_LOG_FILE: /logs/dashboard-backend-mounted/app.jsonl
+      # The same as in `api` (APIARY#4694).
+      DASHBOARD_AUDIT_KEEP_FILES: "1"
       TZ: Europe/Berlin
     secrets:
       - {<<: *secret, source: mounted_es_password, target: es_password}

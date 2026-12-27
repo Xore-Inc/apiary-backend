@@ -1,21 +1,29 @@
 //! Append-only audit log for settings mutations, ported from
 //! settings_audit.go: actor, action, dotted field names, revision, and
-//! result; values are never written to the log. JSONL with a single
-//! rotated generation (older events are not retained past one rotation —
-//! matches the Go tier exactly).
+//! result; values are never written to the log. JSONL, rotated by size;
+//! how many rotated files are kept is DASHBOARD_AUDIT_KEEP_FILES (default 1).
+//!
+//! APIARY#4694: a failed write never blocks the change that made the event,
+//! so the writer says how it is doing: [`AuditLogger::health`] and the
+//! `apiary_backend_audit_*` metrics. More than one process writes the same
+//! file, so rotating and appending happen under a file lock.
 
 use crate::contract;
 use axum::extract::{Query, State};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::io::Write;
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::AppState;
 
 const AUDIT_MAX_BYTES: u64 = 8 << 20;
+const MAX_KEEP_FILES: usize = 100;
+/// What can stop a record from reaching the disk. Fixed, so they can label a
+/// metric: no path, account or event content.
+const CAUSES: [&str; 4] = ["directory", "encode", "open", "write"];
 
 #[derive(Serialize, Default, Clone, Debug)]
 pub struct AuditEvent {
@@ -35,75 +43,235 @@ pub struct AuditEvent {
     pub result: String,
 }
 
+/// What this process has written since it started.
+#[derive(Default)]
+struct Health {
+    accepted: u64,
+    written: u64,
+    failed: [u64; CAUSES.len()],
+    degraded: bool,
+    /// Times writing went from working to failing.
+    outages: u64,
+    rotations: u64,
+    rotation_failures: u64,
+    last_written: Option<String>,
+    last_failed: Option<String>,
+}
+
 pub struct AuditLogger {
     path: PathBuf,
-    lock: Mutex<()>,
+    max_bytes: u64,
+    keep: usize,
+    started: String,
+    health: Mutex<Health>,
+}
+
+/// DASHBOARD_AUDIT_KEEP_FILES: rotated files kept, 1 to 100. Anything else
+/// keeps the default of one.
+pub fn keep_files(raw: Option<&str>) -> usize {
+    match raw.map(str::trim).filter(|v| !v.is_empty()) {
+        None => 1,
+        Some(v) => match v.parse::<usize>() {
+            Ok(n) if (1..=MAX_KEEP_FILES).contains(&n) => n,
+            _ => {
+                tracing::warn!("DASHBOARD_AUDIT_KEEP_FILES is not a number from 1 to {MAX_KEEP_FILES}; keeping 1");
+                1
+            }
+        },
+    }
 }
 
 impl AuditLogger {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into(), lock: Mutex::new(()) }
+        Self::bounded(path, AUDIT_MAX_BYTES, keep_files(std::env::var("DASHBOARD_AUDIT_KEEP_FILES").ok().as_deref()))
+    }
+
+    fn bounded(path: impl Into<PathBuf>, max_bytes: u64, keep: usize) -> Self {
+        Self { path: path.into(), max_bytes, keep, started: chrono::Utc::now().to_rfc3339(), health: Mutex::default() }
+    }
+
+    fn health_lock(&self) -> std::sync::MutexGuard<'_, Health> {
+        self.health.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// Held while the files are moved, appended to or read, against the other
+    /// processes on the same volume. Without it (an unwritable directory, a
+    /// file system with no locks) the work goes on; the append itself then
+    /// reports what is wrong.
+    fn file_lock(&self) -> Option<std::fs::File> {
+        let mut name = self.path.as_os_str().to_owned();
+        name.push(".lock");
+        let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(PathBuf::from(name)).ok()?;
+        file.lock().ok()?;
+        Some(file)
     }
 
     /// Append one event. Audit failures never block the mutation that
-    /// produced the event — best-effort, like the Go tier's logger.
+    /// produced the event; they show in [`Self::health`].
     pub fn log(&self, mut event: AuditEvent) {
-        let _guard = self.lock.lock().unwrap_or_else(|poison| poison.into_inner());
+        let mut health = self.health_lock();
+        health.accepted += 1;
         if event.time.is_empty() {
             event.time = chrono::Utc::now().to_rfc3339();
         }
-        if let Some(parent) = self.path.parent() {
-            if std::fs::create_dir_all(parent).is_err() {
-                return;
+        match self.append(&event, &mut health) {
+            Ok(()) => {
+                health.written += 1;
+                health.last_written = Some(chrono::Utc::now().to_rfc3339());
+                // Said on the change only, so a long outage is two lines.
+                if std::mem::take(&mut health.degraded) {
+                    tracing::warn!("[E-AUDIT] audit records are being written again");
+                }
             }
-        }
-        rotate_if_oversized(&self.path, AUDIT_MAX_BYTES);
-        let Ok(line) = serde_json::to_string(&event) else { return };
-        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&self.path) {
-            let _ = writeln!(file, "{line}");
+            Err((cause, error)) => {
+                health.failed[cause] += 1;
+                health.last_failed = Some(chrono::Utc::now().to_rfc3339());
+                if !std::mem::replace(&mut health.degraded, true) {
+                    health.outages += 1;
+                    tracing::error!(cause = CAUSES[cause], %error, "[E-AUDIT] an audit record was not written; further ones are only counted");
+                }
+            }
         }
     }
 
-    /// Newest events first, bounded to limit. Only the live generation is
-    /// read (matches settings_audit.go's read, which never consults the
-    /// rotated .1 file).
+    fn append(&self, event: &AuditEvent, health: &mut Health) -> Result<(), (usize, std::io::Error)> {
+        let [directory, encode, open, write] = [0, 1, 2, 3];
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| (directory, error))?;
+        }
+        let mut line = serde_json::to_string(event).map_err(|error| (encode, error.into()))?;
+        line.push('\n');
+        let _files = self.file_lock();
+        match rotate(&self.path, self.max_bytes, self.keep) {
+            Ok(rotated) => health.rotations += u64::from(rotated),
+            // The record still goes into the file that could not be moved.
+            Err(error) => {
+                health.rotation_failures += 1;
+                tracing::warn!(%error, "[E-AUDIT] the audit file was not rotated");
+            }
+        }
+        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&self.path).map_err(|error| (open, error))?;
+        file.write_all(line.as_bytes()).and_then(|()| file.sync_data()).map_err(|error| (write, error))
+    }
+
+    /// The live file and the kept rotated ones, newest first.
+    fn files(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        std::iter::once(self.path.clone()).chain((1..=self.keep).map(|n| generation(&self.path, n)))
+    }
+
+    /// Newest events first, bounded to limit, over every kept file.
     pub fn read(&self, limit: usize) -> Vec<Value> {
         if limit == 0 {
             return Vec::new();
         }
-        let _guard = self.lock.lock().unwrap_or_else(|poison| poison.into_inner());
-        let Ok(raw) = std::fs::read_to_string(&self.path) else { return Vec::new() };
+        let _health = self.health_lock();
+        let _files = self.file_lock();
         let mut events = Vec::with_capacity(limit.min(256));
-        for line in raw.lines().rev() {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            if let Ok(value) = serde_json::from_str::<Value>(line) {
-                events.push(value);
-                if events.len() >= limit {
-                    break;
+        for path in self.files() {
+            let Ok(raw) = std::fs::read_to_string(path) else { continue };
+            for line in raw.lines().rev() {
+                if let Ok(value) = serde_json::from_str::<Value>(line.trim()) {
+                    events.push(value);
+                    if events.len() >= limit {
+                        return events;
+                    }
                 }
             }
         }
         events
     }
+
+    /// Whether records reach the disk, and how far back they go. No activity
+    /// is `accepted` 0 with `degraded` false; a delivery failure is `failed`
+    /// and `degraded`. Counts are this process's; the files are everyone's.
+    pub fn health(&self) -> Value {
+        let health = self.health_lock();
+        let _files = self.file_lock();
+        let kept: Vec<PathBuf> = self.files().filter(|path| path.exists()).collect();
+        let oldest = kept.last().and_then(|path| {
+            let mut first = String::new();
+            std::io::BufReader::new(std::fs::File::open(path).ok()?).read_line(&mut first).ok()?;
+            serde_json::from_str::<Value>(&first).ok()?["time"].as_str().map(str::to_string)
+        });
+        json!({
+            "degraded": health.degraded,
+            "counted_since": self.started,
+            "accepted": health.accepted,
+            "written": health.written,
+            "failed": health.failed.iter().sum::<u64>(),
+            "failed_by_cause": CAUSES.iter().zip(health.failed).map(|(cause, n)| (cause.to_string(), json!(n))).collect::<serde_json::Map<_, _>>(),
+            "outages": health.outages,
+            "last_written_at": health.last_written,
+            "last_failed_at": health.last_failed,
+            "rotations": health.rotations,
+            "rotation_failures": health.rotation_failures,
+            "file_max_bytes": self.max_bytes,
+            "keep_files": self.keep,
+            "files_present": kept.len(),
+            "oldest_record_at": oldest,
+        })
+    }
+
+    /// The same, as Prometheus text for /metrics.
+    pub fn metrics(&self) -> String {
+        let health = self.health_lock();
+        let mut out = String::new();
+        let mut series = |name: &str, kind: &str, rows: &[(String, u64)]| {
+            out.push_str(&format!("# TYPE apiary_backend_audit_{name} {kind}\n"));
+            for (labels, value) in rows {
+                out.push_str(&format!("apiary_backend_audit_{name}{labels} {value}\n"));
+            }
+        };
+        let plain = |value: u64| [(String::new(), value)];
+        series("accepted_total", "counter", &plain(health.accepted));
+        series("written_total", "counter", &plain(health.written));
+        let failed: Vec<_> = CAUSES.iter().zip(health.failed).map(|(cause, n)| (format!("{{cause=\"{cause}\"}}"), n)).collect();
+        series("failed_total", "counter", &failed);
+        series("degraded", "gauge", &plain(u64::from(health.degraded)));
+        series("rotations_total", "counter", &plain(health.rotations));
+        series("rotation_failures_total", "counter", &plain(health.rotation_failures));
+        out
+    }
 }
 
-pub fn rotate_if_oversized(path: &Path, max_bytes: u64) {
-    let Ok(meta) = std::fs::metadata(path) else { return };
-    if meta.len() <= max_bytes {
-        return;
+/// Moves a file over `max_bytes` to `.1`, `.1` to `.2` and so on, keeping
+/// `keep` of them, and drops any beyond that (a retention that was lowered).
+/// Ok(true) when the live file was moved.
+pub fn rotate(path: &Path, max_bytes: u64, keep: usize) -> std::io::Result<bool> {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.len() > max_bytes => {}
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
     }
-    let rotated = rotated_path(path);
-    let _ = std::fs::remove_file(&rotated);
-    let _ = std::fs::rename(path, &rotated);
+    for n in keep + 1..=MAX_KEEP_FILES {
+        if std::fs::remove_file(generation(path, n)).is_err() {
+            break;
+        }
+    }
+    for n in (1..keep).rev() {
+        let from = generation(path, n);
+        if from.exists() {
+            std::fs::rename(from, generation(path, n + 1))?;
+        }
+    }
+    std::fs::rename(path, generation(path, 1))?;
+    Ok(true)
+}
+
+/// [`rotate`] with one rotated file, for the logs that only need that.
+pub fn rotate_if_oversized(path: &Path, max_bytes: u64) {
+    let _ = rotate(path, max_bytes, 1);
+}
+
+fn generation(path: &Path, n: usize) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".{n}"));
+    PathBuf::from(name)
 }
 
 pub fn rotated_path(path: &Path) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push(".1");
-    PathBuf::from(name)
+    generation(path, 1)
 }
 
 #[derive(Deserialize)]
@@ -143,5 +311,122 @@ pub async fn list(State(state): State<AppState>, Query(query): Query<AuditQuery>
         })
         .take(limit)
         .collect();
-    Json(json!({"events": filtered}))
+    let mut body = json!({"events": filtered});
+    // The counts include the canarytoken actions, so they are not a viewer's.
+    if !viewer {
+        body["health"] = state.audit.health();
+    }
+    Json(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("apiary-4694-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn event(n: usize) -> AuditEvent {
+        AuditEvent { action: format!("test.{n}"), actor_username: "someone".into(), ..Default::default() }
+    }
+
+    fn actions(logger: &AuditLogger) -> Vec<usize> {
+        logger.read(usize::MAX).iter().map(|e| e["action"].as_str().unwrap()[5..].parse().unwrap()).collect()
+    }
+
+    /// Two writers on one file, as the two backend services are, through many
+    /// rotations: every record is kept once.
+    #[test]
+    fn two_writers_keep_every_record_through_rotations() {
+        let path = dir("writers").join("audit.jsonl");
+        let writers: Vec<_> = (0..2).map(|_| AuditLogger::bounded(&path, 2_000, MAX_KEEP_FILES)).collect();
+        std::thread::scope(|scope| {
+            for (w, writer) in writers.iter().enumerate() {
+                scope.spawn(move || (0..200).for_each(|n| writer.log(event(w * 1000 + n))));
+            }
+        });
+        let mut seen = actions(&writers[0]);
+        seen.sort_unstable();
+        assert_eq!(seen, (0..200).chain(1000..1200).collect::<Vec<_>>());
+        let rotations: u64 = writers.iter().map(|w| w.health()["rotations"].as_u64().unwrap()).sum();
+        assert!(rotations >= 2, "{rotations}");
+    }
+
+    /// Two processes rotating at once would move each other's files; one
+    /// waits while the other holds them.
+    #[test]
+    fn a_write_waits_for_the_process_that_holds_the_files() {
+        let path = dir("held").join("audit.jsonl");
+        let (holder, writer) = (AuditLogger::bounded(&path, 2_000, 1), AuditLogger::bounded(&path, 2_000, 1));
+        let held = holder.file_lock().expect("a lock");
+        std::thread::scope(|scope| {
+            let write = scope.spawn(|| writer.log(event(1)));
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(!path.exists() && !write.is_finished());
+            drop(held);
+        });
+        assert_eq!(actions(&writer), [1]);
+    }
+
+    #[test]
+    fn retention_is_the_setting_and_the_health_shows_the_span() {
+        let path = dir("retention").join("audit.jsonl");
+        let two = AuditLogger::bounded(&path, 1, 2);
+        (0..5).for_each(|n| two.log(event(n)));
+        assert_eq!(actions(&two), [4, 3, 2]);
+        let health = two.health();
+        assert_eq!((health["keep_files"].as_u64(), health["files_present"].as_u64()), (Some(2), Some(3)));
+        assert_eq!(health["oldest_record_at"], two.read(3)[2]["time"]);
+        // Lowered: the next rotation drops what is beyond it.
+        let one = AuditLogger::bounded(&path, 1, 1);
+        one.log(event(5));
+        assert_eq!(actions(&one), [5, 4]);
+        assert!(!generation(&path, 2).exists());
+    }
+
+    #[test]
+    fn an_outage_is_one_degraded_change_and_one_recovery() {
+        let base = dir("outage");
+        std::fs::write(base.join("state"), "a file where the directory should be").unwrap();
+        let logger = AuditLogger::bounded(base.join("state/audit.jsonl"), 1 << 20, 1);
+        let idle = logger.health();
+        assert_eq!((idle["accepted"].as_u64(), idle["degraded"].as_bool()), (Some(0), Some(false)));
+        (0..3).for_each(|n| logger.log(event(n)));
+        let down = logger.health();
+        assert_eq!(down["degraded"], true);
+        assert_eq!((down["failed"].as_u64(), down["outages"].as_u64(), down["written"].as_u64()), (Some(3), Some(1), Some(0)));
+        assert_eq!(down["failed_by_cause"]["directory"], 3);
+        std::fs::remove_file(base.join("state")).unwrap();
+        logger.log(event(3));
+        let up = logger.health();
+        assert_eq!(up["degraded"], false);
+        assert_eq!((up["written"].as_u64(), up["outages"].as_u64()), (Some(1), Some(1)));
+        // Saying how it is doing writes nothing itself.
+        assert_eq!(actions(&logger), [3]);
+        assert_eq!(logger.health()["accepted"], 4);
+    }
+
+    #[test]
+    fn metrics_carry_counts_and_fixed_causes_only() {
+        let base = dir("metrics");
+        let logger = AuditLogger::bounded(base.join("audit.jsonl"), 1 << 20, 1);
+        logger.log(event(1));
+        let text = logger.metrics();
+        assert!(text.contains("apiary_backend_audit_written_total 1\n"), "{text}");
+        assert!(text.contains("apiary_backend_audit_failed_total{cause=\"write\"} 0\n"), "{text}");
+        for private in ["someone", "test.1", base.to_str().unwrap()] {
+            assert!(!text.contains(private), "{private}: {text}");
+        }
+    }
+
+    #[test]
+    fn the_retention_setting_is_read_strictly() {
+        for (raw, keep) in [(None, 1), (Some(""), 1), (Some("12"), 12), (Some("0"), 1), (Some("101"), 1), (Some("many"), 1)] {
+            assert_eq!(keep_files(raw), keep, "{raw:?}");
+        }
+    }
 }
