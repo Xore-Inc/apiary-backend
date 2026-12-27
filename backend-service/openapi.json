@@ -14933,7 +14933,7 @@
                 "schema": {}
               }
             },
-            "description": "{checked_at, rows: {<indicator>: {level (malicious|suspicious|benign|unknown), flagged, sources: [{source, kind (feed|lookup), verdict, score, summary, version, looked_up_at, reference, malware, tags, pulses: [{id, name, url}], ports, cves, details}]}}}. An indicator no source knows is absent."
+            "description": "{checked_at, rows: {<indicator>: {level (malicious|suspicious|benign|unknown), flagged, outdated, not_looked_up: [lookup service], sources: [{source, kind (feed|lookup), verdict, score, summary, version, looked_up_at, state (found|no_result|outdated), expires_at, reference, malware, tags, pulses: [{id, name, url}], ports, cves, details}]}}}. An indicator no feed lists and no service was asked about has no sources; it is absent when no lookup service handles it (a private address, or the source list unreadable)."
           },
           "400": {
             "content": {

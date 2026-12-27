@@ -19,6 +19,17 @@
 //! the provider's API version). Read-only here: nothing in this module sends
 //! anything to a provider.
 //!
+//! Three things that are not an answer stay apart (APIARY#4541):
+//!
+//! * no result: the service was asked and knows nothing (`state: no_result`);
+//! * outdated: the answer is past its expiry (`state: outdated`). It still
+//!   counts towards the level, so a warning never fades by age, and `outdated`
+//!   on the indicator says that only such answers carry that level;
+//! * not looked up: a lookup service that handles this kind has no row for the
+//!   indicator (`not_looked_up`). Which services handle which kind comes from
+//!   their rows in `apiary-knowledge-meta-v1`. An indicator the lookup step no
+//!   longer keeps (30 days past expiry) is back in this list.
+//!
 //! `GET /api/v1/reputation?ips=&hashes=&domains=` answers per indicator; the
 //! source and indicator lists carry the same answer as a compact `rep` badge
 //! (level, number of sources that flagged it, their names).
@@ -27,6 +38,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use axum::{extract::{Query, State}, http::StatusCode, Json};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -34,6 +46,8 @@ use crate::AppState;
 
 pub const REPUTATION_INDEX: &str = "apiary-knowledge-reputation-v1";
 pub const IOC_INDEX: &str = "apiary-knowledge-ioc-v1";
+/// Freshness rows of every upstream source; a lookup service's row names the kinds it handles.
+const META_INDEX: &str = "apiary-knowledge-meta-v1";
 /// Indicators per kind one request may name.
 pub const MAX_VALUES: usize = 100;
 /// The most rows of a list a badge is computed for (the busiest ones).
@@ -59,6 +73,10 @@ pub struct RepSource {
     /// The feed's upstream version, or the provider's API version.
     pub version: String,
     pub looked_up_at: String,
+    /// found, no_result or outdated.
+    pub state: String,
+    /// When a lookup answer stops being current; empty for a feed.
+    pub expires_at: String,
     pub reference: String,
     pub malware: Vec<String>,
     pub tags: Vec<String>,
@@ -74,7 +92,11 @@ pub struct Rep {
     pub level: String,
     /// Sources that flagged it malicious or suspicious.
     pub flagged: usize,
+    /// Only outdated answers carry `level`.
+    pub outdated: bool,
     pub sources: Vec<RepSource>,
+    /// Lookup services that handle this kind and have no answer for it.
+    pub not_looked_up: Vec<String>,
 }
 
 /// The compact form lists carry.
@@ -82,6 +104,7 @@ pub struct Rep {
 pub struct Badge {
     pub level: String,
     pub flagged: usize,
+    pub outdated: bool,
     pub names: Vec<String>,
 }
 
@@ -178,11 +201,22 @@ fn feed_entry(doc: &Value) -> RepSource {
             .join(", "),
         version: text(&doc["ioc_version"]),
         looked_up_at: String::new(),
+        state: "found".into(),
         reference: text(&doc["reference"]),
         malware: strings(&doc["malware"]),
         tags: strings(&doc["tags"]),
         pulses,
         ..RepSource::default()
+    }
+}
+
+/// What a stored lookup answer is worth at `now`. A row without an expiry is current.
+fn state_of(doc: &Value, now: DateTime<Utc>) -> &'static str {
+    let expired = doc["expires_at"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok()).is_some_and(|at| at <= now);
+    match (expired, doc["found"].as_bool()) {
+        (true, _) => "outdated",
+        (false, Some(false)) => "no_result",
+        (false, _) => "found",
     }
 }
 
@@ -199,6 +233,8 @@ fn lookup_entry(doc: &Value) -> RepSource {
         summary: text(&doc["summary"]),
         version: text(&doc["source_version"]),
         looked_up_at: text(&doc["looked_up_at"]),
+        state: state_of(doc, Utc::now()).into(),
+        expires_at: text(&doc["expires_at"]),
         reference: text(&doc["reference"]),
         malware: strings(&doc["malware"]),
         tags: strings(&doc["tags"]),
@@ -280,7 +316,8 @@ pub fn assemble(kind: Kind, values: &[String], rep_rows: &[Value], ioc_rows: &[V
             sources.sort_by(|a, b| rank(&b.verdict).cmp(&rank(&a.verdict)).then(a.kind.cmp(&b.kind)).then(a.source.cmp(&b.source)));
             let level = sources.iter().map(|s| s.verdict.as_str()).max_by_key(|v| rank(v)).unwrap_or("unknown").to_string();
             let flagged = sources.iter().filter(|s| rank(&s.verdict) >= 2).count();
-            (value, Rep { level, flagged, sources })
+            let outdated = sources.iter().filter(|s| rank(&s.verdict) == rank(&level)).all(|s| s.state == "outdated");
+            (value, Rep { level, flagged, outdated, sources, not_looked_up: vec![] })
         })
         .collect()
 }
@@ -290,17 +327,28 @@ pub fn badge(rep: &Rep) -> Option<Badge> {
         return None;
     }
     let names: BTreeSet<String> = rep.sources.iter().filter(|s| rank(&s.verdict) >= 2).map(|s| s.source.clone()).collect();
-    Some(Badge { level: rep.level.clone(), flagged: rep.flagged, names: names.into_iter().collect() })
+    Some(Badge { level: rep.level.clone(), flagged: rep.flagged, outdated: rep.outdated, names: names.into_iter().collect() })
 }
 
 /// Reputation of `values` (already validated): two searches, one assembly.
 /// Best effort: an unreadable index answers as "nothing known".
 pub async fn lookup(state: &AppState, kind: Kind, values: &[String]) -> BTreeMap<String, Rep> {
+    read(state, kind, values).await.0
+}
+
+/// Whether a search answered in full: only then does a missing row mean that there is none.
+fn complete(result: &Value) -> bool {
+    result["timed_out"] == false && result["_shards"]["failed"] == 0
+}
+
+/// `lookup`, and whether the lookup rows were read in full.
+async fn read(state: &AppState, kind: Kind, values: &[String]) -> (BTreeMap<String, Rep>, bool) {
     if values.is_empty() {
-        return BTreeMap::new();
+        return (BTreeMap::new(), true);
     }
     let (rep_body, ioc_body) = bodies(kind, values);
     let (rep, ioc) = futures::join!(state.es.search_index(&[REPUTATION_INDEX], rep_body), state.es.search_index(&[IOC_INDEX], ioc_body));
+    let answered = rep.as_ref().is_ok_and(complete);
     let rep_rows = rep.map(|r| hits(&r)).unwrap_or_else(|error| {
         tracing::debug!(%error, "reputation rows unreadable");
         vec![]
@@ -309,7 +357,38 @@ pub async fn lookup(state: &AppState, kind: Kind, values: &[String]) -> BTreeMap
         tracing::debug!(%error, "indicator catalog unreadable");
         vec![]
     });
-    assemble(kind, values, &rep_rows, &ioc_rows)
+    (assemble(kind, values, &rep_rows, &ioc_rows), answered)
+}
+
+/// The lookup services that handle `kind`, from their freshness rows. A
+/// service that is switched off does not count: nothing is waiting for it.
+pub fn providers(kind: Kind, meta_rows: &[Value]) -> BTreeSet<String> {
+    let name = match kind {
+        Kind::Ip => "ip",
+        Kind::Sha256 => "sha256",
+        Kind::Domain => "domain",
+    };
+    meta_rows
+        .iter()
+        .filter(|row| row["status"] != "disabled" && strings(&row["types"]).iter().any(|t| t == name))
+        .map(|row| text(&row["source"]))
+        .collect()
+}
+
+/// Names, per value, the services that have no answer for it, and gives a value
+/// without any entry a row of its own. A private or otherwise unroutable
+/// address is never looked up and is left alone.
+pub fn mark_not_looked_up(kind: Kind, values: &[String], providers: &BTreeSet<String>, rows: &mut BTreeMap<String, Rep>) {
+    if providers.is_empty() {
+        return;
+    }
+    for value in values {
+        if kind == Kind::Ip && !value.parse::<IpAddr>().is_ok_and(|ip| crate::correlator::is_routable(&ip)) {
+            continue;
+        }
+        let rep = rows.entry(value.clone()).or_insert_with(|| Rep { level: "unknown".into(), flagged: 0, outdated: false, sources: vec![], not_looked_up: vec![] });
+        rep.not_looked_up = providers.iter().filter(|p| !rep.sources.iter().any(|s| s.kind == "lookup" && s.source == **p)).cloned().collect();
+    }
 }
 
 pub async fn badges(state: &AppState, kind: Kind, values: &[String]) -> BTreeMap<String, Badge> {
@@ -360,14 +439,23 @@ pub struct ReputationQuery {
         ("domains" = inline(Option<String>), Query, description = "Comma-separated domain names, at most 100.")
     ),
     responses(
-        (status = 200, description = "{checked_at, rows: {<indicator>: {level (malicious|suspicious|benign|unknown), flagged, sources: [{source, kind (feed|lookup), verdict, score, summary, version, looked_up_at, reference, malware, tags, pulses: [{id, name, url}], ports, cves, details}]}}}. An indicator no source knows is absent.", body = inline(serde_json::Value), content_type = "application/json"),
+        (status = 200, description = "{checked_at, rows: {<indicator>: {level (malicious|suspicious|benign|unknown), flagged, outdated, not_looked_up: [lookup service], sources: [{source, kind (feed|lookup), verdict, score, summary, version, looked_up_at, state (found|no_result|outdated), expires_at, reference, malware, tags, pulses: [{id, name, url}], ports, cves, details}]}}}. An indicator no feed lists and no service was asked about has no sources; it is absent when no lookup service handles it (a private address, or the source list unreadable).", body = inline(serde_json::Value), content_type = "application/json"),
         (status = 400, description = "A value is not an address, hash or domain, or a list is too long.", body = String),
     ), security(("serviceToken" = [])))]
 pub async fn reputation(State(state): State<AppState>, Query(query): Query<ReputationQuery>) -> Result<Json<Value>, (StatusCode, String)> {
+    let meta = state.es.search_index(&[META_INDEX], json!({"size": 100, "_source": ["source", "types", "status"]})).await;
+    let meta_rows = meta.map(|r| hits(&r)).unwrap_or_else(|error| {
+        tracing::debug!(%error, "source freshness rows unreadable");
+        vec![]
+    });
     let mut rows = serde_json::Map::new();
     for (kind, raw) in [(Kind::Ip, &query.ips), (Kind::Sha256, &query.hashes), (Kind::Domain, &query.domains)] {
         let values = parse_list(kind, raw.as_deref().unwrap_or("")).map_err(|message| (StatusCode::BAD_REQUEST, message))?;
-        for (value, rep) in lookup(&state, kind, &values).await {
+        let (mut found, answered) = read(&state, kind, &values).await;
+        if answered {
+            mark_not_looked_up(kind, &values, &providers(kind, &meta_rows), &mut found);
+        }
+        for (value, rep) in found {
             rows.insert(value, serde_json::to_value(rep).unwrap_or(Value::Null));
         }
     }
@@ -460,5 +548,31 @@ mod tests {
         assert!(parse_list(Kind::Domain, "bad domain.com").is_err());
         let many = (0..=MAX_VALUES).map(|i| format!("10.0.0.{i}")).collect::<Vec<_>>().join(",");
         assert!(parse_list(Kind::Ip, &many).is_err());
+    }
+
+    #[tokio::test]
+    async fn no_result_outdated_and_not_looked_up_are_three_states() {
+        let answered = |source: &str, found: bool, expires: &str| {
+            json!({"source": source, "indicator": "5.6.7.8", "found": found, "verdict": "unknown", "summary": "s", "looked_up_at": "1999-12-30T00:00:00Z", "expires_at": expires})
+        };
+        let provider = |source: &str| json!({"source": source, "types": ["ip"], "status": "ok"});
+        let docs = vec![
+            (REPUTATION_INDEX, "otx:5.6.7.8", answered("otx", false, "2999-01-01T00:00:00Z")),
+            (REPUTATION_INDEX, "abuseipdb:5.6.7.8", answered("abuseipdb", true, "2000-01-01T00:00:00Z")),
+            ("apiary-knowledge-meta-v1", "otx", provider("otx")),
+            ("apiary-knowledge-meta-v1", "abuseipdb", provider("abuseipdb")),
+            ("apiary-knowledge-meta-v1", "greynoise", provider("greynoise")),
+        ];
+        let state = crate::caller_limits_router_tests::state(&crate::test_store::serve(docs).await);
+        let query = ReputationQuery { ips: Some("5.6.7.8,9.9.9.9".into()), ..Default::default() };
+        let Json(out) = reputation(State(state), Query(query)).await.unwrap();
+        let row = &out["rows"]["5.6.7.8"];
+        let states: Vec<(&str, &str)> = row["sources"].as_array().unwrap().iter().map(|s| (s["source"].as_str().unwrap(), s["state"].as_str().unwrap_or(""))).collect();
+        assert_eq!(states, vec![("abuseipdb", "outdated"), ("otx", "no_result")]);
+        assert_eq!(row["sources"][0]["expires_at"], "2000-01-01T00:00:00Z");
+        assert_eq!(row["not_looked_up"], json!(["greynoise"]));
+        let never = &out["rows"]["9.9.9.9"];
+        assert_eq!(never["not_looked_up"], json!(["abuseipdb", "greynoise", "otx"]), "an address nobody asked about yet is not a miss");
+        assert_eq!(never["level"], "unknown");
     }
 }
