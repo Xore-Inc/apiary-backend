@@ -1371,3 +1371,18 @@ async fn e2e_alert_delivery_mine_follows_the_asserted_account() {
     assert!(body.contains("\"mine\":false"), "{body}");
     assert_eq!(b.send(Some("viewer"), "GET", uri, None).await.0, StatusCode::FORBIDDEN);
 }
+
+/// APIARY#4481: the export reads the relay's index only, and the download is recorded under the
+/// asserted account.
+#[tokio::test]
+async fn the_network_activity_export_is_recorded_with_its_account() {
+    let b = bound(AssertionMode::Enforce, "network-activity-export").await;
+    let (status, text) = b.send(Some("viewer"), "GET", "/api/v1/export/network-activity.ocsf?since=7d&port=22", None).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(b.upstream.seen.lock().unwrap().iter().filter(|(_, path, _)| path.ends_with("/_search")).map(|(_, path, _)| path.clone())
+        .filter(|path| path.contains("portbridge")).collect::<Vec<_>>(), ["/portbridge-v2-*/_search"]);
+    let entry = b.audited("export.network_activity");
+    assert_eq!((entry["actor_subject"].as_str(), entry["actor_username"].as_str()), (Some("sub-alice"), Some("alice")), "{entry}");
+    let fields = entry["fields"].to_string();
+    assert!(fields.contains("since") && fields.contains("port") && fields.contains("written=0") && !fields.contains("22\""), "{fields}");
+}
