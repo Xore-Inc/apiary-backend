@@ -937,14 +937,15 @@ pub async fn download(
     ))
 }
 
-/// The artifact from the token service. The call's address carries the
-/// token's management credential, so no error names it.
+/// The artifact from the token service. The credential travels in the body;
+/// errors name no address.
 async fn fetch_artifact(base: &str, id: &str, auth: &str, fmt: &str) -> Result<Vec<u8>, (StatusCode, String)> {
     let failed = |error: reqwest::Error| (StatusCode::BAD_GATEWAY, format!("canarytokens: {}", error.without_url()));
     let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(20)).build().map_err(failed)?;
     let upstream = client
         .get(format!("{base}/download"))
-        .query(&[("token", id), ("auth", auth), ("fmt", fmt)])
+        // In the body, so that no request line carries the credential.
+        .json(&json!({"token": id, "auth": auth, "fmt": fmt}))
         .send()
         .await
         .map_err(failed)?;
@@ -957,6 +958,23 @@ async fn fetch_artifact(base: &str, id: &str, auth: &str, fmt: &str) -> Result<V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_download_carries_the_credential_in_the_body() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new((String::new(), String::new())));
+        let kept = seen.clone();
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri, body: String| {
+            *kept.lock().expect("seen") = (uri.to_string(), body);
+            async { "file" }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let base = format!("http://{}/root", listener.local_addr().expect("addr"));
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        assert_eq!(fetch_artifact(&base, "tokenid", "s3cretauth", "pdf").await.expect("served"), b"file");
+        let (address, body) = seen.lock().expect("seen").clone();
+        assert_eq!(address, "/root/download");
+        assert_eq!(serde_json::from_str::<Value>(&body).expect("json"), json!({"token": "tokenid", "auth": "s3cretauth", "fmt": "pdf"}));
+    }
 
     #[tokio::test]
     async fn a_failed_download_names_no_upstream() {
