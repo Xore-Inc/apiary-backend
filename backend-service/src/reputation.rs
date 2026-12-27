@@ -22,9 +22,10 @@
 //! Three things that are not an answer stay apart (APIARY#4541):
 //!
 //! * no result: the service was asked and knows nothing (`state: no_result`);
-//! * outdated: the answer is past its expiry (`state: outdated`). It still
-//!   counts towards the level, so a warning never fades by age, and `outdated`
-//!   on the indicator says that only such answers carry that level;
+//! * outdated: the answer is past its expiry (`state: outdated`). A warning
+//!   still counts towards the level, so it never fades by age; an outdated
+//!   "benign" counts for nothing. `outdated` on the indicator says that no
+//!   current answer is at that level or above;
 //! * not looked up: a lookup service that handles this kind has no row for the
 //!   indicator (`not_looked_up`). Which services handle which kind comes from
 //!   their rows in `apiary-knowledge-meta-v1`. An indicator the lookup step no
@@ -314,9 +315,10 @@ pub fn assemble(kind: Kind, values: &[String], rep_rows: &[Value], ioc_rows: &[V
         .map(|(value, entries)| {
             let mut sources: Vec<RepSource> = entries.into_values().collect();
             sources.sort_by(|a, b| rank(&b.verdict).cmp(&rank(&a.verdict)).then(a.kind.cmp(&b.kind)).then(a.source.cmp(&b.source)));
-            let level = sources.iter().map(|s| s.verdict.as_str()).max_by_key(|v| rank(v)).unwrap_or("unknown").to_string();
+            // An outdated warning still counts; an outdated "clean" says nothing any more.
+            let level = sources.iter().filter(|s| s.state != "outdated" || rank(&s.verdict) >= 2).map(|s| s.verdict.as_str()).max_by_key(|v| rank(v)).unwrap_or("unknown").to_string();
             let flagged = sources.iter().filter(|s| rank(&s.verdict) >= 2).count();
-            let outdated = sources.iter().filter(|s| rank(&s.verdict) == rank(&level)).all(|s| s.state == "outdated");
+            let outdated = sources.iter().filter(|s| rank(&s.verdict) >= rank(&level)).all(|s| s.state == "outdated");
             (value, Rep { level, flagged, outdated, sources, not_looked_up: vec![] })
         })
         .collect()
@@ -574,5 +576,27 @@ mod tests {
         let never = &out["rows"]["9.9.9.9"];
         assert_eq!(never["not_looked_up"], json!(["abuseipdb", "greynoise", "otx"]), "an address nobody asked about yet is not a miss");
         assert_eq!(never["level"], "unknown");
+    }
+
+    #[test]
+    fn an_outdated_clean_answer_does_not_make_an_indicator_clean() {
+        let row = |source: &str, ip: &str, verdict: &str, expires: &str| json!({"source": source, "indicator": ip, "found": true, "verdict": verdict, "summary": "s", "expires_at": expires});
+        let (old, new) = ("2000-01-01T00:00:00Z", "2999-01-01T00:00:00Z");
+        let rows = [
+            row("greynoise", "5.6.7.8", "benign", old),
+            row("otx", "5.6.7.8", "unknown", new),
+            row("greynoise", "9.9.9.9", "benign", old),
+            row("greynoise", "1.2.3.4", "benign", new),
+            row("abuseipdb", "4.3.2.1", "malicious", old),
+            row("greynoise", "4.3.2.1", "benign", new),
+        ];
+        let values: Vec<String> = ["5.6.7.8", "9.9.9.9", "1.2.3.4", "4.3.2.1"].map(String::from).to_vec();
+        let out = assemble(Kind::Ip, &values, &rows, &[]);
+        let got = |ip: &str| (out[ip].level.as_str(), out[ip].outdated);
+        assert_eq!(got("5.6.7.8"), ("unknown", false), "one answer is current");
+        assert_eq!(got("9.9.9.9"), ("unknown", true));
+        assert_eq!(got("1.2.3.4"), ("benign", false));
+        assert_eq!(got("4.3.2.1"), ("malicious", true), "a warning does not fade by age");
+        assert_eq!(out["9.9.9.9"].sources[0].verdict, "benign", "the row still says what was answered");
     }
 }
