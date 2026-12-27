@@ -1372,6 +1372,18 @@ async fn e2e_alert_delivery_mine_follows_the_asserted_account() {
     assert_eq!(b.send(Some("viewer"), "GET", uri, None).await.0, StatusCode::FORBIDDEN);
 }
 
+/// The audit writer's counts include the canarytoken actions (APIARY#4694).
+#[tokio::test]
+async fn the_audit_health_is_for_administrators() {
+    let b = bound(AssertionMode::Enforce, "4694").await;
+    for (role, shown) in [("viewer", false), ("admin", true)] {
+        let assertion = b.signer.mint(role, "GET", "/api/v1/audit", now());
+        let (status, body) = call(b.app.clone(), "GET", "/api/v1/audit", &[("x-service-token", BFF), ("x-actor-assertion", &assertion)]).await;
+        assert!(!shown || status == StatusCode::OK, "{role}: {body}");
+        assert_eq!(body.contains("counted_since"), shown, "{role}: {body}");
+    }
+}
+
 /// apiary-dashboard#714: the administration page's reads, its composed one and
 /// each part, take the administrator role.
 #[tokio::test]
