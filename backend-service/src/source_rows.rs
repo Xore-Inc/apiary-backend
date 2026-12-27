@@ -1,0 +1,257 @@
+//! One document per source address (APIARY#5013), kept by the
+//! `dashboard-rollups` worker loop instead of a list of the whole population
+//! written anew in every cycle.
+//!
+//! A cycle reads the ten-day window once for its edges (events, first and last
+//! of each address), compares them with the stored rows, and counts only the
+//! addresses anew that differ. An address without an event left goes.
+//!
+//! Why the edges of all addresses, and not only the newest events (measured on
+//! the live store for APIARY#4665): most events carry no time of their
+//! arrival, `zeek_proxy_attribution` gives stored events their address up to
+//! half an hour later, and an address also changes when its oldest event
+//! leaves the window. All three move a count or an edge. One search over the
+//! edges costs about 3 s where the full count took 100 s.
+//!
+//! Each changed address is counted over the whole window, never added up from
+//! parts: a session can span two days, and distinct counts cannot be summed.
+//!
+//! One state for every reader: the index has one shard and never refreshes by
+//! itself. The cycle writes the rows, then the summary with the window's end
+//! and the country totals, and makes all of it visible with one refresh. A
+//! cycle that fails before that leaves the last state in place; the next one
+//! compares with what is visible and writes the same changes again.
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, SecondsFormat, Utc};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use crate::aggregates::{self, SourceRow};
+use crate::AppState;
+
+/// A change of the mapping needs a new index name.
+pub(crate) const INDEX: &str = "dashboard-sources-v1";
+/// The one document that is not a source, also its `kind`.
+pub(crate) const SUMMARY: &str = "summary";
+pub(crate) const SOURCE: &str = "source";
+
+/// Addresses per search for the edges. Elasticsearch answers at most 65,536
+/// buckets, and each search reads the whole window whatever its size.
+const EDGES_PER_SEARCH: usize = 60_000;
+/// Addresses counted per search, each with up to 30 sensors.
+const COUNTED_PER_SEARCH: usize = 1000;
+const STORED_PER_PAGE: u64 = 10_000;
+/// How long one cycle counts. What is left (a first fill, a long pause of the
+/// worker) follows in the next one; until then the summary is not `complete`.
+const COUNT_BUDGET: Duration = Duration::from_secs(240);
+
+/// The index as the worker creates it. `address` and `org_search` answer a
+/// part of a name, `ip` the order of addresses.
+fn index_body() -> Value {
+    json!({
+        "settings": {
+            "index.number_of_shards": 1,
+            "index.number_of_replicas": 0,
+            "index.refresh_interval": "-1",
+            // The list is paged to its end; the default stops at 10,000.
+            "index.max_result_window": 2_000_000
+        },
+        "mappings": {"dynamic": "strict", "properties": {
+            "kind": {"type": "keyword"},
+            "definition": {"type": "keyword"},
+            "ip": {"type": "ip"},
+            "address": {"type": "wildcard"},
+            "country": {"type": "keyword"},
+            "org": {"type": "keyword", "index": false, "doc_values": false},
+            "org_search": {"type": "wildcard"},
+            "events": {"type": "long"},
+            "logins": {"type": "long"},
+            "sessions": {"type": "long"},
+            "sensors": {"type": "keyword"},
+            "first": {"type": "date"},
+            "last": {"type": "date"},
+            "as_of": {"type": "date"},
+            "complete": {"type": "boolean"},
+            "sources": {"type": "long"},
+            "countries": {"type": "object", "enabled": false}
+        }}
+    })
+}
+
+/// What of an address changes with every change of its events in the window.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Edges {
+    events: u64,
+    first: i64,
+    last: i64,
+}
+
+/// The count of `ips` over the window that ends at `cutoff`.
+fn count_body(ips: &[String], cutoff: DateTime<Utc>) -> Value {
+    let mut body = aggregates::sources_body_for(ips.len() as u64, Some(ips));
+    body["aggs"].as_object_mut().unwrap().remove("unique");
+    crate::sources_list::freeze(&mut body, cutoff);
+    body
+}
+
+/// Names the way rows are counted. Rows counted another way are counted anew.
+fn definition() -> String {
+    let body = count_body(&["192.0.2.1".into()], DateTime::UNIX_EPOCH);
+    Sha256::digest(body.to_string().as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
+fn millis(text: &Value) -> Option<i64> {
+    Some(DateTime::parse_from_rfc3339(text.as_str()?).ok()?.timestamp_millis())
+}
+
+/// Country totals and the edges of every address of the window.
+async fn window(state: &AppState, cutoff: DateTime<Utc>) -> anyhow::Result<(Value, HashMap<String, Edges>)> {
+    let mut body = aggregates::sources_body(1);
+    crate::sources_list::freeze(&mut body, cutoff);
+    let aggs = body["aggs"].as_object_mut().unwrap();
+    aggs.remove("unique");
+    aggs.remove("ips");
+    let totals = state.es.complete_aggregation(body.clone()).await?;
+    anyhow::ensure!(crate::sources_list::country_totals(&totals).is_some(), "partial country totals");
+
+    body["aggs"] = json!({"ips": {
+        "composite": {"size": EDGES_PER_SEARCH, "sources": [{"ip": {"terms": {"field": "source.ip"}}}]},
+        "aggs": {"first": {"min": {"field": "@timestamp"}}, "last": {"max": {"field": "@timestamp"}}}
+    }});
+    let mut edges = HashMap::new();
+    loop {
+        let answer = state.es.complete_aggregation(body.clone()).await?;
+        whole(&answer)?;
+        let ips = &answer["aggregations"]["ips"];
+        let buckets = ips["buckets"].as_array().ok_or_else(|| anyhow::anyhow!("missing source buckets"))?;
+        let known = edges.len();
+        for bucket in buckets {
+            let ip = bucket["key"]["ip"].as_str().ok_or_else(|| anyhow::anyhow!("missing source address"))?;
+            let time = |edge: &str| millis(&bucket[edge]["value_as_string"]).ok_or_else(|| anyhow::anyhow!("source without {edge}"));
+            let events = bucket["doc_count"].as_u64().unwrap_or_default();
+            edges.insert(ip.to_owned(), Edges { events, first: time("first")?, last: time("last")? });
+        }
+        if buckets.len() < EDGES_PER_SEARCH {
+            return Ok((totals["aggregations"]["source_events"].clone(), edges));
+        }
+        anyhow::ensure!(edges.len() > known, "the walk over the sources does not move on");
+        body["aggs"]["ips"]["composite"]["after"] = ips["after_key"].clone();
+    }
+}
+
+fn whole(answer: &Value) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        answer["timed_out"] == false && answer["_shards"]["failed"] == 0 && answer["terminated_early"] != true,
+        "partial source aggregation"
+    );
+    Ok(())
+}
+
+/// The rows as readers see them now. A row counted another way has no edges.
+async fn stored(state: &AppState, definition: &str) -> anyhow::Result<HashMap<String, Option<Edges>>> {
+    let mut rows = HashMap::new();
+    let body = |after: Option<&Value>| {
+        let mut body = json!({
+            "query": {"term": {"kind": SOURCE}},
+            "_source": ["ip", "events", "first", "last", "definition"],
+            "sort": [{"_shard_doc": "asc"}],
+            "track_total_hits": false
+        });
+        if let Some(after) = after {
+            body["search_after"] = after.clone();
+        }
+        body
+    };
+    state.es.search_paginated_pages(INDEX, body, STORED_PER_PAGE, u32::MAX, |hits| {
+        for hit in hits {
+            let row = &hit["_source"];
+            let ip = row["ip"].as_str().ok_or_else(|| anyhow::anyhow!("stored source without an address"))?;
+            let edges = (|| Some(Edges { events: row["events"].as_u64()?, first: millis(&row["first"])?, last: millis(&row["last"])? }))();
+            rows.insert(ip.to_owned(), edges.filter(|_| row["definition"] == definition));
+        }
+        Ok(())
+    }).await?;
+    Ok(rows)
+}
+
+async fn count(state: &AppState, ips: &[String], cutoff: DateTime<Utc>) -> anyhow::Result<Vec<SourceRow>> {
+    let answer = state.es.complete_aggregation(count_body(ips, cutoff)).await?;
+    whole(&answer)?;
+    let found = &answer["aggregations"]["ips"];
+    anyhow::ensure!(
+        found["sum_other_doc_count"] == 0 && found["doc_count_error_upper_bound"] == 0,
+        "inexact source count"
+    );
+    let buckets = found["buckets"].as_array().ok_or_else(|| anyhow::anyhow!("missing source buckets"))?;
+    Ok(buckets.iter().map(aggregates::source_row).collect())
+}
+
+fn document(row: &SourceRow, definition: &str) -> Value {
+    let org = row.org.as_deref().unwrap_or_default();
+    json!({
+        "kind": SOURCE, "definition": definition,
+        "ip": row.ip, "address": row.ip, "country": row.country,
+        "org": org, "org_search": org.to_lowercase(),
+        "events": row.events, "logins": row.logins, "sessions": row.sessions,
+        "sensors": row.sensors, "first": row.first, "last": row.last
+    })
+}
+
+async fn write(state: &AppState, documents: &[(String, Value)]) -> anyhow::Result<()> {
+    let operations = documents.iter().map(|(id, document)| (INDEX, id.as_str(), document)).collect();
+    let failed = state.es.bulk_index(operations).await?;
+    anyhow::ensure!(failed.is_empty(), "{} of {} source rows not written", failed.len(), documents.len());
+    Ok(())
+}
+
+/// One cycle: brings the rows to the window that ends at `cutoff`.
+pub(crate) async fn refresh(state: &AppState, cutoff: DateTime<Utc>) -> anyhow::Result<()> {
+    refresh_within(state, cutoff, COUNT_BUDGET).await
+}
+
+pub(crate) async fn refresh_within(state: &AppState, cutoff: DateTime<Utc>, budget: Duration) -> anyhow::Result<()> {
+    let clock = Instant::now();
+    state.es.create_index(INDEX, &index_body()).await?;
+    let definition = definition();
+    let before = stored(state, &definition).await?;
+    let (countries, edges) = window(state, cutoff).await?;
+    let compared_ms = clock.elapsed().as_millis() as u64;
+
+    let mut changed: Vec<String> =
+        edges.iter().filter(|(ip, now)| before.get(*ip) != Some(&Some(**now))).map(|(ip, _)| ip.clone()).collect();
+    changed.sort_unstable();
+    let gone: Vec<&str> = before.keys().filter(|ip| !edges.contains_key(*ip)).map(String::as_str).collect();
+
+    let counting = Instant::now();
+    let mut counted = 0;
+    for ips in changed.chunks(COUNTED_PER_SEARCH) {
+        if counted > 0 && counting.elapsed() >= budget {
+            break;
+        }
+        let rows = count(state, ips, cutoff).await?;
+        let documents: Vec<_> = rows.iter().map(|row| (row.ip.clone(), document(row, &definition))).collect();
+        write(state, &documents).await?;
+        counted += ips.len();
+    }
+    for ids in gone.chunks(COUNTED_PER_SEARCH) {
+        let failed = state.es.bulk_delete(INDEX, ids).await?;
+        anyhow::ensure!(failed == 0, "{failed} of {} empty sources not removed", ids.len());
+    }
+
+    let complete = counted == changed.len();
+    let summary = json!({
+        "kind": SUMMARY, "definition": definition,
+        "as_of": cutoff.to_rfc3339_opts(SecondsFormat::Millis, true),
+        "complete": complete, "sources": edges.len(), "countries": countries
+    });
+    write(state, &[(SUMMARY.to_string(), summary)]).await?;
+    state.es.refresh(INDEX).await?;
+    tracing::info!(
+        sources = edges.len(), changed = changed.len(), counted, removed = gone.len(), complete,
+        compared_ms, elapsed_ms = clock.elapsed().as_millis() as u64, "source rows written"
+    );
+    Ok(())
+}

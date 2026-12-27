@@ -1,4 +1,4 @@
-//! Precomputed dashboard rollups (#2046): three derived indices, written by
+//! Precomputed dashboard rollups (#2046): derived indices, written by
 //! the `dashboard-rollups` worker loop, so the always-on panels read a few
 //! dozen tiny documents instead of re-aggregating the full event families on
 //! every visitor's request.
@@ -18,6 +18,8 @@
 //!   page-rollup-v1      one doc per slow page (#3756: sources, ja4l
 //!                       fingerprints), the handler's own aggregation
 //!                       answer refreshed each cycle (`page_rollup.rs`).
+//!   dashboard-sources-v1 one doc per source address, only the changed ones
+//!                       counted anew each cycle (`source_rows.rs`).
 //!
 //! House rules this follows (the correlator/identity loops set them):
 //! deterministic ids, recompute-on-interval, rollups are disposable —
@@ -594,6 +596,9 @@ fn history_budget(interval: Span, elapsed: Span) -> Span {
 
 pub(crate) async fn run_cycle(state: &AppState, interval: Span) {
     let started = Instant::now();
+    if let Err(error) = crate::source_rows::refresh(state, Utc::now()).await {
+        tracing::warn!(%error, "source rows not written; the last state stays");
+    }
     crate::page_rollup::write_cycle(state).await;
     let rollups = Instant::now();
     let now = Utc::now();
