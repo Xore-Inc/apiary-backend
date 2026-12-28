@@ -481,9 +481,13 @@ pub fn enrich_line(line: &[u8], vm: &ViaMap, tftp_vm: &ViaMap, persona: &str) ->
         return (marshal_if_changed(line, &e, true), resolved);
     }
 
-    if port == 0 {
+    let want_port = want_port(persona, &e);
+    // cowrie names its port on every line, and the relay dials each machine on ports of its
+    // own: a line with another port, or none, fits no dial, least of all the second machine's.
+    let no_dial_fits = persona == "cowrie" && want_port == 0;
+    if port == 0 || no_dial_fits {
         let marked = mark_join(&mut e, &Join::Unmatched);
-        return (marshal_if_changed(line, &e, fields_changed || marked), true); // no src_port to join on
+        return (marshal_if_changed(line, &e, fields_changed || marked), true); // nothing to join on
     }
     // #1771/#3573: the dial has to be one that could actually have produced
     // this connection -- within a few seconds of when it opened, and the only
@@ -491,7 +495,7 @@ pub fn enrich_line(line: &[u8], vm: &ViaMap, tftp_vm: &ViaMap, persona: &str) ->
     let query = JoinQuery {
         via_port: port,
         at: connection_start(persona, session_key(persona, &e).as_deref(), line_at),
-        want_port: want_port(persona, &e),
+        want_port,
         transport: line_transport(persona, &e),
         ..Default::default()
     };
@@ -1557,7 +1561,7 @@ mod tests {
 
     #[test]
     fn generic_enrich_resolves_tunnel_peer_via_viamap() {
-        let line = json!({"src_ip": TUNNEL_PEER_IP, "src_port": 4000, "sensor": "cowrie"}).to_string();
+        let line = json!({"src_ip": TUNNEL_PEER_IP, "src_port": 4000, "dst_port": 2223, "sensor": "cowrie"}).to_string();
         let vm = vm_with(4000, "203.0.113.5");
         let (out, resolved) = enrich_line(line.as_bytes(), &vm, &ViaMap::new(), "cowrie");
         assert!(resolved);
@@ -1567,7 +1571,7 @@ mod tests {
 
     #[test]
     fn generic_enrich_reports_unresolved_on_via_port_miss() {
-        let line = json!({"src_ip": TUNNEL_PEER_IP, "src_port": 4000}).to_string();
+        let line = json!({"src_ip": TUNNEL_PEER_IP, "src_port": 4000, "dst_port": 2223}).to_string();
         let (_out, resolved) = enrich_line(line.as_bytes(), &ViaMap::new(), &ViaMap::new(), "cowrie");
         assert!(!resolved);
     }
@@ -1619,7 +1623,7 @@ mod tests {
 
     #[test]
     fn generic_join_to_loopback_is_an_internal_probe() {
-        let line = json!({"src_ip": TUNNEL_PEER_IP, "src_port": 19800, "sensor": "cowrie"}).to_string();
+        let line = json!({"src_ip": TUNNEL_PEER_IP, "src_port": 19800, "dst_port": 2222, "sensor": "cowrie"}).to_string();
         let vm = vm_with(19800, "127.0.0.1");
         let (out, _) = enrich_line(line.as_bytes(), &vm, &ViaMap::new(), "cowrie");
         let out: Value = serde_json::from_slice(&out).unwrap();
@@ -2377,6 +2381,25 @@ mod tests {
         let line = cowrie("3219a0000002", 48181, "2026-12-26T09:00:01Z", "cowrie.session.connect");
         let (out, _) = enrich_line(&line, &vm, &ViaMap::new(), "cowrie-2");
         assert_eq!(field(&out, "src_ip").as_deref(), Some(TUNNEL_PEER_IP));
+    }
+
+    /// A line of the first machine that names none of its relay ports gets no visitor, whichever
+    /// machine the relay dialled.
+    #[test]
+    fn a_cowrie_line_without_a_known_port_takes_nobodys_visitor() {
+        for target in ["10.8.0.2:19023", "10.8.0.2:19223"] {
+            let mut vm = ViaMap::new();
+            pb(&mut vm, "203.0.113.82", 48182, "2026-12-26T09:00:00Z", target, "tcp");
+            read_past(&mut vm, "2026-12-26T09:00:30Z");
+            for port in [Value::Null, json!(0), json!(2299), json!("23")] {
+                let line = cowrie("3219a0000003", 48182, "2026-12-26T09:00:01Z", "cowrie.session.connect");
+                let mut line: Value = serde_json::from_slice(&line).unwrap();
+                line["dst_port"] = port.clone();
+                let (out, done) = enrich_line(line.to_string().as_bytes(), &vm, &ViaMap::new(), "cowrie");
+                assert_eq!(field(&out, "src_ip").as_deref(), Some(TUNNEL_PEER_IP), "{target}, port {port}");
+                assert!(done, "waiting for more of the relay's log changes nothing");
+            }
+        }
     }
 
     // ---- #4075: the wire flow key ----

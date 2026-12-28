@@ -11877,6 +11877,15 @@
             }
           },
           {
+            "description": "Names this submission (8 to 128 letters, digits, '.', '_', '-'): a retry with the same key and content gets the same receipt (APIARY#4698).",
+            "in": "query",
+            "name": "idempotency_key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "description": "Operator identity the BFF forwards.",
             "in": "header",
             "name": "X-Actor-Username",
@@ -11924,6 +11933,14 @@
             },
             "description": "Not a verified administrator."
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "The idempotency_key was used for other content."
+          },
           "413": {
             "content": {
               "application/json": {
@@ -11946,7 +11963,7 @@
                 "schema": {}
               }
             },
-            "description": "The upload directory is not configured."
+            "description": "The upload directory is not configured, or the upload could not be recorded."
           }
         },
         "security": [
@@ -11959,6 +11976,53 @@
           }
         ],
         "summary": "Upload a new sample or email (.eml/.msg) as an analysis target (#4222). Administrators only; the body is the file, streamed to disk under its SHA-256. An email's attachments become their own payloads and its links URL targets.",
+        "tags": [
+          "stores"
+        ]
+      }
+    },
+    "/api/v1/payloads/upload/reconciliation": {
+      "get": {
+        "operationId": "get_api_v1_payloads_upload_reconciliation",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "The report."
+          },
+          "401": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "The receipts could not be read."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "Where upload receipts and stored files disagree, by count and age (APIARY#4698). Read only; administrators. `available` is false on a service that does not mount the upload directories.",
         "tags": [
           "stores"
         ]
@@ -12305,6 +12369,94 @@
           }
         ],
         "summary": "One page of the latest deterministic analysis's indicators (apiary-dashboard#579).",
+        "tags": [
+          "stores"
+        ]
+      }
+    },
+    "/api/v1/payloads/{hash}/derivations": {
+      "get": {
+        "operationId": "get_api_v1_payloads__hash__derivations",
+        "parameters": [
+          {
+            "description": "Payload id: 32 or 64 lower-case hex characters.",
+            "in": "path",
+            "name": "hash",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-fA-F]{32}([0-9a-fA-F]{32})?$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "`parents` (default): the runs that produced this file. `children`: the files produced by the runs on this sample.",
+            "in": "query",
+            "name": "direction",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The `next` of the page before.",
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Success: `{sha256, direction, rows: [{sha256, kind, run, run_id, at, analyzer_version, evidence, operation, name, path, size, pid, same_as_parent?}], next, truncated}`. `sha256` of a row is the other end of the link, null for a run that opened a URL."
+          },
+          "400": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Rejected: not a payload id, a direction, or a `next` of this route."
+          },
+          "401": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          },
+          "502": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Elasticsearch failed."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "The runs that produced exactly this file, or the files the runs on this sample produced: one hop, content identity by SHA-256 only (APIARY#4663).",
         "tags": [
           "stores"
         ]
@@ -14933,7 +15085,7 @@
                 "schema": {}
               }
             },
-            "description": "{checked_at, rows: {<indicator>: {level (malicious|suspicious|benign|unknown), flagged, sources: [{source, kind (feed|lookup), verdict, score, summary, version, looked_up_at, reference, malware, tags, pulses: [{id, name, url}], ports, cves, details}]}}}. An indicator no source knows is absent."
+            "description": "{checked_at, rows: {<indicator>: {level (malicious|suspicious|benign|unknown), flagged, outdated, not_looked_up: [lookup service], sources: [{source, kind (feed|lookup), verdict, score, summary, version, looked_up_at, state (found|no_result|outdated), expires_at, reference, malware, tags, pulses: [{id, name, url}], ports, cves, details}]}}}. An indicator no feed lists and no service was asked about has no sources; it is absent when no lookup service handles it (a private address, or the source list unreadable)."
           },
           "400": {
             "content": {
@@ -23698,6 +23850,15 @@
             }
           },
           {
+            "description": "Names this submission; see the sample upload (APIARY#4698).",
+            "in": "query",
+            "name": "idempotency_key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "description": "Operator identity the BFF forwards.",
             "in": "header",
             "name": "X-Actor-Username",
@@ -23742,6 +23903,14 @@
             },
             "description": "Not a verified administrator."
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "The idempotency_key was used for other content."
+          },
           "413": {
             "content": {
               "application/json": {
@@ -23764,7 +23933,7 @@
                 "schema": {}
               }
             },
-            "description": "The tools directory is not configured."
+            "description": "The tools directory is not configured, or the upload could not be recorded."
           }
         },
         "security": [
