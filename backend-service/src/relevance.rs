@@ -317,7 +317,7 @@ pub fn assess(kind: Kind, value: &str, rep: &Rep, beside: &Beside, policy: &Poli
         seen_at: iso(sighting.as_ref().map(|(at, _)| *at)),
         seen_by: sighting.map(|(_, by)| by).unwrap_or_default(),
         next_review_at: iso(next),
-        next_review: next.map(|at| format!("Review due from {} if nothing new is seen.", when(at))).unwrap_or_default(),
+        next_review: next.map(|at| format!("Review due from {}, unless something new comes in before.", when(at))).unwrap_or_default(),
         policy: policy.revision(),
         window_days: window,
         evidence,
