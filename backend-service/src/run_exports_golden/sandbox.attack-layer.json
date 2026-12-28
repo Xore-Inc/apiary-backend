@@ -1,0 +1,108 @@
+{
+  "description": "The ATT&CK techniques one APIARY sandbox run named. This is one run's activity, not detection coverage: nothing here says a technique would be detected, or that no other was used. A score is the number of distinct observations in this run.",
+  "domain": "enterprise-attack",
+  "layout": {
+    "expandedSubtechniques": "annotated",
+    "layout": "side"
+  },
+  "legendItems": [
+    {
+      "color": "#74add1",
+      "label": "Observed while the sample ran"
+    },
+    {
+      "color": "#fdae61",
+      "label": "Inferred from the sample itself, not seen happening"
+    },
+    {
+      "color": "#cccccc",
+      "label": "The run record does not say which"
+    }
+  ],
+  "metadata": [
+    {
+      "name": "ATT&CK release",
+      "value": "Enterprise 20.2"
+    },
+    {
+      "name": "left out: retired in this release",
+      "value": "none"
+    },
+    {
+      "name": "left out: of another ATT&CK domain",
+      "value": "none"
+    },
+    {
+      "name": "left out: not in this release",
+      "value": "none"
+    },
+    {
+      "name": "left out: not an ATT&CK technique id",
+      "value": "0"
+    },
+    {
+      "name": "platform",
+      "value": "windows"
+    },
+    {
+      "name": "sample SHA-256",
+      "value": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    },
+    {
+      "name": "verdict",
+      "value": "malicious"
+    },
+    {
+      "name": "score",
+      "value": "Risk 85 / 100"
+    },
+    {
+      "name": "run started",
+      "value": "2026-12-13T01:00:20.000Z"
+    },
+    {
+      "name": "run ended",
+      "value": "2026-12-13T01:04:30.000Z"
+    }
+  ],
+  "name": "APIARY run, sample 0123456789ab",
+  "techniques": [
+    {
+      "color": "#cccccc",
+      "enabled": true,
+      "metadata": [
+        {
+          "name": "basis",
+          "value": "not recorded"
+        },
+        {
+          "name": "observations in this run",
+          "value": "1"
+        }
+      ],
+      "score": 1,
+      "techniqueID": "T1059.001"
+    },
+    {
+      "color": "#cccccc",
+      "enabled": true,
+      "metadata": [
+        {
+          "name": "basis",
+          "value": "not recorded"
+        },
+        {
+          "name": "observations in this run",
+          "value": "1"
+        }
+      ],
+      "score": 1,
+      "techniqueID": "T1547.001"
+    }
+  ],
+  "versions": {
+    "attack": "20",
+    "layer": "4.5",
+    "navigator": "5.3.2"
+  }
+}

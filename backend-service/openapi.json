@@ -15762,7 +15762,7 @@
             }
           },
           {
-            "description": "report.txt, summary.json, iocs.json, iocs.csv, stix-2.1.json or misp-event.json.",
+            "description": "report.txt, summary.json, iocs.json, iocs.csv, stix-2.1.json, misp-event.json or attack-layer.json.",
             "in": "path",
             "name": "name",
             "required": true,
@@ -16317,7 +16317,7 @@
             "serviceToken": []
           }
         ],
-        "summary": "All of a run's data as one zip, built here (APIARY#4560): its record, its text report, JSON summary, IOC list (JSON and CSV), STIX 2.1 bundle and MISP event, the local-LLM output, every exported capture and the sample, with a manifest of sizes and SHA-256s. Malicious content is AES-256 encrypted with the password `infected`. Administrators only.",
+        "summary": "All of a run's data as one zip, built here (APIARY#4560): its record, its text report, JSON summary, IOC list (JSON and CSV), STIX 2.1 bundle, MISP event and ATT&CK Navigator layer, the local-LLM output, every exported capture and the sample, with a manifest of sizes and SHA-256s. Malicious content is AES-256 encrypted with the password `infected`. Administrators only.",
         "tags": [
           "reports"
         ]

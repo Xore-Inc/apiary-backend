@@ -38,7 +38,7 @@ const REVISION: u32 = 1;
 const SCHEMA: &str = "apiary.run-handoff/1";
 const INTEGRITY: &str = "Each SHA-256 shows that a file is unchanged. It does not make the file confidential or say who may have it.";
 
-const PLATFORMS: [&str; 4] = ["windows", "linux", "android", "macos"];
+pub(super) const PLATFORMS: [&str; 4] = ["windows", "linux", "android", "macos"];
 /// Endings of names that only mean something inside one network.
 const INTERNAL: [&str; 11] = [
     ".local", ".lan", ".internal", ".localdomain", ".home.arpa", ".intranet", ".corp", ".home", ".box", ".localnet", ".private",
@@ -47,7 +47,7 @@ const INTERNAL: [&str; 11] = [
 const REVERSE: [&str; 2] = [".in-addr.arpa", ".ip6.arpa"];
 
 /// ATT&CK's own id form: `T1547` or `T1547.001`.
-fn technique(id: &str) -> bool {
+pub(super) fn technique(id: &str) -> bool {
     let digits = |part: &str, n: usize| part.len() == n && part.bytes().all(|b| b.is_ascii_digit());
     id.strip_prefix('T').is_some_and(|rest| match rest.split_once('.') {
         Some((main, sub)) => digits(main, 4) && digits(sub, 3),
@@ -55,7 +55,7 @@ fn technique(id: &str) -> bool {
     })
 }
 
-fn hash(value: String, length: usize) -> String {
+pub(super) fn hash(value: String, length: usize) -> String {
     if value.len() == length && value.bytes().all(|b| b.is_ascii_hexdigit()) {
         value
     } else {

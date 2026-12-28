@@ -3,6 +3,12 @@ Copyright 2026 The APIARY authors
 
 Licensed under the Apache License, Version 2.0 (see LICENSE).
 
+backend-service/src/run_exports/attack-ids.json
+  Technique ids of MITRE ATT&CK (release named in the file).
+  (c) 2026 The MITRE Corporation. This work is reproduced and distributed with
+  the permission of The MITRE Corporation, under the ATT&CK Terms of Use
+  (https://attack.mitre.org/resources/legal-and-branding/terms-of-use/).
+
 backend-service/assets_pdf/fonts/
   The two typefaces of the PDF reports, as static instances without layout
   tables, embedded in every report.
