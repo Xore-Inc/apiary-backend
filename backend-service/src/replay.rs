@@ -313,7 +313,7 @@ mod tests {
 
     #[test]
     fn a_typed_password_is_blanked_over_the_frames_of_its_echo() {
-        let typed = format!("wget http://{}@192.0.2.1/x\r\n", ["amber", "hush"].join(":"));
+        let typed = format!("wget http://{}@h1.example/x\r\n", ["amber", "hush"].join(":"));
         let mut raw = Vec::new();
         for byte in typed.bytes() {
             for value in [OP_WRITE, 0, 1, DIR_OUTPUT, 7, 0] {
@@ -324,7 +324,7 @@ mod tests {
         let length = raw.len();
         assert!(blank_streams(&mut raw, None));
         assert_eq!(raw.len(), length);
-        assert_eq!(decode(&raw).2, "wget http://amber:****@192.0.2.1/x\r\n");
+        assert_eq!(decode(&raw).2, "wget http://amber:****@h1.example/x\r\n");
         assert!(!blank_streams(&mut raw[..HEADER * 4 + 4].to_vec(), None));
     }
 }

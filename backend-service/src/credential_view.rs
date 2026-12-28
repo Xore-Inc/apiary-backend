@@ -922,13 +922,13 @@ mod tests {
     /// A made-up address with a password, joined here so that no scanner reads
     /// the test data as a real login.
     fn typed_address() -> String {
-        format!("http://{}@192.0.2.1/x", ["amber", SECRET].join(":"))
+        format!("http://{}@h1.example/x", ["amber", SECRET].join(":"))
     }
 
     #[test]
     fn a_viewer_reads_a_command_without_the_password_in_its_address() {
         let address = typed_address();
-        let shown = "http://amber:[redacted]@192.0.2.1/x";
+        let shown = "http://amber:[redacted]@h1.example/x";
         let digest: String = Sha256::digest(address.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect();
         let payload = {
             use base64::Engine;
@@ -964,7 +964,7 @@ mod tests {
             let length: usize = response.headers()[header::CONTENT_LENGTH].to_str().unwrap().parse().unwrap();
             let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
             assert_eq!(bytes.len(), length);
-            assert_eq!(String::from_utf8(bytes.to_vec()).unwrap(), "a,b\n1,\"wget http://amber:[redacted]@192.0.2.1/x\"\n", "{kind}");
+            assert_eq!(String::from_utf8(bytes.to_vec()).unwrap(), "a,b\n1,\"wget http://amber:[redacted]@h1.example/x\"\n", "{kind}");
         }
     }
 }
