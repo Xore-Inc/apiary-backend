@@ -17184,6 +17184,85 @@
         ]
       }
     },
+    "/api/v1/source-health/capture-coverage": {
+      "get": {
+        "operationId": "get_api_v1_source_health_capture_coverage",
+        "parameters": [
+          {
+            "description": "1, 7 (default) or 30.",
+            "in": "query",
+            "name": "days",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The IANA time zone the browser reports, used when the caller's time-zone preference is `browser`.",
+            "in": "query",
+            "name": "tz",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "`{window: {days, from, to, hours, text}, complete_answer, note, explanation, fleet: {complete, exclusive, shared, reported, left_out: [{reason, label, files}]}, sensors: [{sensor, state, state_text, complete, exclusive, shared, reports, last_file_at, last_file_text, left_out, observed: {hours, of_hours, whole_window, first_at, last_at, text}, overlaps: [{sensor, files}], exclusive_files: [{sha256, kind, last_seen_at, last_seen_text}]}], not_covered: [{sensor, label}], unattributed_reports, unattributed_text}`. Sensors with the most exclusive files first; at most 10 `exclusive_files` each, newest first."
+          },
+          "400": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Rejected: the request was understood but its input is not acceptable."
+          },
+          "401": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          },
+          "502": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The reports or the payload inventory could not be read in full; no number is given."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "How many complete files each sensor captured that no other sensor did, over 1, 7 or 30 days (APIARY#4701).",
+        "tags": [
+          "platform"
+        ]
+      }
+    },
     "/api/v1/sources": {
       "get": {
         "operationId": "get_api_v1_sources",

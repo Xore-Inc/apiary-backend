@@ -48,6 +48,7 @@ pub mod audit;
 pub mod canary_lifecycle;
 pub mod canary_values;
 pub mod canarytokens;
+pub mod capture_coverage;
 pub mod charts;
 pub mod config;
 pub mod config_history;
@@ -1174,6 +1175,7 @@ pub fn api_router() -> ContractRouter {
         .routes(utoipa_axum::routes!(investigate::cidr))
         .routes(utoipa_axum::routes!(investigate::cluster))
         .routes(utoipa_axum::routes!(health::source_health))
+        .routes(utoipa_axum::routes!(capture_coverage::coverage))
         // apiary-dashboard#578: the shell's one read per page.
         .merge(
             ContractRouter::default()
