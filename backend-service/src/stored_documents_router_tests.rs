@@ -280,6 +280,8 @@ async fn stub(asked: Asked) -> String {
         let one = |source: Value| json!({"_index": "stub", "_id": "stored", "found": true, "_seq_no": 1, "_primary_term": 1, "_source": source});
         let answer = if path.ends_with("/_field_caps") {
             json!({"fields": {"honeypot": {"flattened": {"type": "flattened", "searchable": true}}}})
+        } else if path.ends_with("/_pit") {
+            json!({"id": "pit", "succeeded": true, "_shards": {"total": 1, "successful": 1, "failed": 0}})
         } else if path.starts_with("/cowrie-ttylog-v1/") {
             let record = one(json!({"shasum": "a".repeat(64), "size_bytes": 1, "imported_at": "2026-12-01T10:00:00.000Z", "ttylog_base64": coded(&recording())}));
             json!({"hits": {"total": {"value": 1, "relation": "eq"}, "hits": [record]}})
@@ -1117,6 +1119,27 @@ async fn a_report_is_marked_by_what_it_is_drawn_from() {
     let walk = Walk::new().await;
     let naming = crate::reports_api::render_definition_to_stored(&walk.state, &definition("Weekly"), "manual", None).await.expect("renders");
     assert!(!naming.viewer_readable);
+}
+
+/// The lists name a viewer only the reports the viewer can open.
+#[tokio::test]
+async fn a_viewer_s_report_lists_hold_only_what_the_viewer_can_open() {
+    let walk = Walk::new().await;
+    for uri in ["/api/v1/store/generated-reports", "/api/v1/store/generated-reports?paging=cursor&q=weekly", "/api/v1/reports/history", "/api/v1/reports/page"] {
+        for (role, asked_for) in [("viewer", true), ("admin", false)] {
+            walk.asked.lock().unwrap().clear();
+            let (status, text) = walk.get(role, uri).await;
+            assert_eq!(status, StatusCode::OK, "{uri} {role}: {text}");
+            let asked = walk.asked.lock().unwrap();
+            let searches: Vec<Value> = asked.iter().filter(|(path, _)| path.starts_with("/dashboard-generated-reports-v1/_search") || path.starts_with("/_search"))
+                .map(|(_, body)| serde_json::from_str(body).unwrap()).collect();
+            assert!(!searches.is_empty(), "{uri} {role}: {asked:?}");
+            for search in searches {
+                let query = search["query"].to_string();
+                assert_eq!(query.contains(r#"{"term":{"viewer_readable":true}}"#), asked_for, "{uri} {role}: {query}");
+            }
+        }
+    }
 }
 
 /// Every form a recording is handed out in, the frames read one after another.

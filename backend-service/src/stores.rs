@@ -320,6 +320,9 @@ async fn store_page_excluding(
     if let Some(clause) = window {
         body["query"] = json!({"bool": {"filter": [clause, body["query"].clone()]}});
     }
+    if indices == [crate::reports_store::GENERATED_INDEX] && crate::credential_view::accounts_only() {
+        body["query"] = json!({"bool": {"filter": [crate::reports_store::for_viewers(), body["query"].clone()]}});
+    }
     if let Some(field) = counted {
         with_counts(&mut body, field, q);
     }
