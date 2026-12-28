@@ -303,7 +303,7 @@ secrets:
     name: backend-api_mounted_es_password_v1
   self_ips:
     external: true
-    name: backend-api_self_ips_v1
+    name: backend-api_self_ips_v2
   self_domains:
     external: true
     name: backend-api_self_domains_v1
