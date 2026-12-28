@@ -770,17 +770,20 @@ const FIXED_KEY_SENSORS: &[&str] = &[
 const TELLING_KEYS: &[&str] = &[
     "honeypot.password", "honeypot.canonical_pass", "honeypot.pass", "honeypot.passwd", "honeypot.data.password", "honeypot.credentials.password",
     "honeypot.pwd", "honeypot.user_password", "honeypot.data.pass", "honeypot.data.passwd", "honeypot.credentials.pass", "honeypot.credential_status",
-    "honeypot.token", "honeypot.token_type", "zeek.password", "zeek.passwd", "portbridge.password", "huginn.password",
+    "honeypot.token_type", "zeek.password", "zeek.passwd", "portbridge.password", "huginn.password",
     // dionaea's SIP calls: their parameter names are the caller's.
     "honeypot.data.call_id", "honeypot.data.method", "honeypot.data.from.uri.host", "honeypot.data.to.uri.host", "honeypot.data.contact.uri.host",
     // Messages and captured access values (#90) that these sensors write; HL7's
     // message is in `data`, which `plain` leaves out by its protocol.
-    "honeypot.content", "honeypot.sip_message", "honeypot.payload", "zeek.payload", "zeek.cookie",
+    "honeypot.payload", "zeek.payload",
 ];
 
 /// Documents whose every value a viewer reads as it is stored.
 fn plain() -> Value {
-    let mut telling: Vec<Value> = TELLING_KEYS.iter().map(|key| json!({"exists": {"field": key}})).collect();
+    // The names a record's values are hidden by, whether or not one of these sensors writes them today.
+    let hidden = ACCESS_NAMES.iter().chain(MESSAGE_NAMES).flat_map(|name| ["honeypot", "zeek"].map(|root| format!("{root}.{name}")));
+    let mut telling: Vec<Value> =
+        TELLING_KEYS.iter().map(|key| key.to_string()).chain(hidden).map(|key| json!({"exists": {"field": key}})).collect();
     telling.push(json!({"term": {"honeypot.proto": "hl7"}}));
     json!({"bool": {"filter": [{"terms": {"event.sensor": FIXED_KEY_SENSORS}}], "must_not": telling}})
 }
@@ -1038,6 +1041,14 @@ const SHOWN_VALUES: &str = r#"
 boolean secretKey(String k) {
   return k == 'pass' || k == 'passwd' || k == 'pwd' || k.endsWith('password') || k.endsWith('passwords') || k.endsWith('_pass') || k.endsWith('_pwd') || k.endsWith('_passwd');
 }
+String words(String k) {
+  StringBuilder b = new StringBuilder(); boolean small = false;
+  for (int i = 0; i < k.length(); i++) {
+    char c = k.charAt(i); boolean big = c >= (char)'A' && c <= (char)'Z'; if (small && big) { b.append('_'); }
+    small = (c >= (char)'a' && c <= (char)'z') || (c >= (char)'0' && c <= (char)'9'); b.append(c);
+  }
+  return b.toString().toLowerCase();
+}
 boolean accessName(String k, List names) {
   k = k.replace('-', '_'); if (k.endsWith('_b64')) { k = k.substring(0, k.length() - 4); }
   for (def n : names) { if (k == n || k.endsWith('_' + n)) { return true; } } return false;
@@ -1136,8 +1147,8 @@ void walk(def node, String path, String key, int depth, boolean pairs, boolean h
       String name = e.getKey(); String low = name.toLowerCase(); def child = e.getValue(); boolean plain = false;
       if (secretKey(low)) { continue; }
       if (s.record && !p.marker.equals(child)) {
-        if (accessName(low, p.access)) { continue; }
-        if (child instanceof String && (p.messages.contains(name) || name == 'payload' || (name == 'data' && 'hl7'.equals(node.get('proto'))))) { continue; }
+        if (accessName(low, p.access) || accessName(words(name), p.access)) { continue; }
+        if (child instanceof String && (p.messages.contains(low) || low == 'payload' || (name == 'data' && 'hl7'.equals(node.get('proto'))))) { continue; }
       }
       if (p.hidden_kinds.contains(low) && (child instanceof Map || child instanceof List)) { continue; }
       if (s.token && depth == 0 && !p.firing_keys.contains(name)) { continue; }
@@ -2160,6 +2171,8 @@ mod tests {
                 "form": {"session_id": "hush16", "comment": "quince"}, "body": "user=nettle&password=hush17"})),
         ];
         docs.push(record("another-decoy", json!({"content": "hush30 walnut", "session_token": "hush31", "headers": {"cookie": "hush32", "x-api-key": "hush33"}, "queue": "yew"})));
+        docs.push(record("another-decoy", json!({"Content": "hush38 aspen", "accessToken": "hush39", "data": {"clientSecret": "hush40", "X-Jwt": "hush41"}, "tokenType": "alder"})));
+        docs.push(record("multipot", json!({"cookie": "hush42", "secret": "hush43", "proto": "other"})));
         docs.push(record("multipot", json!({"proto": "hl7", "event": "message", "data": "hush34"})));
         docs.push(record("zeek", json!({"note": "plain"})));
         docs.last_mut().unwrap()["zeek"] = json!({"cookie": "hush36", "payload": "hush37", "uri": "/yew"});
