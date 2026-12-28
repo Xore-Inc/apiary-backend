@@ -120,6 +120,8 @@ pub mod payload_static_analysis;
 pub mod mail_upload;
 pub mod payload_upload;
 pub mod run_again;
+pub mod run_attempts;
+pub mod run_performance;
 pub mod run_options;
 pub mod request_explain;
 pub mod run_report_llm;
@@ -1423,6 +1425,8 @@ pub fn api_router() -> ContractRouter {
         // apiary-dashboard#578: every analysis path's runs, merged, paged and formatted here.
         .routes(utoipa_axum::routes!(analysis_runs::list))
         .routes(utoipa_axum::routes!(analysis_runs::counts))
+        // APIARY#4708: where the time of the workbench's attempts goes.
+        .routes(utoipa_axum::routes!(run_performance::performance))
         // apiary-dashboard#579: one payload's analysis paths, each with its newest run.
         .routes(utoipa_axum::routes!(analysis_runs::paths))
         .routes(utoipa_axum::routes!(workbench_api::get_run))
