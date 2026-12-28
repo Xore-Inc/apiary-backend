@@ -61,6 +61,11 @@ pub fn build(kind: &str, id: &str, record: &Value) -> Vec<ExportFile> {
     ]
 }
 
+/// The indicators of a record, `kind` as for [`build`].
+pub(crate) fn iocs(kind: &str, id: &str, record: &Value) -> Vec<Ioc> {
+    if kind == "cape" { cape_facts(id, record).iocs } else { sandbox_facts(id, record).iocs }
+}
+
 // ---------------------------------------------------------------------------
 // What a record says.
 
@@ -92,7 +97,7 @@ struct Signature {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum IocKind {
+pub(crate) enum IocKind {
     Sha256,
     Sha1,
     Md5,
@@ -122,13 +127,13 @@ impl IocKind {
     }
 }
 
-struct Ioc {
-    kind: IocKind,
-    value: String,
+pub(crate) struct Ioc {
+    pub(crate) kind: IocKind,
+    pub(crate) value: String,
     /// Where the record saw it: sample, target, contacted, resolved,
     /// requested, dropped, written, created or static (named by the static
     /// analysis only, never seen at run time).
-    context: &'static str,
+    pub(crate) context: &'static str,
 }
 
 impl Ioc {
