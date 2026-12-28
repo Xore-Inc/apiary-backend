@@ -106,6 +106,7 @@ pub mod loop_health;
 pub mod llm_search;
 pub mod mail;
 pub mod ml_health;
+pub mod ocsf;
 pub mod overview;
 pub mod overview_range;
 pub mod payload_bytes;
@@ -1163,6 +1164,7 @@ pub fn api_router() -> ContractRouter {
         .routes(utoipa_axum::routes!(exports::campaigns_csv))
         .routes(utoipa_axum::routes!(exports::clusters_csv))
         .routes(utoipa_axum::routes!(exports::history_json))
+        .routes(utoipa_axum::routes!(ocsf::network_activity))
         .routes(utoipa_axum::routes!(live::stream))
         .routes(utoipa_axum::routes!(mail::get))
         .routes(utoipa_axum::routes!(ml_health::list))
