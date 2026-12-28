@@ -97,12 +97,17 @@ pub(crate) async fn population(state: &AppState, started: chrono::DateTime<chron
     walk(state, started, MAX_SOURCES, WALK_BUDGET).await
 }
 
+/// Pins both ends of a source search's window, which ends at `cutoff`.
+pub(crate) fn freeze(body: &mut Value, cutoff: chrono::DateTime<chrono::Utc>) {
+    crate::es::absolute_time(body, cutoff);
+    body["query"]["bool"]["filter"][0]["range"]["@timestamp"]["lte"] = json!(cutoff.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+}
+
 /// [`population`], keeping the busiest `keep` addresses. `unique` counts all.
 pub(crate) async fn walk(state: &AppState, started: chrono::DateTime<chrono::Utc>, keep: usize, budget: Duration) -> anyhow::Result<Value> {
     let clock = Instant::now();
     let mut body = population_body();
-    crate::es::absolute_time(&mut body, started);
-    body["query"]["bool"]["filter"][0]["range"]["@timestamp"]["lte"] = json!(started.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+    freeze(&mut body, started);
     let mut result = Value::Null;
     let mut rows: Vec<SourceRow> = Vec::new();
     let mut unique = 0;

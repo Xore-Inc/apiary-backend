@@ -192,6 +192,9 @@ pub mod page_compose;
 pub mod source_group;
 pub mod payloads_page;
 pub mod shell_summary;
+mod source_rows;
+#[cfg(test)]
+mod source_rows_tests;
 pub mod sources_geography;
 pub mod sources_list;
 pub mod store_window;

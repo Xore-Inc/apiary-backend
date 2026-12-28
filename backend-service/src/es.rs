@@ -710,6 +710,21 @@ impl Es {
         Ok(())
     }
 
+    /// Creates an index with its settings and mapping; one that is there stays
+    /// as it is.
+    pub async fn create_index(&self, index: &str, body: &Value) -> anyhow::Result<()> {
+        if self.indices_exist(&[index]).await? {
+            return Ok(());
+        }
+        let response = self.send(Method::PUT, &[index], &[], Some(body)).await?;
+        let status = response.status();
+        if !status.is_success() {
+            let answer = response.json::<Value>().await.unwrap_or_default();
+            anyhow::bail!("elasticsearch create {index}: {status}: {answer}");
+        }
+        Ok(())
+    }
+
     /// Index (upsert) one document by id.
     pub async fn index_doc(&self, index: &str, id: &str, doc: Value) -> anyhow::Result<()> {
         self.put(index, id, doc, &[]).await
@@ -1118,6 +1133,26 @@ impl Es {
             }
         }
         Ok(failed)
+    }
+
+    /// Deletes documents by id in one `_bulk` request and returns how many the
+    /// cluster did not confirm. One that is not there counts as deleted.
+    pub async fn bulk_delete(&self, index: &str, ids: &[&str]) -> anyhow::Result<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut body = String::new();
+        for id in ids {
+            ndjson_line(&mut body, &json!({"delete": {"_index": index, "_id": id}}));
+        }
+        let response = self.send_bulk(body).await?;
+        let status = response.status();
+        let answer = response.json::<Value>().await?;
+        anyhow::ensure!(status.is_success(), "elasticsearch bulk delete {status}: {answer}");
+        let done = answer["items"].as_array().into_iter().flatten()
+            .filter(|item| matches!(item["delete"]["status"].as_u64(), Some(200..=299 | 404)))
+            .count();
+        Ok(ids.len() - done.min(ids.len()))
     }
 
     /// Partial-document updates in one `_bulk` request: `(index, id, doc)`
