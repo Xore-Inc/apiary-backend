@@ -2105,9 +2105,15 @@ fn sweep_interval() -> std::time::Duration {
 pub async fn workbench_reconcile_loop(state: AppState) {
     let mut ticker = tokio::time::interval(sweep_interval());
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut pass = 0u64;
     loop {
         ticker.tick().await;
         sweep_once(&state).await;
+        crate::run_subscriptions::sweep(&state).await;
+        if pass.is_multiple_of(60) {
+            crate::run_subscriptions::expire(&state).await;
+        }
+        pass += 1;
         match sweep_expired_runs(&state, chrono::Utc::now()).await {
             Ok(0) => {}
             Ok(deleted) => tracing::info!(deleted, "workbench-retention: deleted expired runs"),

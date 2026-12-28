@@ -170,6 +170,10 @@ pub struct WorkbenchRun {
     /// Never in an answer: `run_tags` serves the live ones.
     #[serde(default, skip_serializing)]
     pub tag_log: Vec<crate::run_tags::RunTag>,
+    /// APIARY#4705: what the run's followers are not told of yet; absent once
+    /// they are. Never in an answer (`run_subscriptions`).
+    #[serde(default, skip_serializing)]
+    pub updates_due: Option<crate::run_subscriptions::Due>,
     pub idempotency_key: String,
     pub state: String,
     pub created_at: String,
