@@ -89,6 +89,8 @@ async fn main() -> anyhow::Result<()> {
 
     // Worker loops (#1610): same image, role by WORKER_LOOPS env.
     worker::spawn_enabled(state.clone());
+    // APIARY#4694: a record of the action log is kept for one year.
+    tokio::spawn(state.audit.clone().prune_forever());
     apiary_backend::canarytokens::spawn_secret_migration(state.clone());
 
     // The route table itself is the library's, so that the #3325
