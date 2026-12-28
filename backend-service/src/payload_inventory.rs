@@ -32,7 +32,7 @@ pub const SANDBOX_DOWNLOAD: &str = "sandbox-download";
 /// "capture" for a payload any sensor captured, else the non-capture origin
 /// (an operator upload, a file a URL run's browser downloaded). A payload seen
 /// by a sensor too counts as a capture.
-fn origin_of(sources: &[String]) -> &'static str {
+pub(crate) fn origin_of(sources: &[String]) -> &'static str {
     if sources.iter().any(|s| s != UPLOADED && s != SANDBOX_DOWNLOAD) {
         "capture"
     } else if sources.iter().any(|s| s == UPLOADED) {

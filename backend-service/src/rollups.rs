@@ -1,4 +1,4 @@
-//! Precomputed dashboard rollups (#2046): three derived indices, written by
+//! Precomputed dashboard rollups (#2046): derived indices, written by
 //! the `dashboard-rollups` worker loop, so the always-on panels read a few
 //! dozen tiny documents instead of re-aggregating the full event families on
 //! every visitor's request.
@@ -18,6 +18,8 @@
 //!   page-rollup-v1      one doc per slow page (#3756: sources, ja4l
 //!                       fingerprints), the handler's own aggregation
 //!                       answer refreshed each cycle (`page_rollup.rs`).
+//!   dashboard-sources-v1 one doc per source address, only the changed ones
+//!                       counted anew each cycle (`source_rows.rs`).
 //!
 //! House rules this follows (the correlator/identity loops set them):
 //! deterministic ids, recompute-on-interval, rollups are disposable —
@@ -666,10 +668,25 @@ pub(crate) async fn backfill(state: &AppState, now: DateTime<Utc>, always: &[Dat
 
 pub async fn dashboard_rollups_loop(state: AppState) {
     let interval = Span::from_secs(env_duration_seconds("ROLLUP_RUN_INTERVAL_SECS", 300));
+    // The rows per source take minutes in a first fill or with very many
+    // addresses, so they have a clock of their own.
+    tokio::join!(
+        every(interval, || run_cycle(&state, interval)),
+        every(interval, || write_source_rows(&state)),
+    );
+}
+
+async fn every<Cycle: std::future::Future<Output = ()>>(interval: Span, cycle: impl Fn() -> Cycle) {
     loop {
         let start = Instant::now();
-        run_cycle(&state, interval).await;
+        cycle().await;
         tokio::time::sleep(cycle_pause(interval, start.elapsed())).await;
+    }
+}
+
+async fn write_source_rows(state: &AppState) {
+    if let Err(error) = crate::source_rows::refresh(state, Utc::now()).await {
+        tracing::warn!(%error, "source rows not written; the last state stays");
     }
 }
 

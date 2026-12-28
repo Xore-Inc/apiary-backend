@@ -714,6 +714,10 @@ fn validate_behavior(b: &serde_json::Map<String, Value>, problems: &mut Vec<Stri
         problems,
     );
     check_int_range("behavior", b, "source_stale_minutes", 2, 120, problems);
+    // #4706: days without a new sighting until a warning is due for review; 0: never.
+    for days in ["review_address_days", "review_domain_days", "review_checksum_days"] {
+        check_int_range("behavior", b, days, 0, crate::relevance::MAX_DAYS, problems);
+    }
     check_enum("behavior", b, "map_provider", &["osm"], problems);
 }
 
@@ -853,10 +857,18 @@ mod tests {
     fn a_clean_patch_validates() {
         let patch = json!({
             "presentation": {"app_name": "APIARY", "banner_severity": "info", "help_link_url": ""},
-            "behavior": {"default_time_window": "24h", "rows_per_page_options": [25, 50], "max_export_rows": 5000, "source_stale_minutes": 15, "map_provider": "osm"},
+            "behavior": {"default_time_window": "24h", "rows_per_page_options": [25, 50], "max_export_rows": 5000, "source_stale_minutes": 15, "review_address_days": 14, "review_checksum_days": 0, "map_provider": "osm"},
             "honeypot": {"alert_cooldown": "30m", "alert_campaign_score": 70, "ml_alert_threshold": 0.85, "yara_scan_interval_seconds": 3600},
         });
         assert_eq!(validate_config_patch(&patch), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_review_window_is_a_number_of_days_up_to_ten_years() {
+        for bad in [json!(-1), json!(3651), json!("30"), json!(1.5)] {
+            let patch = json!({"behavior": {"review_domain_days": bad}});
+            assert_eq!(validate_config_patch(&patch).len(), 1, "{patch}");
+        }
     }
 
     #[test]

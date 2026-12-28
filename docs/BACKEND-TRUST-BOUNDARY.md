@@ -672,6 +672,24 @@ Under `enforce`, for requests on the BFF credential:
   stays readable as an event (its time, source and sensor) and nothing of the
   token (`strip_canary_ids`). A share-link open gets
   the same treatment. Usernames stay: they are the analytics.
+- **A viewer reads what an attacker typed, without the password in it**
+  (`typed_password.rs`). `wget http://name:[redacted]@host.example/x`: the command, the
+  account, the host and the path stay, only the password part goes. An
+  administrator reads everything.
+  - It covers an address with or without a scheme, also inside the query of
+    another or coded (`%40`, `\u0040`), `-u name:password`, `--password=...`
+    and `password=`, `key=`, `token=` in an address. A password typed as a
+    plain word cannot be told from any other word and stays.
+  - It runs on every string and every name of an answer (`strip_secrets`), on
+    text downloads, on packets and requests kept as base64, and on a
+    recording, where the password's bytes become `*` and the timing stays.
+  - Such a text cannot be searched for: a value matches whole or not at all,
+    so a viewer's text with a password in it matches nothing, and says nothing
+    about whether it was the right one. Analysed fields (broken lines,
+    Suricata's record, an alert's message) are searched by the words of the
+    lines that hold none.
+  - A page cursor and an id must not carry a digest of the raw text:
+    take it of what is shown.
 - **A viewer reads nothing that names a canarytoken** (`canary_values.rs`),
   whatever source holds it: the reverse proxy log, the network sensors, DNS,
   command lines, payload text, recordings. The canarytokens page answers a

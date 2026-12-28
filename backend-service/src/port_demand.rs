@@ -281,7 +281,7 @@ fn rank(days: &[DayDemand]) -> Vec<PortDemandRow> {
             });
             if port.answered {
                 row.days_answered += 1;
-                row.covered_hours -= day.covered_hours;
+                row.covered_hours = row.covered_hours.saturating_sub(day.covered_hours);
             } else {
                 row.source_days += port.sources;
                 row.attempts += port.attempts;
@@ -323,7 +323,10 @@ pub async fn port_demand(State(state): State<AppState>) -> Result<Json<PortDeman
     let mut coverages = Vec::new();
     for back in 0..WINDOW_DAYS {
         let day = newest - Duration::days(back);
-        let stored = state.es.get_doc(INDEX, &id(day)).await.map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
+        let stored = state.es.get_doc(INDEX, &id(day)).await.map_err(|error| {
+            tracing::warn!(%error, "port demand: a stored day is not readable");
+            (StatusCode::BAD_GATEWAY, "the stored counts could not be read".to_string())
+        })?;
         let demand = stored.and_then(|doc| serde_json::from_value::<DayDemand>(doc).ok());
         coverages.push(coverage(day, demand.as_ref()));
         days.extend(demand);

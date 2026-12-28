@@ -72,7 +72,7 @@ const DEFAULT_EXPORT_ROWS: u64 = 5_000;
 /// strict identity, so every export failed. The cap is the backend's now. A
 /// configuration that cannot be read falls back to the documented default
 /// rather than failing the export.
-async fn export_cap(state: &AppState) -> usize {
+pub(crate) async fn export_cap(state: &AppState) -> usize {
     let configured = match crate::config::load_config(state).await {
         Ok(doc) => doc.and_then(|doc| configured_export_rows(&doc)),
         Err(error) => {
@@ -115,7 +115,7 @@ fn csv_response(filename: &'static str, body: String) -> impl IntoResponse {
 
 // A lower bound above the cap proves omission. Equality only proves
 // completeness when the search itself finished and the total is exact.
-fn export_state(result: &Value, rows: usize, cap: usize) -> &'static str {
+pub(crate) fn export_state(result: &Value, rows: usize, cap: usize) -> &'static str {
     if result["timed_out"] != false || result["_shards"]["failed"] != 0
         || result["terminated_early"] == true || !result["hits"]["hits"].is_array()
     {
