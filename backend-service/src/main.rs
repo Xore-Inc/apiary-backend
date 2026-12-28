@@ -91,6 +91,7 @@ async fn main() -> anyhow::Result<()> {
     worker::spawn_enabled(state.clone());
     // APIARY#4694: a record of the action log is kept for one year.
     tokio::spawn(state.audit.clone().prune_forever());
+    apiary_backend::run_subscriptions::spawn(state.clone());
     apiary_backend::canarytokens::spawn_secret_migration(state.clone());
     apiary_backend::sensor_catalog::spawn_additions(state.clone());
 

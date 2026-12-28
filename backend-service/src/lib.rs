@@ -137,6 +137,7 @@ pub mod run_presets;
 pub mod run_purge;
 pub mod run_records;
 pub mod run_related;
+pub mod run_subscriptions;
 pub mod run_exports;
 pub mod run_family_hints;
 pub mod run_zip;
@@ -1490,6 +1491,12 @@ pub fn api_router() -> ContractRouter {
         .routes(utoipa_axum::routes!(run_records::records))
         // APIARY#4704: other samples' runs that share exact evidence.
         .routes(utoipa_axum::routes!(run_related::related))
+        // APIARY#4705: follow finished runs, and the inbox of what matched.
+        .routes(utoipa_axum::routes!(run_subscriptions::list, run_subscriptions::create))
+        .routes(utoipa_axum::routes!(run_subscriptions::preview))
+        .routes(utoipa_axum::routes!(run_subscriptions::updates))
+        .routes(utoipa_axum::routes!(run_subscriptions::mark_read))
+        .routes(utoipa_axum::routes!(run_subscriptions::update, run_subscriptions::delete))
         .routes(utoipa_axum::routes!(run_tags::list, run_tags::create))
         .routes(utoipa_axum::routes!(run_tags::delete))
         .routes(utoipa_axum::routes!(run_notes::list, run_notes::create))
