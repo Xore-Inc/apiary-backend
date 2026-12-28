@@ -78,6 +78,7 @@ pub mod display;
 pub mod display_regions;
 pub mod events;
 pub mod facets;
+pub mod file_disposition;
 pub mod finding;
 pub mod fleet;
 pub mod exports;
@@ -183,6 +184,7 @@ pub mod shell_summary;
 mod source_rows;
 #[cfg(test)]
 mod source_rows_tests;
+pub mod sources_geography;
 pub mod sources_list;
 pub mod store_window;
 pub mod stores;
@@ -1163,6 +1165,8 @@ pub fn api_router() -> ContractRouter {
         .routes(utoipa_axum::routes!(aggregates::sources))
         // #578: the attack sources list, filtered, totalled and paged here.
         .routes(utoipa_axum::routes!(sources_list::page))
+        // APIARY#4684: the map and the country totals, once for every page of it.
+        .routes(utoipa_axum::routes!(sources_geography::geography))
         .routes(utoipa_axum::routes!(aggregates::filter_values))
         .routes(utoipa_axum::routes!(investigate::ip))
         .routes(utoipa_axum::routes!(investigate::cidr))

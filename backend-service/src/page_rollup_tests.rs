@@ -29,6 +29,7 @@ use crate::{audit, config_history, es, obs, trust, AppState};
 #[derive(Default)]
 struct Seen {
     preference_reads: usize,
+    map_reads: usize,
     searches: Vec<String>,
     writes: Vec<String>,
     prunes: Vec<Value>,
@@ -54,6 +55,7 @@ async fn answer(
         ]}}})).into_response();
     }
     if path == "/geo-rollup-v1/_doc/current" && method == Method::GET {
+        stub.seen.lock().unwrap().map_reads += 1;
         if let Some(doc) = stub.docs.get("geo") {
             return axum::Json(json!({"_source": doc})).into_response();
         }
@@ -76,6 +78,9 @@ async fn answer(
         let query = serde_json::from_slice(&body).unwrap();
         stub.seen.lock().unwrap().prunes.push(query);
         return axum::Json(json!({"deleted": 1})).into_response();
+    }
+    if let Some(rows) = path.strip_suffix("/_search").and_then(|index| stub.docs.get(index.trim_start_matches('/'))) {
+        return axum::Json(rows.clone()).into_response();
     }
     if path.ends_with("/_search") {
         stub.seen.lock().unwrap().searches.push(path);
@@ -454,4 +459,180 @@ async fn a_quiet_geo_snapshot_skips_the_live_search_and_partial_live_results_fai
     let (state, _) = state_with(HashMap::new(), partial).await;
     assert!(matches!(map(state.clone()).await, Err((StatusCode::BAD_GATEWAY, _))));
     assert!(state.observability.metrics.render().contains("apiary_backend_geo_live_fallbacks_total 1"));
+}
+
+/// A stored map: `places` cities of one event each, `age` old.
+fn stored_map(places: usize, age: Duration, coverage: Value) -> Value {
+    let end = Utc::now() - age;
+    let rows: Vec<_> = (0..places)
+        .map(|i| json!({"city": format!("City-{i}"), "country": "DE", "lat": 49.0, "lon": 11.0, "events": 1, "unique_ips": 1}))
+        .collect();
+    json!({
+        "generation": end.timestamp_micros(), "window_start": end - Duration::hours(24), "window_end": end,
+        "completed_at": end, "source_status": "complete", "row_count": places, "rows": rows, "coverage": coverage
+    })
+}
+
+/// The list of sources as its index answers: one row and the country totals.
+fn stored_sources() -> (String, Value) {
+    let row = json!({"kind": "source", "ip": "192.0.2.1", "country": "NL", "events": 7, "logins": 0, "sessions": 1,
+        "sensors": ["cowrie"], "first": "2026-12-20T00:00:00.000Z", "last": "2026-12-21T00:00:00.000Z", "org": "Example"});
+    let summary = json!({"as_of": Utc::now(), "complete": true, "sources": 1, "found": 1, "countries": {"doc_count": 30, "countries": {
+        "buckets": (0..9).map(|i| json!({"key": format!("A{}", (b'A' + i) as char), "doc_count": 3})).chain([json!({"key": "-", "doc_count": 3})]).collect::<Vec<_>>(),
+        "sum_other_doc_count": 0, "doc_count_error_upper_bound": 0
+    }}});
+    let mut answer = es_answer(json!({"all": {
+        "rows": {"doc_count": 1, "sessions": {"value": 1.0}, "logins": {"value": 0.0}},
+        "summary": {"newest": {"hits": {"hits": [{"_source": summary}]}}}
+    }}));
+    answer["hits"] = json!({"total": {"value": 1}, "hits": [{"_source": row}]});
+    (crate::source_rows::INDEX.to_string(), answer)
+}
+
+async fn geography(state: &AppState, tz: Option<&str>) -> Result<Value, StatusCode> {
+    let query = crate::sources_geography::GeographyQuery { tz: tz.map(str::to_owned) };
+    crate::sources_geography::geography(State(state.clone()), None, Query(query)).await.map(|answer| answer.0).map_err(|e| e.0)
+}
+
+/// APIARY#4684: filters and pages of the list read and send no map.
+#[tokio::test]
+async fn the_list_alone_never_reads_the_map() {
+    let docs = HashMap::from([("geo".to_string(), stored_map(2, Duration::seconds(60), Value::Null)), stored_sources()]);
+    let (state, stub) = state_with(docs, es_answer(json!({}))).await;
+    let map = geography(&state, None).await.unwrap();
+    assert_eq!(map["map"]["points"].as_array().unwrap().len(), 2);
+    assert_eq!(stub.seen.lock().unwrap().map_reads, 1);
+    let list = |q: &str, page: usize, view: &str| {
+        let query = json!({"q": q, "page": page, "view": view});
+        crate::sources_list::page(State(state.clone()), None, Query(serde_json::from_value(query).unwrap()))
+    };
+    for (q, page) in [("a", 1), ("192", 1), ("nl", 1), ("", 1), ("", 2)] {
+        let answer = list(q, page, "rows").await.unwrap().0;
+        for left_out in ["map_points", "map_window_hours", "map_snapshot_age_seconds", "by_country", "country_coverage"] {
+            assert!(answer.get(left_out).is_none(), "{left_out}");
+        }
+        assert_eq!(answer["stats"]["unique"], 1);
+        assert_eq!(answer["listed_note"], "");
+    }
+    assert_eq!(stub.seen.lock().unwrap().map_reads, 1, "none for five lists");
+    assert!(searches(&stub).iter().all(|path| !path.contains("suricata-v2")), "{:?}", searches(&stub));
+    assert_eq!(list("", 1, "map").await.unwrap_err().0, StatusCode::BAD_REQUEST);
+}
+
+/// apiary-dashboard#717: every event is accounted for, and a new time zone
+/// changes the words only.
+#[tokio::test]
+async fn the_map_says_what_it_leaves_out_and_when_it_is_from() {
+    let coverage = json!({"eligible_events": 1503, "country_events": 1502, "placed_events": 1501, "places": 501});
+    let docs = HashMap::from([("geo".to_string(), stored_map(500, Duration::seconds(60), coverage)), stored_sources()]);
+    let (state, stub) = state_with(docs, es_answer(json!({}))).await;
+    let utc = geography(&state, Some("UTC")).await.unwrap();
+    let map = &utc["map"];
+    assert_eq!((&map["state"], &map["shown_places"], &map["events_range"]), (&json!("current"), &json!(500), &json!("24h")));
+    assert_eq!(map["coverage"], json!({
+        "eligible_events": 1503, "placed_events": 1501, "country_only_events": 1, "unknown_events": 1,
+        "omitted_events": 1001, "places": 501, "omitted_places": 1
+    }));
+    assert_eq!(map["coverage_text"], "1,501 of 1,503 events have a known city. 1 are known by country only, 1 have no known location. \
+        The map shows the busiest 500 of about 501 places and leaves out 1,001 events.");
+    let countries = &utc["countries"];
+    assert_eq!((&countries["state"], &countries["total"]), (&json!("current"), &json!(9)));
+    assert_eq!(countries["coverage_text"], "3 of 30 events have no known country. 1 more country with 3 events is not listed.");
+    let href = countries["rows"][0]["href"].as_str().unwrap();
+    assert!(href.starts_with("/events?country=AA&range=20") && href.contains(".."), "the ten days, not the default day: {href}");
+
+    let tokyo = geography(&state, Some("Asia/Tokyo")).await.unwrap();
+    assert_eq!(tokyo["map"]["points"], map["points"]);
+    assert_eq!(tokyo["map"]["generation"], map["generation"]);
+    assert!(searches(&stub).is_empty(), "no bucket is counted again: {:?}", searches(&stub));
+}
+
+#[tokio::test]
+async fn an_old_an_empty_and_a_missing_map_are_told_apart() {
+    let mut failing = es_answer(json!({}));
+    failing["_shards"]["failed"] = json!(1);
+    // Old, and the live search fails: the last map, with its age and its window.
+    let docs = HashMap::from([("geo".to_string(), stored_map(2, Duration::hours(3), Value::Null)), stored_sources()]);
+    let (state, _) = state_with(docs, failing.clone()).await;
+    let map = geography(&state, None).await.unwrap()["map"].take();
+    assert_eq!(map["state"], "stale");
+    assert!(map["caption"].as_str().unwrap().contains("3 hours old"), "{map}");
+    assert!(map["events_range"].as_str().unwrap().contains(".."));
+    assert_eq!(map["coverage"], Value::Null, "not counted is not zero");
+    // Read, and nothing there.
+    let nothing = json!({"eligible_events": 0, "country_events": 0, "placed_events": 0, "places": 0});
+    let docs = HashMap::from([("geo".to_string(), stored_map(0, Duration::seconds(60), nothing)), stored_sources()]);
+    let (state, _) = state_with(docs, failing.clone()).await;
+    let map = geography(&state, None).await.unwrap()["map"].take();
+    assert_eq!((&map["state"], &map["coverage"]["eligible_events"]), (&json!("current"), &json!(0)));
+    assert!(!map["empty_text"].as_str().unwrap().is_empty());
+    // No map at all: the countries and the list still answer.
+    let (state, _) = state_with(HashMap::from([stored_sources()]), failing.clone()).await;
+    let answer = geography(&state, None).await.unwrap();
+    assert_eq!((&answer["map"]["state"], &answer["countries"]["state"]), (&json!("unavailable"), &json!("current")));
+    let rows = crate::sources_list::PageQuery { view: Some("rows".into()), ..Default::default() };
+    let list = crate::sources_list::page(State(state), None, Query(rows)).await.unwrap().0;
+    assert_eq!(list["rows"][0]["ip"], "192.0.2.1");
+    // A map without country totals.
+    let docs = HashMap::from([("geo".to_string(), stored_map(2, Duration::seconds(60), Value::Null))]);
+    let (state, _) = state_with(docs, failing.clone()).await;
+    let answer = geography(&state, None).await.unwrap();
+    assert_eq!((&answer["map"]["state"], &answer["countries"]["state"]), (&json!("current"), &json!("unavailable")));
+    assert_eq!(answer["countries"]["total"], Value::Null);
+    // Neither.
+    let (state, _) = state_with(HashMap::new(), failing).await;
+    assert_eq!(geography(&state, None).await.unwrap_err(), StatusCode::BAD_GATEWAY);
+}
+
+#[tokio::test]
+async fn only_overview_regions_formatting_timestamps_read_preferences() {
+    use crate::overview_page::{page, PageQuery};
+    let (state, stub) = state_with(HashMap::new(), es_answer(json!({}))).await;
+    let actor = trust::VerifiedActor {
+        subject: "alice".into(),
+        username: "alice".into(),
+        role: trust::Role::Viewer,
+    };
+    let load = |part: &str, custom: bool| {
+        let q = PageQuery {
+            part: part.into(),
+            tz: Some("Asia/Tokyo".into()),
+            from: custom.then(|| "2026-01-01T00:00:00Z".into()),
+            to: custom.then(|| "2026-01-02T00:00:00Z".into()),
+            ..Default::default()
+        };
+        page(State(state.clone()), Some(axum::Extension(actor.clone())), Query(q))
+    };
+    let reads = || stub.seen.lock().unwrap().preference_reads;
+    for part in ["activity", "origins", "vectors"] {
+        let _ = load(part, false).await.unwrap();
+        assert_eq!(reads(), 0, "{part}");
+    }
+    assert!(matches!(load("unknown", false).await, Err((StatusCode::BAD_REQUEST, _))));
+    assert_eq!(reads(), 0);
+    let head = load("head", false).await.unwrap().0;
+    assert_eq!(reads(), 1);
+    assert!(matches!(head["zone"].as_str(), Some("CET" | "CEST")));
+    let vectors = load("vectors", true).await.unwrap().0;
+    assert_eq!(reads(), 2);
+    assert!(vectors["empty_text"].as_str().unwrap().contains("01:00:00"));
+}
+
+#[tokio::test]
+async fn sensor_summary_skips_the_history_search_but_legacy_pages_keep_it() {
+    use crate::page_compose::sensor_page;
+    use axum::Json;
+    let (state, stub) = state_with(HashMap::new(), es_answer(json!({}))).await;
+    let load = |params| sensor_page(State(state.clone()), Path("mailoney".into()), Query(params));
+    let (_, Json(summary)) = load(HashMap::from([("view".into(), "summary".into())])).await.unwrap();
+    assert!(summary.get("events").is_none());
+    assert_eq!(summary["overview"]["events"], 42);
+    let count = || searches(&stub).iter().filter(|p| *p == "/honeypot-v2-*/_search").count();
+    let shared = count();
+    let (_, Json(mut legacy)) = load(HashMap::new()).await.unwrap();
+    assert_eq!(count(), shared * 2 + 1);
+    assert_eq!(legacy["events"]["total"], 42);
+    assert!(legacy["events"].get("pageable").is_none());
+    legacy.as_object_mut().unwrap().remove("events");
+    assert_eq!(summary, legacy);
 }

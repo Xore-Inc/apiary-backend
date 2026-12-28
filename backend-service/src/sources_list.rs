@@ -33,7 +33,7 @@ pub const PAGE_SIZE: usize = 50;
 /// The largest page a caller may ask for.
 pub const MAX_PAGE_SIZE: usize = 200;
 /// The countries the by-country table lists.
-const COUNTRIES_SHOWN: usize = 8;
+pub(crate) const COUNTRIES_SHOWN: usize = 8;
 
 #[derive(Deserialize, Default, Debug)]
 pub struct PageQuery {
@@ -48,6 +48,10 @@ pub struct PageQuery {
     /// The IANA zone the browser reports, for the "browser" time-zone preference.
     #[serde(default)]
     pub tz: Option<String>,
+    /// `rows`: the list alone, without the map and the country totals, which
+    /// `/api/v1/sources/geography` answers (APIARY#4684).
+    #[serde(default)]
+    pub view: Option<String>,
 }
 
 /// A list the worker could not renew is still served up to this age, with the
@@ -84,8 +88,8 @@ pub(crate) struct Listing {
     sessions: u64,
     logins: u64,
     coverage: Coverage,
-    countries: Option<CountryTotals>,
-    as_of: DateTime<Utc>,
+    pub(crate) countries: Option<CountryTotals>,
+    pub(crate) as_of: DateTime<Utc>,
 }
 
 impl Listing {
@@ -94,7 +98,7 @@ impl Listing {
         self.coverage != Coverage::All
     }
 
-    fn age_seconds(&self) -> i64 {
+    pub(crate) fn age_seconds(&self) -> i64 {
         (Utc::now() - self.as_of).num_seconds().max(0)
     }
 }
@@ -210,9 +214,9 @@ fn row(source: &SourceRow, time: &TimeDisplay) -> Value {
 }
 
 pub(crate) struct CountryTotals {
-    ranked: Vec<(String, u64)>,
-    eligible: u64,
-    unknown: u64,
+    pub(crate) ranked: Vec<(String, u64)>,
+    pub(crate) eligible: u64,
+    pub(crate) unknown: u64,
 }
 
 /// A terms result is usable only when every eligible event is accounted
@@ -243,7 +247,7 @@ pub(crate) fn country_totals(events: &Value) -> Option<CountryTotals> {
     (remaining == 0).then_some(CountryTotals { ranked, eligible, unknown })
 }
 
-fn display_age(seconds: i64) -> String {
+pub(crate) fn display_age(seconds: i64) -> String {
     if seconds < 2 * 3600 {
         format!("{} minutes", seconds / 60)
     } else {
@@ -251,14 +255,8 @@ fn display_age(seconds: i64) -> String {
     }
 }
 
-/// The map beside the list.
-struct Map<'a> {
-    points: &'a [MapPoint],
-    hours: u8,
-}
-
 /// Everything but the page's rows, which need the reputation read first.
-fn summary(listing: &Listing, map: &Map, needle: &str, page: usize, size: usize) -> Value {
+fn summary(listing: &Listing, map: Option<(&[MapPoint], u8)>, needle: &str, page: usize, size: usize) -> Value {
     let total = listing.matched as usize;
     let pages = total.div_ceil(size).max(1);
     let start = (page - 1) * size;
@@ -266,34 +264,37 @@ fn summary(listing: &Listing, map: &Map, needle: &str, page: usize, size: usize)
     let Listing { unique, sessions, logins, .. } = *listing;
     let totals = listing.countries.as_ref();
     let countries = totals.map(|t| t.ranked.as_slice()).unwrap_or_default();
-    let mut note = match totals {
-        Some(t) => format!("Countries cover 10 days. {} events had no known country.", display::count(t.unknown)),
-        None => "Country totals for the last 10 days are unavailable because coverage is incomplete.".to_string(),
-    };
-    note.push_str(&format!(" The map shows up to 500 locations over {} hours. Session numbers are estimates.", map.hours));
+    let mut notes = Vec::new();
+    if let Some((_, map_hours)) = map {
+        notes.push(match totals {
+            Some(t) => format!("Countries cover 10 days. {} events had no known country.", display::count(t.unknown)),
+            None => "Country totals for the last 10 days are unavailable because coverage is incomplete.".to_string(),
+        });
+        notes.push(format!("The map shows up to 500 locations over {map_hours} hours. Session numbers are estimates."));
+    }
     match listing.coverage {
         Coverage::All => {}
-        Coverage::Busiest(listed) => note.push_str(&format!(
-            " The busiest {} of {} sources are listed. The filter, sessions and logins cover those sources.",
+        Coverage::Busiest(listed) => notes.push(format!(
+            "The busiest {} of {} sources are listed. The filter, sessions and logins cover those sources.",
             display::count(listed),
             display::count(unique),
         )),
-        Coverage::Filling(all) => note.push_str(&format!(
-            " The list is being filled: {} of {} sources are in it. The filter, sessions and logins cover those sources.",
+        Coverage::Filling(all) => notes.push(format!(
+            "The list is being filled: {} of {} sources are in it. The filter, sessions and logins cover those sources.",
             display::count(unique.min(all)),
             display::count(all),
         )),
     }
     let age = listing.age_seconds();
     if age > page_rollup::MAX_AGE_SECS as i64 {
-        note.push_str(&format!(" The list is {} old and is not being refreshed.", display_age(age)));
+        notes.push(format!("The list is {} old and is not being refreshed.", display_age(age)));
     }
     let range_text = if shown == 0 {
         String::new()
     } else {
         format!("{}–{} of {}", display::count((start + 1) as u64), display::count((start + shown) as u64), display::count(total as u64))
     };
-    json!({
+    let mut answer = json!({
         "page": page,
         "pages": pages,
         "size": size,
@@ -312,38 +313,40 @@ fn summary(listing: &Listing, map: &Map, needle: &str, page: usize, size: usize)
             "logins": logins,
             "logins_display": display::count(logins),
         },
-        "by_country": countries.iter().take(COUNTRIES_SHOWN).map(|(country, events)| json!({
-            "country": country,
-            "events": events,
-            "events_display": display::count(*events),
-            "href": format!("/events?country={country}"),
-        })).collect::<Vec<_>>(),
-        "map_points": map.points.iter().take(500).map(|p| json!({
-            "country": p.country,
-            "lat": p.lat,
-            "lon": p.lon,
-            "events": p.events,
-            "ips": p.ips,
-        })).collect::<Vec<_>>(),
-        "listed_note": note,
+        "listed_note": notes.join(" "),
         "truncated": listing.truncated(),
         "snapshot_age_seconds": age,
-        "map_window_hours": map.hours,
-        "country_coverage": {
-            "window_days": 10,
-            "exclusions": ["internal_probe", "missing_source_ip"],
-            "as_of": listing.as_of.to_rfc3339_opts(SecondsFormat::Millis, true),
-            "complete": totals.is_some(),
-            "eligible_events": totals.map(|t| t.eligible),
-            "unknown_events": totals.map(|t| t.unknown),
-            "other_known_events": totals.map(|t| t.ranked.iter().skip(COUNTRIES_SHOWN).map(|c| c.1).sum::<u64>()),
-        },
         "empty_text": if needle.is_empty() {
             "No source was seen in the last 10 days."
         } else {
             "No source matches. Clear the filter to see every source address."
         },
-    })
+    });
+    let Some((points, map_hours)) = map else { return answer };
+    answer["by_country"] = countries.iter().take(COUNTRIES_SHOWN).map(|(country, events)| json!({
+        "country": country,
+        "events": events,
+        "events_display": display::count(*events),
+        "href": format!("/events?country={country}"),
+    })).collect();
+    answer["map_points"] = points.iter().take(500).map(|p| json!({
+        "country": p.country,
+        "lat": p.lat,
+        "lon": p.lon,
+        "events": p.events,
+        "ips": p.ips,
+    })).collect();
+    answer["map_window_hours"] = json!(map_hours);
+    answer["country_coverage"] = json!({
+        "window_days": 10,
+        "exclusions": ["internal_probe", "missing_source_ip"],
+        "as_of": listing.as_of.to_rfc3339_opts(SecondsFormat::Millis, true),
+        "complete": totals.is_some(),
+        "eligible_events": totals.map(|t| t.eligible),
+        "unknown_events": totals.map(|t| t.unknown),
+        "other_known_events": totals.map(|t| t.ranked.iter().skip(COUNTRIES_SHOWN).map(|c| c.1).sum::<u64>()),
+    });
+    answer
 }
 
 #[utoipa::path(
@@ -355,6 +358,7 @@ fn summary(listing: &Listing, map: &Map, needle: &str, page: usize, size: usize)
         ("page" = inline(Option<contract::PositiveCount>), Query, description = "1-based page; past the last page answers the last."),
         ("size" = inline(Option<contract::PositiveCount>), Query, description = "Rows per page, default 50, at most 200."),
         ("tz" = inline(Option<String>), Query, description = "The IANA time zone the browser reports, used when the caller's time-zone preference is `browser`."),
+        ("view" = inline(Option<String>), Query, description = "`rows`: the list alone, without `by_country`, `map_points` and their coverage, which `/api/v1/sources/geography` answers (APIARY#4684). Without it, all of it."),
     ),
     responses(
         (status = 200, description = "Success.", body = inline(serde_json::Value), content_type = "application/json"),
@@ -376,6 +380,11 @@ async fn answer(
     verified: Option<Extension<VerifiedActor>>,
     q: PageQuery,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    let rows_only = match q.view.as_deref() {
+        None => false,
+        Some("rows") => true,
+        Some(_) => return Err((StatusCode::BAD_REQUEST, "view: only `rows` is known".into())),
+    };
     let size = q.size.unwrap_or(PAGE_SIZE).clamp(1, MAX_PAGE_SIZE);
     let subject = verified.as_ref().map(|Extension(v)| v.subject.as_str());
     let needle = needle(q.q.as_deref());
@@ -385,19 +394,27 @@ async fn answer(
         let (state, text, without) = (&state, needle.as_str(), hidden.as_slice());
         async move { list(state, &Wanted { text, without, from: (page - 1) * size, size, ..Default::default() }).await }
     };
-    let points = dashboard::dashboard(State(state.clone()), Query(DashboardQuery { parts: Some("map_points".into()) }));
+    let points = async {
+        if rows_only {
+            return Ok(None);
+        }
+        dashboard::dashboard(State(state.clone()), Query(DashboardQuery { parts: Some("map_points".into()) })).await.map(|Json(map)| Some(map))
+    };
     let (listing, points, time) =
         tokio::join!(read(page), points, crate::preferences::time_display(&state, subject, q.tz.as_deref()));
     let (mut listing, mut page) = (listing?, page);
-    let Json(map) = points?;
+    let map = points?;
     // Past the end: the last page there is.
     if listing.rows.is_empty() && page > 1 {
         page = (listing.matched as usize).div_ceil(size).max(1);
         listing = read(page).await?;
     }
-    let mut answer = summary(&listing, &Map { points: &map.map_points, hours: map.map_window_hours }, &needle, page, size);
-    answer["map_snapshot_age_seconds"] = json!(map.map_snapshot_age_seconds);
-    if let Some(age) = map.map_snapshot_age_seconds {
+    let pins = map.as_ref().map(|map| (map.map_points.as_slice(), map.map_window_hours));
+    let mut answer = summary(&listing, pins, &needle, page, size);
+    if let Some(map) = &map {
+        answer["map_snapshot_age_seconds"] = json!(map.map_snapshot_age_seconds);
+    }
+    if let Some(age) = map.and_then(|map| map.map_snapshot_age_seconds) {
         answer["listed_note"] = json!(format!("{} Map snapshot age is {age} s.", answer["listed_note"].as_str().unwrap_or_default()));
     }
     // The reputation badges of this page's rows only: one read for all of them.
@@ -498,14 +515,14 @@ mod tests {
         let buckets: Vec<_> = reference.iter().map(|(key,n)| json!({"key":key,"doc_count":n})).collect();
         let result = response(events.len() as u64, json!(buckets));
         let page = |n: u64| listing_of(vec![source(if n == 1 { "a" } else { "b" }, "NL", 252)], 2, &result);
-        let map = Map { points: &points, hours: 24 };
+        let map = Some((points.as_slice(), 24));
         let now = Utc::now();
         let mut start = page(1);
         start.as_of = now;
-        let first = summary(&start, &map, "", 1, 1);
+        let first = summary(&start, map, "", 1, 1);
         let mut rest = page(2);
         rest.as_of = now;
-        let second = summary(&rest, &map, "", 2, 1);
+        let second = summary(&rest, map, "", 2, 1);
         assert_eq!(first["map_points"].as_array().unwrap().len(), 500);
         assert_eq!(first["map_window_hours"], 24);
         assert_eq!(first["stats"]["countries"], 3);
@@ -521,7 +538,7 @@ mod tests {
         assert_eq!(known + coverage["unknown_events"].as_u64().unwrap(), events.len() as u64);
 
         let bad = listing_of(vec![source("a", "NL", 252)], 2, &response(504, json!([])));
-        let partial = summary(&bad, &map, "", 1, 1);
+        let partial = summary(&bad, map, "", 1, 1);
         assert!(partial["stats"]["countries"].is_null());
         assert_eq!(partial["country_coverage"]["complete"], false);
         assert_eq!(partial["by_country"], json!([]));
@@ -534,7 +551,7 @@ mod tests {
         let mut now = listing_of((100..120).map(|i| source(&format!("203.0.113.{i}"), "NL", 1_000 + i)).collect(), 120, &events);
         now.unique = 48_213;
         now.coverage = Coverage::Filling(50_000);
-        let show = |now: &Listing| summary(now, &Map { points: &points, hours: 48 }, "", 3, 50);
+        let show = |now: &Listing| summary(now, Some((points.as_slice(), 48)), "", 3, 50);
         let answer = show(&now);
         assert_eq!(answer["pages"], 3);
         assert_eq!(answer["range_text"], "101–120 of 120");
