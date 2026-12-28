@@ -10,19 +10,29 @@
 //!   `?` or `#`;
 //! - `name:password@host` without a scheme;
 //! - `-u name:password`, `--user name:password` and `--password=...`;
-//! - `password=...` in the query of an address, and there also `key=`, `token=`
-//!   and the like when the address has a scheme.
+//! - `password=...`, `PGPASSWORD=...` anywhere, and in the query of an address
+//!   also the names that say little elsewhere ([`names_a_secret`]);
+//! - a key or token in the place of the account: `https://KEY@host/`;
+//! - the commands, headers and lines of a protocol in [`forms`].
 //!
-//! Percent signs, `\u0040` and `\x40` are read through, up to three layers.
-//! In doubt a text loses more, not less. One thing is read as every client
-//! reads it: `http://name:80/x@y` is a port and a path, not a password.
+//! Percent signs, `\u0040`, `\x40`, `&#64;` and the wide forms of the signs are
+//! read through, up to three layers. In doubt a text loses more, not less. One
+//! thing is read as every client reads it: `http://name:80/x@y` is a port and a
+//! path, not a password. The list of forms cannot be complete, and the page
+//! that shows typed text says so.
 //!
 //! Every pass is linear in the length of the text: the text is the attacker's.
 
+mod forms;
+
 use std::ops::Range;
+use std::sync::LazyLock;
+
+use regex::Regex;
 
 use crate::credential_view::{is_access_name, is_secret_key, words};
 use crate::secrets_boundary::REDACT_MARKER;
+pub use forms::command_words;
 
 /// One character as it is read, and the bytes of the text that spell it.
 #[derive(Clone, Copy)]
@@ -99,6 +109,9 @@ enum Reading {
     Terminal,
 }
 
+/// Every form without one of the signs [`may_hold_one`] looks for has one of these.
+static NAMED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i-u)pas|pwd|pw=|psw|auth|cookie|token|secret|key|jwt|bearer|contrasena|sess|login|net1?(\.exe)? +us|/p:|\bsu\b").expect("the names are a valid expression"));
+
 /// Whether a text can hold one of the forms at all. Nearly none can, and every
 /// text a viewer is sent is asked.
 fn may_hold_one(text: &str, reading: Reading) -> bool {
@@ -108,29 +121,56 @@ fn may_hold_one(text: &str, reading: Reading) -> bool {
     for (n, byte) in bytes.iter().enumerate() {
         match byte {
             b'@' => return true,
-            b'%' | b'\\' => coded = true,
+            // The last starts a wide sign.
+            b'%' | b'\\' | 0xef => coded = true,
+            b'&' => coded = coded || matches!(bytes.get(n + 1), Some(b'#' | b'c')),
             b'=' => equals = true,
             b'?' => question = true,
             b'-' => dash = dash || n == 0 || !bytes[n - 1].is_ascii_alphanumeric(),
             _ => {}
         }
     }
-    coded || dash || (equals && question)
+    coded || dash || (equals && question) || NAMED.is_match(text)
 }
 
 fn read(text: &str, reading: Reading) -> Vec<Glyph> {
-    let mut glyphs: Vec<Glyph> = text.char_indices().map(|(from, c)| Glyph { c, from, to: from + c.len_utf8(), coded: 0 }).collect();
+    let mut glyphs: Vec<Glyph> = text.char_indices().map(|(from, c)| Glyph { c: narrow(c), from, to: from + c.len_utf8(), coded: 0 }).collect();
     if reading == Reading::Terminal {
         glyphs = without_controls(&glyphs);
     }
     for _ in 0..3 {
-        if !glyphs.iter().any(|glyph| matches!(glyph.c, '%' | '\\')) {
+        if !glyphs.iter().any(|glyph| matches!(glyph.c, '%' | '\\' | '&')) {
             break;
         }
         let Some(read) = decoded(&glyphs) else { break };
         glyphs = read;
     }
     glyphs
+}
+
+/// `＠` and `：` as the signs they stand for.
+fn narrow(c: char) -> char {
+    match c {
+        '\u{ff01}'..='\u{ff5e}' => char::from_u32(u32::from(c) - 0xfee0).unwrap_or(c),
+        _ => c,
+    }
+}
+
+/// The sign an HTML name at `at` stands for, and how long the name is.
+fn entity(glyphs: &[Glyph], at: usize) -> Option<(u32, usize)> {
+    let name: String = glyphs[at + 1..].iter().take(9).map(|glyph| glyph.c.to_ascii_lowercase()).take_while(|c| *c != ';').collect();
+    if glyphs.get(at + 1 + name.chars().count())?.c != ';' {
+        return None;
+    }
+    let code = match name.as_str() {
+        "commat" => u32::from('@'),
+        "colon" => u32::from(':'),
+        _ => {
+            let digits = name.strip_prefix('#')?;
+            digits.strip_prefix('x').map_or_else(|| digits.parse().ok(), |hex| u32::from_str_radix(hex, 16).ok())?
+        }
+    };
+    Some((code, name.chars().count() + 2))
 }
 
 /// One layer of coding taken off; `None` when there is none.
@@ -146,6 +186,7 @@ fn decoded(glyphs: &[Glyph]) -> Option<Vec<Glyph>> {
             ('\\', Some('u' | 'U')) => hex(at + 2, 4).map(|code| (code, 6)),
             ('\\', Some('x')) => hex(at + 2, 2).map(|code| (code, 4)),
             ('\\', Some('/')) => Some((u32::from('/'), 2)),
+            ('&', Some('#' | 'c' | 'C')) => entity(glyphs, at),
             _ => None,
         };
         match read {
@@ -323,6 +364,8 @@ fn find_in(text: &str, reading: Reading) -> Vec<Range<usize>> {
     if reading != Reading::Markup {
         without_scheme(&glyphs, &marks, &mut found);
         options(&glyphs, &marks, &mut found);
+        forms::commands(&glyphs, &marks, &mut found);
+        forms::headers(&glyphs, &marks, &mut found);
     }
     parameters(&glyphs, &marks, &mut found);
     found.retain(|range| !range.is_empty() && !is_marker(&glyphs[range.clone()]));
@@ -377,7 +420,10 @@ fn addresses(glyphs: &[Glyph], marks: &Marks, found: &mut Vec<Range<usize>>) {
         } else {
             start
         };
-        let Some(name_end) = glyphs[from..host_end].iter().position(|glyph| glyph.c == ':').map(|at| from + at) else { continue };
+        let Some(name_end) = glyphs[from..host_end].iter().position(|glyph| glyph.c == ':').map(|at| from + at) else {
+            found.extend(marks.last_at_sign(start, host_end).map(|at| start..at).filter(|name| is_key(&glyphs[name.clone()])));
+            continue;
+        };
         if let Some(at) = marks.last_at_sign(start, host_end) {
             if at > name_end {
                 found.push(name_end + 1..at);
@@ -395,6 +441,12 @@ fn addresses(glyphs: &[Glyph], marks: &Marks, found: &mut Vec<Range<usize>>) {
             found.push(name_end + 1..at);
         }
     }
+}
+
+/// Whether an account's name is a key or token, not a name.
+fn is_key(name: &[Glyph]) -> bool {
+    let is = |kind: fn(&char) -> bool| name.iter().any(|glyph| kind(&glyph.c));
+    name.len() >= 20 && is(char::is_ascii_digit) && is(char::is_ascii_alphabetic) && name.iter().all(|glyph| glyph.c.is_ascii_alphanumeric() || matches!(glyph.c, '_' | '-'))
 }
 
 /// What stands before a `name:...` that is no account.
@@ -423,7 +475,7 @@ fn without_scheme(glyphs: &[Glyph], marks: &Marks, found: &mut Vec<Range<usize>>
         name_start = start;
         let before = name.start.checked_sub(1).map(|at| glyphs[at].c);
         // The host part of an address with a scheme is not read here.
-        if name.is_empty() || behind_scheme(glyphs, colon).is_some() || before == Some('@') || (before.is_some_and(is_slash) && name.start >= 2 && is_slash(glyphs[name.start - 2].c)) {
+        if name.is_empty() || behind_scheme(glyphs, colon).is_some() || before == Some('@') || (before.is_some_and(is_slash) && name.start >= 3 && is_slash(glyphs[name.start - 2].c) && glyphs[name.start - 3].c == ':') {
             continue;
         }
         if name.len() <= 6 {
@@ -467,7 +519,7 @@ fn options(glyphs: &[Glyph], marks: &Marks, found: &mut Vec<Range<usize>>) {
         let long = name.starts_with("--");
         let lower = name.trim_start_matches('-').to_ascii_lowercase();
         let user = if long { lower == "user" || lower == "proxy-user" } else { (2..=8).contains(&name.len()) && name.ends_with(['u', 'U']) };
-        let password = long && is_secret_key(&lower.replace('-', "_"));
+        let password = long && names_a_secret(&lower, false);
         // `-uname:password`
         let joined = !long && !user && name.len() > 2 && name.starts_with(['-']) && matches!(name.as_bytes()[1], b'u' | b'U');
         if !(user || password || joined) {
@@ -507,30 +559,83 @@ fn options(glyphs: &[Glyph], marks: &Marks, found: &mut Vec<Range<usize>>) {
     }
 }
 
-/// `password=...` in the query of an address.
+/// Names of a password in other languages and on devices.
+const PASSWORD_NAMES: &[&str] = &["pw", "psw", "pswd", "pasw", "loginpas", "passwort", "contrasena", "senha", "parola", "jsessionid", "phpsessid"];
+/// Names that say so only in the query of an address.
+const QUERY_NAMES: &[&str] = &["key", "auth", "sig", "signature", "sid", "sessid", "sessionid"];
+/// What every name of a secret ends with, for the search.
+pub const NAME_ENDINGS: &[&str] = &[
+    "pass", "passwd", "pwd", "password", "passwords", "passphrase", "pw", "psw", "pswd", "pasw", "pas", "passwort", "contrasena", "senha", "parola", "key", "token", "secret", "authorization", "cookie", "cookies", "jwt", "bearer", "auth", "sig",
+    "signature", "sid", "sessid", "sessionid", "_b64",
+];
+/// Whose password a `p=` beside one of these is.
+const ACCOUNT_NAMES: &[&str] = &["u", "usr", "user", "username", "uname", "login", "loginuse", "account"];
+
+/// Whether what stands behind this name of a parameter, a variable or a long
+/// option is a password, a key or a token. The one list for all of them.
+fn names_a_secret(name: &str, in_query: bool) -> bool {
+    // `user[password]`, `password[]`
+    let inner = name.trim_end_matches([']', '[']);
+    let name = inner.rsplit(['[', '.']).next().unwrap_or(inner).trim_start_matches('-');
+    let lower = name.to_ascii_lowercase().replace('-', "_");
+    is_secret_key(&lower) || is_secret_key(&words(name)) || is_access_name(name) || PASSWORD_NAMES.contains(&lower.as_str()) || (in_query && QUERY_NAMES.iter().any(|known| lower == *known || lower.strip_suffix(known).is_some_and(|rest| rest.ends_with('_'))))
+}
+
+/// `password=...`: a parameter of an address, a variable of a shell, a form.
 fn parameters(glyphs: &[Glyph], marks: &Marks, found: &mut Vec<Range<usize>>) {
-    let (mut in_query, mut scheme, mut name_start) = (false, false, NOWHERE);
+    let (mut in_query, mut scheme, mut name_start) = (false, false, 0);
     let mut value_end = Next::default();
-    for at in 0..glyphs.len() {
-        let c = glyphs[at].c;
-        if glyphs[at].ends_word() {
-            (in_query, scheme, name_start) = (false, false, NOWHERE);
-        } else if c == ':' && behind_scheme(glyphs, at).is_some() {
+    // `p=` in a query, and whether the query names an account.
+    let (mut short, mut account) = (Vec::new(), false);
+    for at in 0..=glyphs.len() {
+        let Some(glyph) = glyphs.get(at).filter(|glyph| !glyph.ends_word()) else {
+            if account {
+                found.append(&mut short);
+            }
+            short.clear();
+            (in_query, scheme, account, name_start) = (false, false, false, at + 1);
+            continue;
+        };
+        let c = glyph.c;
+        if c == ':' && behind_scheme(glyphs, at).is_some() {
             scheme = true;
-        } else if c == '?' || (in_query && matches!(c, '&' | ';' | '#')) {
+            name_start = at + 1;
+        } else if c == '?' {
             in_query = true;
             name_start = at + 1;
-        } else if c == '=' && name_start != NOWHERE {
-            let name: String = glyphs[name_start..at].iter().take(64).map(|glyph| glyph.c).collect();
-            name_start = NOWHERE;
-            let lower = name.to_ascii_lowercase().replace('-', "_");
-            if !(is_secret_key(&lower) || is_secret_key(&words(&name)) || (scheme && (is_access_name(&name) || matches!(lower.as_str(), "key" | "auth" | "pw" | "psw" | "sig" | "signature")))) {
+        } else if (c == '=' || (c == ':' && in_query)) && name_start < at {
+            let name: String = glyphs[name_start.max(at.saturating_sub(64))..at].iter().map(|glyph| glyph.c).collect();
+            name_start = at + 1;
+            let lower = name.to_ascii_lowercase();
+            account = account || (in_query && ACCOUNT_NAMES.contains(&lower.as_str()));
+            // `[ $PASSWORD == x ]`
+            if glyphs.get(at + 1).is_some_and(|next| next.c == '=') || !(names_a_secret(&name, in_query) || (in_query && lower == "p")) {
                 continue;
             }
-            let end = value_end.from(glyphs, at + 1, glyphs[at].coded, |c| matches!(c, '&' | '"' | '\'' | '`' | '#')).min(marks.word[at]);
-            found.push(at + 1..end);
+            // `PASSWORD="two words"`
+            let opened = !in_query && glyphs.get(at + 1).is_some_and(|next| QUOTES.contains(&next.c));
+            let value = if opened {
+                at + 2..marks.end(glyphs, at + 2)
+            } else {
+                at + 1..value_end.from(glyphs, at + 1, glyph.coded, |c| matches!(c, '&' | '"' | '\'' | '`' | '#')).min(marks.word[at])
+            };
+            // `/events?key=192.0.2.1` is a page about an address.
+            if lower == "key" && !scheme && is_address(&glyphs[value.clone()]) {
+                continue;
+            }
+            if lower == "p" {
+                short.push(value);
+            } else {
+                found.push(value);
+            }
+        } else if !(c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '[' | ']')) {
+            name_start = at + 1;
         }
     }
+}
+
+fn is_address(glyphs: &[Glyph]) -> bool {
+    glyphs.len() <= 45 && glyphs.iter().map(|glyph| glyph.c).collect::<String>().parse::<std::net::IpAddr>().is_ok()
 }
 
 #[cfg(test)]
@@ -602,6 +707,53 @@ mod tests {
             ("http://192.0.2.1/a?apiKey=PW", "http://192.0.2.1/a?apiKey=[redacted]"),
             ("/login?userPass=PW", "/login?userPass=[redacted]"),
             ("/login?user=a&password=PW", "/login?user=a&password=[redacted]"),
+            // Without a scheme, and names of other systems.
+            ("/a?token=PW&n=1", "/a?token=[redacted]&n=1"),
+            ("/a?key=PW", "/a?key=[redacted]"),
+            ("/a?user[password]=PW&password[]=PW", "/a?user[password]=[redacted]&password[]=[redacted]"),
+            ("/a?loginuse=u1&loginpas=PW", "/a?loginuse=u1&loginpas=[redacted]"),
+            ("/a?u=u1&p=PW", "/a?u=u1&p=[redacted]"),
+            ("/a?password:PW", "/a?password:[redacted]"),
+            ("/a;jsessionid=PW", "/a;jsessionid=[redacted]"),
+            ("/a#access_token=PW", "/a#access_token=[redacted]"),
+            ("CLIENT -d 'user=u1&password=PW' h1.example", "CLIENT -d 'user=u1&password=[redacted]' h1.example"),
+            ("export PGPASSWORD=PW; psql", "export PGPASSWORD=[redacted] psql"),
+            ("DB_PASS=\"PW PW\" mysql", "DB_PASS=\"[redacted]\" mysql"),
+            ("wget --token PW --cookie=PW h1.example", "wget --token [redacted] --cookie=[redacted] h1.example"),
+            // Rare spellings of an address.
+            ("//u1:PW@h1.example/", "//u1:[redacted]@h1.example/"),
+            ("u1&#58;PW&#x40;h1.example", "u1&#58;[redacted]&#x40;h1.example"),
+            ("http://u1:PW&commat;h1.example/", "http://u1:[redacted]&commat;h1.example/"),
+            ("http://u1：PW＠h1.example/", "http://u1：[redacted]＠h1.example/"),
+            ("git clone https://PW34567890abcdefghij@h1.example/a", "git clone https://[redacted]@h1.example/a"),
+            // Commands.
+            ("echo \"root:PW\"|chpasswd|bash", "echo \"root:[redacted]\"|chpasswd|bash"),
+            ("echo root:PW | /usr/sbin/chpasswd", "echo root:[redacted] | /usr/sbin/chpasswd"),
+            ("echo -e \"PW\\nPW;\\nPW\"|passwd|bash", "echo -e \"[redacted]\"|passwd|bash"),
+            ("cd /tmp; echo PW | sudo -S id; ls", "cd /tmp; echo [redacted] | sudo -S id; ls"),
+            ("bash -c \"echo 'u1:PW' | chpasswd\"", "bash -c \"echo 'u1:[redacted]' | chpasswd\""),
+            ("chpasswd <<< \"root:PW\"", "chpasswd <<< \"root:[redacted]\""),
+            ("sshpass -p 'PW PW' ssh u1@h1.example", "sshpass -p '[redacted]' ssh u1@h1.example"),
+            ("sudo sshpass -pPW mysql -uroot -pPW a", "sudo sshpass -p[redacted] mysql -uroot -p[redacted] a"),
+            ("redis-cli -h h1.example -a PW info", "redis-cli -h h1.example -a [redacted] info"),
+            ("unzip -P PW a.zip && 7z x -pPW b.7z", "unzip -P [redacted] a.zip && 7z x -p[redacted] b.7z"),
+            ("openssl enc -k PW -in a; openssl rsa -passin pass:PW", "openssl enc -k [redacted] -in a; openssl rsa -passin pass:[redacted]"),
+            ("htpasswd -cb /etc/a u1 PW", "htpasswd -cb /etc/a u1 [redacted]"),
+            ("useradd -m -p PW u1", "useradd -m -p [redacted] u1"),
+            ("lftp -u u1,PW h1.example", "lftp -u u1,[redacted] h1.example"),
+            ("smbclient //h1.example/a -U u1%PW -c ls", "smbclient //h1.example/a -U u1%[redacted] -c ls"),
+            ("net user u1 PW /add", "net user u1 [redacted] /add"),
+            ("net use x: \\\\h1.example\\a PW /user:u1", "net use x: \\\\h1.example\\a [redacted] /user:u1"),
+            // Headers and lines of a protocol.
+            ("CLIENT -H \"Authorization: Basic PW\" h1.example", "CLIENT -H \"Authorization: Basic [redacted]\" h1.example"),
+            ("CLIENT -H 'Cookie: a=PW; b=PW' h1.example", "CLIENT -H 'Cookie: [redacted]' h1.example"),
+            ("Authorization: Bearer PW", "Authorization: Bearer [redacted]"),
+            ("Cookie: a=PW; b=PW\r\nHost: h1.example", "Cookie: [redacted]\r\nHost: h1.example"),
+            ("{\"user\": \"u1\", \"password\": \"PW\", \"n\": 1}", "{\"user\": \"u1\", \"password\": \"[redacted]\", \"n\": 1}"),
+            ("USER u1\r\nPASS PW\r\n", "USER u1\r\nPASS [redacted]\r\n"),
+            ("CMD: PASS PW", "CMD: PASS [redacted]"),
+            ("AUTH PLAIN PW", "AUTH PLAIN [redacted]"),
+            ("a1 LOGIN u1 PW", "a1 LOGIN u1 [redacted]"),
         ] {
             let (typed, wanted) = (self::typed(typed), self::typed(wanted));
             assert_eq!(shown(&typed), wanted, "{typed}");
@@ -618,6 +770,9 @@ mod tests {
             "sip:100@h1.example", "<sip:100@h1.example:5060>", "RCPT TO:me@example.org", "date -u +%H:%M:%S", "ps -u root", "id -u", "12:30:45", "2026-12-28T00:15:05Z",
             "ghcr.io/a/b:1.2@sha256:0011", "/events?key=192.0.2.1", "a=1&b=2", "/x?token_type=bearer", "-----BEGIN KEY-----", "wget -U \"Mozilla/5.0 (X11; rv:109.0) Gecko\" http://192.0.2.1/",
             "http://192.0.2.1/a?monkey=1", "http://u1:[redacted]@h1.example/", "echo a: b@c",
+            "cat /etc/passwd | grep root", "echo hello | base64 -d", "echo ok > /tmp/a; passwd", "mysql -h h1.example -u root -p", "mysql --port 3306", "ssh -p 22 u1@h1.example", "mkdir -p /tmp/a", "unzip a.zip -d /tmp",
+            "Password must be longer", "Password: ", "AUTH TLS", "Pass rate 90%", "auth failed", "failed LOGIN from 192.0.2.1", "netstat -anp", "net user", "sudo -s", "su - root", "/a?p=12", "/a?page=2&code=404", "if [ $TOKEN == x ]",
+            "Tom &amp; Co", "http://u1@h1.example/a?b=c", "{\"password\": null}", "//192.0.2.1/a", "https://h1.example/a//b", "a key: none", "Cookies are not set", "curl -o a -L http://192.0.2.1/", "zip -r a.zip b",
         ] {
             assert_eq!(without(text), None, "{text}");
         }
@@ -648,7 +803,7 @@ mod tests {
     #[test]
     fn long_texts_stay_cheap() {
         let started = std::time::Instant::now();
-        for part in ["a://", "a:b", "a:/", "u:p@", "http://u:p", "%2525", "-u a:", "-u=", "--password=", "?a%26key=", "%26key=", "a:b'", "-u%20a", "?key=", "\"'`", "a:b/", "\\ ", "://@:"] {
+        for part in ["a://", "a:b", "a:/", "u:p@", "http://u:p", "%2525", "-u a:", "-u=", "--password=", "?a%26key=", "%26key=", "a:b'", "-u%20a", "?key=", "\"'`", "a:b/", "\\ ", "://@:", "echo a|", "passwd ", "echo a|su ", "\"a: ", "cookie: ", "\"key\":", "p=", "mysql -p", "net use ", "&#64;", "htpasswd -b ", "sudo -S <<<"] {
             let text = part.repeat(100_000 / part.len());
             shown(&text);
         }
