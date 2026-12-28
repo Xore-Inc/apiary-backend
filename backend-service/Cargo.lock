@@ -106,6 +106,7 @@ dependencies = [
  "libc",
  "mail-parser",
  "md-5",
+ "nix",
  "printpdf",
  "rand",
  "rcgen",

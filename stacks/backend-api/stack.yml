@@ -195,7 +195,7 @@ services:
     environment:
       LISTEN_ADDR: 0.0.0.0:8082
       # Needs the writable request folders below, which only this service has.
-      WORKER_LOOPS: workbench-withdraw
+      WORKER_LOOPS: workbench-comparisons,workbench-withdraw
       ELASTICSEARCH_URL: https://elasticsearch:9200
       ELASTICSEARCH_USERNAME: apiary-backend-mounted
       ELASTICSEARCH_PASSWORD_FILE: /run/secrets/es_password

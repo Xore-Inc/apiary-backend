@@ -851,6 +851,8 @@ const ADMIN_READ_ROUTES: &[&str] = &[
     "/api/v1/workbench/archive-selections/{id}",
     // A sandbox run's guest output, written files and downloads (#4182).
     "/api/v1/workbench/runs/{id}/records/{analyzer_id}",
+    // Two runs of one sample side by side (APIARY#4674).
+    "/api/v1/workbench/comparisons/{id}",
     // What a run shares with other samples' runs: files, mutexes, URLs (APIARY#4704).
     "/api/v1/workbench/runs/{id}/related",
     // Which runs produced a file and what they produced, with paths in the
