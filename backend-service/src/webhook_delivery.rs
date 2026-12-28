@@ -179,9 +179,19 @@ pub fn origin_of(url: &str) -> String {
 /// happened. Never records anything itself and never returns Err: a
 /// delivery failure is the caller's to record, not this function's to hide.
 pub async fn deliver(client: &reqwest::Client, url: &str, body: &Value) -> Attempt {
+    let never = deliver_unless(client, url, body, || false).await;
+    never.unwrap_or(Attempt { ok: false, http_code: None, latency_ms: 0, tries: 0, error: None })
+}
+
+/// [`deliver`], but `held` is asked before every try and a held message is
+/// given up: `None`, which is neither a delivery nor a failure.
+pub async fn deliver_unless(client: &reqwest::Client, url: &str, body: &Value, held: impl Fn() -> bool) -> Option<Attempt> {
     let started = Instant::now();
     let mut attempt = Attempt { ok: false, http_code: None, latency_ms: 0, tries: 0, error: None };
     for index in 0..WEBHOOK_TRIES {
+        if held() {
+            return None;
+        }
         attempt.tries = index + 1;
         match client.post(url).timeout(WEBHOOK_TIMEOUT).json(body).send().await {
             Ok(response) => {
@@ -225,7 +235,7 @@ pub async fn deliver(client: &reqwest::Client, url: &str, body: &Value) -> Attem
         }
     }
     attempt.latency_ms = started.elapsed().as_millis() as u64;
-    attempt
+    Some(attempt)
 }
 
 /// Write one outcome into the target's record: bump the message count, move

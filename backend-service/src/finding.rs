@@ -967,6 +967,9 @@ pub fn alert_mapping() -> Value {
     let stored_only = json!({"type": "object", "enabled": false});
     json!({"properties": {
         "Kind": keyword,
+        // APIARY#4707: the maintenance window that holds the alert, if one does.
+        "HeldBy": keyword,
+        "HeldAt": {"type": "date"},
         "Title": {"type": "text"},
         "Reason": {"type": "text"},
         "Severity": keyword,
