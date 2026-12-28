@@ -85,7 +85,7 @@ fn answer(docs: &Docs, method: &Method, uri: &Uri, body: Value) -> (StatusCode, 
             if body["sort"][1]["id"] == "asc" {
                 hits.sort_by_key(|doc| doc["_id"].to_string());
                 hits.iter_mut().for_each(|doc| doc["sort"] = json!([0, doc["_id"]]));
-                hits.retain(|doc| body["search_after"][1].is_null() || doc["_id"].to_string() > body["search_after"][1].to_string());
+                hits.retain(|doc| body["search_after"][1].is_null() || doc["_id"].as_str() > body["search_after"][1].as_str());
             }
             hits.truncate(body["size"].as_u64().unwrap() as usize);
             (StatusCode::OK, Json(json!({"hits": {"total": {"value": total}, "hits": hits}, "_shards": {"total": 1, "successful": 1, "failed": 0}})))
