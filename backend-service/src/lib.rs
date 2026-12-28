@@ -106,6 +106,7 @@ pub mod loop_health;
 pub mod llm_search;
 pub mod mail;
 pub mod ml_health;
+pub mod ocsf;
 pub mod overview;
 pub mod overview_range;
 pub mod payload_bytes;
@@ -1172,6 +1173,7 @@ fn first_routes(routes: ContractRouter) -> ContractRouter {
         .routes(utoipa_axum::routes!(exports::campaigns_csv))
         .routes(utoipa_axum::routes!(exports::clusters_csv))
         .routes(utoipa_axum::routes!(exports::history_json))
+        .routes(utoipa_axum::routes!(ocsf::network_activity))
         .routes(utoipa_axum::routes!(live::stream))
         .routes(utoipa_axum::routes!(mail::get))
         .routes(utoipa_axum::routes!(ml_health::list))
@@ -1262,6 +1264,9 @@ fn routes_of_the_views(routes: ContractRouter) -> ContractRouter {
         .routes(utoipa_axum::routes!(run_zip::zip))
         // apiary-dashboard#727: one export of a run, as the archive carries it.
         .routes(utoipa_axum::routes!(run_zip::export))
+        // APIARY#4700: the smaller bundle for an internal handoff.
+        .routes(utoipa_axum::routes!(run_exports::handoff::preview))
+        .routes(utoipa_axum::routes!(run_exports::handoff::download))
         .routes(utoipa_axum::routes!(detail::github_analysis_run))
         .routes(utoipa_axum::routes!(detail::attackers_graph))
         .routes(utoipa_axum::routes!(detail::attack_vectors))

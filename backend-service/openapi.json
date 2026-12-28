@@ -8018,6 +8018,141 @@
         ]
       }
     },
+    "/api/v1/export/network-activity.ocsf": {
+      "get": {
+        "operationId": "get_api_v1_export_network_activity_ocsf",
+        "parameters": [
+          {
+            "description": "Go-style relative window (24h, 7d).",
+            "in": "query",
+            "name": "since",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Window start, RFC 3339. Replaces `since`.",
+            "in": "query",
+            "name": "from",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Window end, RFC 3339. Replaces `since`.",
+            "in": "query",
+            "name": "to",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Source address, or several, comma-separated.",
+            "in": "query",
+            "name": "ip",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Port the client reached, or several.",
+            "in": "query",
+            "name": "port",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "tcp or udp.",
+            "in": "query",
+            "name": "proto",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The x-export-next of the page before, with the same filters.",
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/x-ndjson": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Newline-delimited JSON, oldest first. x-export-state is complete, or limited with x-export-next for the following page; x-export-read, x-export-rows and x-export-skipped count records read, events written and records left out by reason. The window and the paging go by the time a record was taken in, seconds after its own time, which the event carries."
+          },
+          "400": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Rejected: an unknown filter, a time that is not one, or a cursor of another list."
+          },
+          "401": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          },
+          "410": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The snapshot behind `after` has expired: start again."
+          },
+          "502": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Elasticsearch refused or failed the query."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "The relay's connection records as OCSF 1.10.0 Network Activity events, one a line.",
+        "tags": [
+          "export"
+        ]
+      }
+    },
     "/api/v1/facets/{kind}": {
       "get": {
         "operationId": "get_api_v1_facets__kind_",
@@ -15716,6 +15851,207 @@
           }
         ],
         "summary": "One export of a run, the same bytes the run archive carries under report/ (apiary-dashboard#727). Any signed-in reader who may read the run.",
+        "tags": [
+          "reports"
+        ]
+      }
+    },
+    "/api/v1/run-reports/{kind}/{id}/handoff": {
+      "get": {
+        "operationId": "get_api_v1_run_reports__kind___id__handoff",
+        "parameters": [
+          {
+            "description": "sandbox (a sandbox job id) or cape (a CAPE SHA-256).",
+            "in": "path",
+            "name": "kind",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The run's key.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "The plan."
+          },
+          "401": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          },
+          "404": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No such run."
+          },
+          "502": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Elasticsearch refused or failed a read."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "What the reduced bundle for an internal handoff would hold and leave out (APIARY#4700), with the plan's id. Any signed-in reader of the run. No file content is returned.",
+        "tags": [
+          "reports"
+        ]
+      }
+    },
+    "/api/v1/run-reports/{kind}/{id}/handoff/zip": {
+      "get": {
+        "operationId": "get_api_v1_run_reports__kind___id__handoff_zip",
+        "parameters": [
+          {
+            "description": "sandbox (a sandbox job id) or cape (a CAPE SHA-256).",
+            "in": "path",
+            "name": "kind",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The run's key.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The plan id the preview gave.",
+            "in": "query",
+            "name": "plan",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Operator identity the BFF forwards.",
+            "in": "header",
+            "name": "X-Actor-Username",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/zip": {
+                "schema": {
+                  "items": {
+                    "format": "int32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "The zip."
+          },
+          "400": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No plan id, or no operator."
+          },
+          "401": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          },
+          "404": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No such run."
+          },
+          "409": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The run or the rules changed since the preview."
+          },
+          "502": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Elasticsearch refused or failed a read."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "The reduced bundle of a previewed plan (APIARY#4700). The reader's permission is checked again; the download is written to the audit trail.",
         "tags": [
           "reports"
         ]

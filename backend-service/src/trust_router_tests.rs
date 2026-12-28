@@ -366,6 +366,7 @@ fn upstream_answer(method: &str, path: &str) -> (StatusCode, serde_json::Value) 
             json!({"token": "tok-1", "auth_token": "auth-1", "hostname": "t1.canary.apiary.test", "token_url": "http://t1.canary.apiary.test/x"}),
         ),
         (_, "/ml-anomalies/_search") => (StatusCode::OK, json!({"hits": {"total": {"value": 1}, "hits": [{"_id": "anomaly-1"}]}})),
+        ("POST", p) if p.ends_with("/_pit") => (StatusCode::OK, json!({"id": "pit-1"})),
         (_, p) if p.ends_with("/_search") => (StatusCode::OK, json!({"hits": {"total": {"value": 0}, "hits": []}})),
         ("GET", "/dashboard-alert-state-v1/_field_caps") => {
             (StatusCode::OK, json!({"fields": {"Key": {"keyword": {"type": "keyword", "searchable": true}}}}))
@@ -1376,6 +1377,27 @@ async fn e2e_alert_delivery_mine_follows_the_asserted_account() {
     let (_, body) = b.send(Some("admin"), "GET", uri, None).await;
     assert!(body.contains("\"mine\":false"), "{body}");
     assert_eq!(b.send(Some("viewer"), "GET", uri, None).await.0, StatusCode::FORBIDDEN);
+}
+
+/// APIARY#4481: the export reads the relay's index only, and the download is recorded under the
+/// asserted account.
+#[tokio::test]
+async fn the_network_activity_export_is_recorded_with_its_account() {
+    let b = bound(AssertionMode::Enforce, "network-activity-export").await;
+    let (status, text) = b.send(Some("viewer"), "GET", "/api/v1/export/network-activity.ocsf?since=7d&port=22", None).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let opened: Vec<String> = b.upstream.seen.lock().unwrap().iter().filter(|(method, path, _)| method == "POST" && path.ends_with("/_pit"))
+        .map(|(_, path, _)| path.clone()).collect();
+    assert_eq!(opened, ["/portbridge-v2-*/_pit"], "the snapshot is of the relay's index only");
+    let entry = b.audited("export.network_activity");
+    assert_eq!((entry["actor_subject"].as_str(), entry["actor_username"].as_str()), (Some("sub-alice"), Some("alice")), "{entry}");
+    let fields = entry["fields"].to_string();
+    assert!(fields.contains("since") && fields.contains("port") && fields.contains("written=0") && !fields.contains("22\""), "{fields}");
+    // What is ours is left out by the search, so its answer does not tell it apart.
+    let seen = b.upstream.seen.lock().unwrap();
+    let search = seen.iter().map(|(_, _, body)| body).find(|body| body["pit"].is_object()).unwrap();
+    let left_out = search["query"]["bool"]["must_not"][0]["terms"]["source.ip"].as_array().unwrap();
+    assert!(left_out.contains(&serde_json::json!("10.0.0.0/8")) && left_out.len() > 9, "{left_out:?}");
 }
 
 /// The audit writer's counts include the canarytoken actions (APIARY#4694).
