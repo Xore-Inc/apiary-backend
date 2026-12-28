@@ -23,8 +23,8 @@
     "from": "- \"RULES=",
     "to": "\n",
     "why": "every forwarded port has a row on the topology page, and no other",
-    "commit": "7da4020f24d16a0aa56649fa002e2e7ba1b14a4a",
-    "sha256": "c12dac96dc03cabedc7f6f7696a94573904415384706be4e4a241bb730a59e56"
+    "commit": "4beba1951a6d08c907d7728d6ddcbf19685809c1",
+    "sha256": "6d94541cc711f82e2617ef62cf2dd7a6726074b1d180c9d86c7de68438149c10"
   },
   "sensors/dnp3-function-codes.txt": {
     "repo": "Xore-Inc/apiary-sensors",
@@ -39,15 +39,15 @@
     "repo": "Xore-Inc/APIARY",
     "path": "modules/sensor-catalog.json",
     "why": "what each sensor is and which fields its events have; compiled into the backend",
-    "commit": "9f841e9da80f4f13b9f3a9b2a3e7dde0f3175134",
-    "sha256": "be1795cd5b2a34f39b2560d817295463a4415888a8c59b9b2bee85583c3f1d80"
+    "commit": "4beba1951a6d08c907d7728d6ddcbf19685809c1",
+    "sha256": "f3f977df6dfefc6485365504b47bb65348433595fec49f6705a242ac69d0f044"
   },
   "elasticsearch/security.json": {
     "repo": "Xore-Inc/APIARY",
     "path": "ops/elasticsearch/security.json",
     "why": "the backend may only use indices its Elasticsearch role may open",
-    "commit": "c58aa0c6b32be51aae77313bdd32d80343f50443",
-    "sha256": "cd9b2b3ce6b032fec02ab693ae87c95dd3b411566b62780636669b4d0e552f3b"
+    "commit": "4beba1951a6d08c907d7728d6ddcbf19685809c1",
+    "sha256": "5680a35e399582c79c9d448074c0f7225fde1253efab18c6a2f87978a0b45e6c"
   },
   "service-identity/issue-service-identity.sh": {
     "repo": "Xore-Inc/APIARY",
@@ -67,15 +67,15 @@
     "repo": "Xore-Inc/apiary-analysis",
     "path": "contract/runs.json",
     "why": "where a run is asked for, what its states are called and where its result lies",
-    "commit": "28a5885ad58fb2d24174f052cf87e680b566d381",
-    "sha256": "dbc620d7225ff8b9a134eabef4dce0d3f53ff041566f3fac34f7864629557ade"
+    "commit": "4edea32f67c412747268c62a87396fc2376b8939",
+    "sha256": "f8029d952c066a1805437334c3ec06b3c25e8e4095b82267c8be00826f0897ea"
   },
   "analysis/ghidra-result.schema.json": {
     "repo": "Xore-Inc/apiary-analysis",
     "path": "contract/ghidra-result.schema.json",
     "why": "the run and sample pages read these fields of a Ghidra result",
-    "commit": "28a5885ad58fb2d24174f052cf87e680b566d381",
-    "sha256": "aad0c9a7cf553d23ba50736ec5fa2cb621cf9f5634d7534b34b169c9876baf82"
+    "commit": "4edea32f67c412747268c62a87396fc2376b8939",
+    "sha256": "c6e957e23a2cbdaaae5c25b970e6e04568caa2ebdf89c8a8d2bde99e6afc4bd0"
   },
   "analysis/revdeck-result.schema.json": {
     "repo": "Xore-Inc/apiary-analysis",

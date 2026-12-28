@@ -421,6 +421,7 @@
               "analysis": {
                 "enum": [
                   "analysed",
+                  "not_written",
                   "reused",
                   "failed",
                   "node_limit",
@@ -437,6 +438,35 @@
                   "not_reached",
                   "not_applicable"
                 ]
+              },
+              "archive": {
+                "type": "object",
+                "properties": {
+                  "entries": {
+                    "type": "array",
+                    "items": {
+                      "type": "object"
+                    }
+                  },
+                  "entries_total": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "description": "null: the listing stopped before the end, see stopped"
+                  },
+                  "listed_from": {
+                    "type": "string"
+                  },
+                  "stopped": {
+                    "enum": [
+                      "entry_limit"
+                    ]
+                  },
+                  "error": {
+                    "type": "string"
+                  }
+                }
               },
               "skipped": {
                 "type": "object"
