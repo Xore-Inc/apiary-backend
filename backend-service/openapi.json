@@ -963,6 +963,111 @@
         ]
       }
     },
+    "/api/v1/analysis/performance": {
+      "get": {
+        "operationId": "get_api_v1_analysis_performance",
+        "parameters": [
+          {
+            "description": "Attempts queued in this window: `all`, or a duration such as `24h` or `7d`. from/to replace it.",
+            "in": "query",
+            "name": "since",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Window start, RFC 3339, inclusive.",
+            "in": "query",
+            "name": "from",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Window end, RFC 3339, exclusive.",
+            "in": "query",
+            "name": "to",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Split each analyzer further: `recipe` (saved selection and its revision) or `kind` (payload kind).",
+            "in": "query",
+            "name": "by",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Operator identity the BFF forwards. The caller's own runs; a verified administrator's include every account's.",
+            "in": "header",
+            "name": "X-Actor-Username",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Success."
+          },
+          "400": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Rejected: the request was understood but its input is not acceptable."
+          },
+          "401": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          },
+          "502": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Elasticsearch (or a sibling it proxies) refused or failed the query."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "How long the workbench's attempts waited and worked, per analyzer: p50 and p95 with the number of attempts behind each, and what is missing (APIARY#4708).",
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
     "/api/v1/analysis/runs": {
       "get": {
         "operationId": "get_api_v1_analysis_runs",
@@ -11300,7 +11405,7 @@
         "operationId": "get_api_v1_overview_page",
         "parameters": [
           {
-            "description": "The region: head, activity, origins or vectors.",
+            "description": "The region: head, activity, origins or vectors; or description.",
             "in": "query",
             "name": "part",
             "required": true,
@@ -11393,7 +11498,7 @@
             "serviceToken": []
           }
         ],
-        "summary": "One region of the overview's live view, composed, filtered and written out here (apiary-dashboard#578): head (tiles, description, protocol timeline, recent events), activity (heatmap of the selected sensors), origins (map pins) or vectors (attack vectors of the selected sensors).",
+        "summary": "One region of the overview's live view, composed, filtered and written out here (apiary-dashboard#578): head (tiles, description, protocol timeline, recent events), activity (heatmap of the selected sensors), origins (map pins) or vectors (attack vectors of the selected sensors); description is the subtitle alone.",
         "tags": [
           "platform"
         ]
@@ -11402,7 +11507,26 @@
     "/api/v1/overview/views": {
       "get": {
         "operationId": "get_api_v1_overview_views",
-        "parameters": [],
+        "parameters": [
+          {
+            "description": "health, threats, behavior or evidence; absent is every part at once.",
+            "in": "query",
+            "name": "view",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "threats: who, traffic or exploits; behavior: input, fingerprints or decoys; blank is the first.",
+            "in": "query",
+            "name": "section",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -11410,7 +11534,17 @@
                 "schema": {}
               }
             },
-            "description": "{dashboard: GET /api/v1/overview/dashboard, payloads: GET /api/v1/payloads?size=15&aggs=sources, campaigns: GET /api/v1/campaigns?size=15, charts: {<chart name>: GET /api/v1/charts/<chart name>} for os-distribution, tcp-stack-clusters, ics-functions, decoy-requests, decoy-client-fingerprints, ja4h-fingerprints, ja4l-fingerprints, ja4x-fingerprints, tls-fingerprints, ssh-fingerprints, endlessh-held-histogram, dionaea-cves, ml-backlog, netflow-bytes, netflow-packets and anomaly-trend}."
+            "description": "{dashboard: GET /api/v1/overview/dashboard, payloads: GET /api/v1/payloads?size=15&aggs=sources, campaigns: GET /api/v1/campaigns?size=15, charts: {<chart name>: GET /api/v1/charts/<chart name>}}. With a view, only what that region draws is read: the rest is null and `charts` holds its charts alone."
+          },
+          "400": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Rejected: no such view or section."
           },
           "401": {
             "content": {
@@ -11442,7 +11576,7 @@
             "serviceToken": []
           }
         ],
-        "summary": "The overview's views in one read (apiary-dashboard#578).",
+        "summary": "The overview's drill-down views, or one region of them (apiary-dashboard#578, APIARY#4679).",
         "tags": [
           "platform"
         ]
@@ -12985,6 +13119,55 @@
         "summary": "One payload's delivery tab in one read (apiary-dashboard#578).",
         "tags": [
           "stores"
+        ]
+      }
+    },
+    "/api/v1/port-demand": {
+      "get": {
+        "operationId": "get_api_v1_port_demand",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Success."
+          },
+          "401": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          },
+          "502": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Elasticsearch (or a sibling it proxies) refused or failed the query."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "Ports asked for while nothing answers, ranked over the last 14 days (administrators).",
+        "tags": [
+          "other"
         ]
       }
     },
@@ -14967,6 +15150,85 @@
         ]
       }
     },
+    "/api/v1/reports/{id}/evidence": {
+      "get": {
+        "operationId": "get_api_v1_reports__id__evidence",
+        "parameters": [
+          {
+            "description": "Generated report id.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Success: `{state (captured|unavailable), reason, captured_at, rows: [{kind (feed|lookup), source, change (new|withdrawn|changed|expired|unchanged; null when today's answers are unreadable), then, now}]}`; `then` and `now` are `{kind, source, found, verdict, score, version, looked_up_at, expires_at}` or null."
+          },
+          "401": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          },
+          "403": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The report is for administrators."
+          },
+          "404": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No such report."
+          },
+          "502": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Elasticsearch refused or failed the query."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "What the reputation sources said when a payload report was made, beside what they say now (APIARY#4659).",
+        "tags": [
+          "reports"
+        ]
+      }
+    },
     "/api/v1/reports/{id}/pdf": {
       "get": {
         "operationId": "get_api_v1_reports__id__pdf",
@@ -15076,6 +15338,24 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "One captured URL, matched exactly against the downloaded URL lists.",
+            "in": "query",
+            "name": "url",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Comma-separated AS numbers (digits only), at most 100.",
+            "in": "query",
+            "name": "asns",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -15085,7 +15365,7 @@
                 "schema": {}
               }
             },
-            "description": "{checked_at, rows: {<indicator>: {level (malicious|suspicious|benign|unknown), flagged, outdated, not_looked_up: [lookup service], sources: [{source, kind (feed|lookup), verdict, score, summary, version, looked_up_at, state (found|no_result|outdated), expires_at, reference, malware, tags, pulses: [{id, name, url}], ports, cves, details}]}}}. An indicator no feed lists and no service was asked about has no sources; it is absent when no lookup service handles it (a private address, or the source list unreadable)."
+            "description": "{checked_at, rows: {<indicator>: {level (malicious|suspicious|benign|unknown), flagged, sources: [{source, kind (feed|lookup), verdict, score, summary, version, looked_up_at, reference, malware, tags, pulses: [{id, name, url}], ports, cves, details}]}}}. An indicator no source knows is absent."
           },
           "400": {
             "content": {
@@ -15095,7 +15375,7 @@
                 }
               }
             },
-            "description": "A value is not an address, hash or domain, or a list is too long."
+            "description": "A value is not an address, hash, domain or AS number, or a list or the URL is too long."
           },
           "401": {
             "content": {
@@ -15117,7 +15397,7 @@
             "serviceToken": []
           }
         ],
-        "summary": "Reputation of IP addresses, payload SHA-256 hashes and domains: every upstream feed and lookup service that knows them (#4339).",
+        "summary": "Reputation of IP addresses, payload SHA-256 hashes, domains, captured URLs and networks: every upstream feed and lookup service that knows them (#4339).",
         "tags": [
           "other"
         ]
@@ -16712,6 +16992,94 @@
         ]
       }
     },
+    "/api/v1/sessions/{id}/transfers": {
+      "get": {
+        "operationId": "get_api_v1_sessions__id__transfers",
+        "parameters": [
+          {
+            "description": "The sensor's own session id, or the flow id (`session.id`) of a record.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The `next` of the page before.",
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Success: `{session, rows: [{id, at, session, sensor, direction, outcome, error, url, name, destination, sha256, capture, seen_before, late, session_closed_at}], next, totals: {attempts, completed, failed, late, with_content, distinct_content, replayed, terminal_logs}, truncated}`. `outcome` is what the sensor reported; `capture` is `stored`, `truncated`, `absent` (not in the inventory) or `no_digest`; `late` is true or null (not said)."
+          },
+          "400": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Rejected: not a session id or a `next` of this route."
+          },
+          "401": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          },
+          "404": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No such session."
+          },
+          "502": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Elasticsearch failed."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "Every download and upload the session's sensor reported, one row per attempt, oldest first (APIARY#4664).",
+        "tags": [
+          "investigate"
+        ]
+      }
+    },
     "/api/v1/settings/page": {
       "get": {
         "operationId": "get_api_v1_settings_page",
@@ -17020,6 +17388,75 @@
         ]
       }
     },
+    "/api/v1/sources/geography": {
+      "get": {
+        "operationId": "get_api_v1_sources_geography",
+        "parameters": [
+          {
+            "description": "The IANA time zone the browser reports, used when the caller's time-zone preference is `browser`.",
+            "in": "query",
+            "name": "tz",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "`{map: {state, generation, window: {from, to, hours}, events_range, points: [{country, lat, lon, events, ips}], shown_places, shown_events, coverage: {eligible_events, placed_events, country_only_events, unknown_events, omitted_events, places, omitted_places}, caption, coverage_text, empty_text}, countries: {state, window, total, total_display, rows: [{country, events, events_display, href}], coverage: {eligible_events, unknown_events, omitted_events, omitted_countries}, caption, coverage_text, empty_text}}`."
+          },
+          "400": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Rejected: the request was understood but its input is not acceptable."
+          },
+          "401": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          },
+          "502": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Neither the map nor the country totals could be read."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "Where the attack sources are: the map's pins and the country totals, each with its window, coverage and state (APIARY#4684, apiary-dashboard#717).",
+        "tags": [
+          "platform"
+        ]
+      }
+    },
     "/api/v1/sources/page": {
       "get": {
         "operationId": "get_api_v1_sources_page",
@@ -17057,6 +17494,15 @@
             "description": "The IANA time zone the browser reports, used when the caller's time-zone preference is `browser`.",
             "in": "query",
             "name": "tz",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "`rows`: the list alone, without `by_country`, `map_points` and their coverage, which `/api/v1/sources/geography` answers (APIARY#4684). Without it, all of it.",
+            "in": "query",
+            "name": "view",
             "required": false,
             "schema": {
               "type": "string"
@@ -20284,7 +20730,7 @@
                 }
               }
             },
-            "description": "The file."
+            "description": "The file. The recorded feed and the screen frames come with `X-Artifact-Revision`, the SHA-256 a note on them names (APIARY#4666)."
           },
           "206": {
             "content": {
@@ -21360,6 +21806,112 @@
         ]
       }
     },
+    "/api/v1/workbench/runs/{id}/related": {
+      "get": {
+        "operationId": "get_api_v1_workbench_runs__id__related",
+        "parameters": [
+          {
+            "description": "Workbench run id.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "1-based page; 20 samples each.",
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The IANA time zone the browser reports, used when the caller's time-zone preference is `browser`.",
+            "in": "query",
+            "name": "tz",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Operator identity the BFF forwards.",
+            "in": "header",
+            "name": "X-Actor-Username",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Success: `{run_id, sha256, ranking, basis, notice, recorded: [{kind, label, count, recorded, text}], compared: {samples, runs, text}, not_counted: [{kind, label, value, samples, text}], not_counted_total, pager: {page, pages, total, size}, empty_text, rows: [{id, sha256, name, run_id, href, started, runs, runs_text, reason, shared_text, evidence: [{id, kind, label, value, here, there, run_id}], evidence_total, evidence_note, differs: [{kind, label, only_here, only_there, text}], not_recorded, setup: {comparable, here, there, text}}]}`. One row per sample. Only runs the caller may open are compared and counted."
+          },
+          "400": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Rejected: the query string is not acceptable."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "No such run in the caller's scope."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Elasticsearch refused or failed a read."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "The runs of other samples that share exact evidence with this run, each with its reasons (APIARY#4704).",
+        "tags": [
+          "reports"
+        ]
+      }
+    },
     "/api/v1/workbench/runs/{id}/shares": {
       "post": {
         "operationId": "post_api_v1_workbench_runs__id__shares",
@@ -22284,6 +22836,145 @@
         ]
       }
     },
+    "/api/v1/workbench/runs/{id}/viewer/{analyzer_id}/compare": {
+      "get": {
+        "operationId": "get_api_v1_workbench_runs__id__viewer__analyzer_id__compare",
+        "parameters": [
+          {
+            "description": "Workbench run id.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The sandbox analyzer of the run.",
+            "in": "path",
+            "name": "analyzer_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The other run's id.",
+            "in": "query",
+            "name": "with",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The other run's sandbox analyzer; the same as this one when left out.",
+            "in": "query",
+            "name": "with_analyzer",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Keeps the rows that contain it in any cell (any case).",
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Page number, from 1; 100 rows a page.",
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Operator identity the BFF forwards.",
+            "in": "header",
+            "name": "X-Actor-Username",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Success: `{this, other, count, count_text, sections: [{id, label, state, reason, added, removed, changed, unchanged}], region: {id, title, description, empty, tables: [{id, columns, rows, empty}], pager}}`. `this` and `other` name the run, job, guest and the revision of the record compared."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Rejected: no other run named, or the runs are of different samples."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "A run is not in the caller's scope, or has no sandbox analyzer of that id."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "A run has not completed or has no stored record."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Elasticsearch refused or failed the read."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "What two completed sandbox runs of the same sample observed differently (APIARY#4653): files, destinations and IDS rules, with a count per side, paged; a section one run did not record is unavailable, not a difference.",
+        "tags": [
+          "reports"
+        ]
+      }
+    },
     "/api/v1/workbench/runs/{id}/viewer/{analyzer_id}/debug": {
       "get": {
         "operationId": "get_api_v1_workbench_runs__id__viewer__analyzer_id__debug",
@@ -22804,6 +23495,558 @@
           }
         ],
         "summary": "The run viewer's row detail dialogs (apiary-dashboard#612, steps 3a, 3b, 3d): Network stream (a connection's kept bytes as Send/Recv chunks, hex and text, paged), Request details (request and response with every header and the body preview) or Threat details (the IDS alert joined to its flow, its rule metadata and the connection to open), every value written out.",
+        "tags": [
+          "reports"
+        ]
+      }
+    },
+    "/api/v1/workbench/runs/{id}/viewer/{analyzer_id}/notes": {
+      "get": {
+        "operationId": "get_api_v1_workbench_runs__id__viewer__analyzer_id__notes",
+        "parameters": [
+          {
+            "description": "Workbench run id.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The sandbox child.",
+            "in": "path",
+            "name": "analyzer_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Operator identity the BFF forwards.",
+            "in": "header",
+            "name": "X-Actor-Username",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Success: `{notes: [{id, anchor, precision, at_ms, end_ms, text, available, version, created_by, created_at, history}], revision, max_chars}`. `available` is false when the file a note was written on was replaced or is gone; `revision` is null when the run keeps no recording."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Not an administrator."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "No such run in the caller's scope."
+          },
+          "421": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "This backend does not hold the runs' files: ask the backend that submits runs."
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "This backend reaches host files through a gateway."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Elasticsearch or the file read failed."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "Analysts' notes on moments of a run's recording, in its order; administrators only (APIARY#4666).",
+        "tags": [
+          "reports"
+        ]
+      },
+      "post": {
+        "operationId": "post_api_v1_workbench_runs__id__viewer__analyzer_id__notes",
+        "parameters": [
+          {
+            "description": "Workbench run id.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The sandbox child.",
+            "in": "path",
+            "name": "analyzer_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Operator identity the BFF forwards.",
+            "in": "header",
+            "name": "X-Actor-Username",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {}
+            }
+          },
+          "description": "`{anchor, revision, text, end_ms?}` (`end_ms` when the note is about a stretch): the anchor is `{kind: \"event\", index}` (the feed's events in file order, from 0, hello and end not counted), `{kind: \"frame\", shot, at_ms}` or `{kind: \"time\", at_ms}`; `revision` is the `X-Artifact-Revision` the writer's copy of that file came with.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Success: the notes after the change."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Rejected: text, anchor, or the run has no room."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Not an administrator."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "No such run, or it keeps no such recording."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "The recording was replaced, or the notes changed meanwhile."
+          },
+          "415": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Not sent as JSON."
+          },
+          "421": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "This backend does not hold the runs' files: ask the backend that submits runs."
+          },
+          "422": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The body is not a note."
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "This backend reaches host files through a gateway."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Elasticsearch or the file read failed."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "Write a note on an event, frame or time of a run's recording; administrators only, audited (APIARY#4666).",
+        "tags": [
+          "reports"
+        ]
+      }
+    },
+    "/api/v1/workbench/runs/{id}/viewer/{analyzer_id}/notes/{note_id}": {
+      "delete": {
+        "operationId": "delete_api_v1_workbench_runs__id__viewer__analyzer_id__notes__note_id_",
+        "parameters": [
+          {
+            "description": "Workbench run id.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The sandbox child.",
+            "in": "path",
+            "name": "analyzer_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The note's id.",
+            "in": "path",
+            "name": "note_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Operator identity the BFF forwards.",
+            "in": "header",
+            "name": "X-Actor-Username",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Success: the notes after the change."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Not an administrator."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "No such run or note."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "The notes are being changed."
+          },
+          "421": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "This backend does not hold the runs' files: ask the backend that submits runs."
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "This backend reaches host files through a gateway."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Elasticsearch or the file read failed."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "Remove a note; it stays stored with who removed it (APIARY#4666).",
+        "tags": [
+          "reports"
+        ]
+      },
+      "put": {
+        "operationId": "put_api_v1_workbench_runs__id__viewer__analyzer_id__notes__note_id_",
+        "parameters": [
+          {
+            "description": "Workbench run id.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The sandbox child.",
+            "in": "path",
+            "name": "analyzer_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The note's id.",
+            "in": "path",
+            "name": "note_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Operator identity the BFF forwards.",
+            "in": "header",
+            "name": "X-Actor-Username",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {}
+            }
+          },
+          "description": "`{text, version}`, the version the writer read.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Success: the notes after the change."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Rejected."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Not an administrator."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "No such run or note."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Changed by someone else meanwhile."
+          },
+          "415": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Not sent as JSON."
+          },
+          "421": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "This backend does not hold the runs' files: ask the backend that submits runs."
+          },
+          "422": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The body is not `{text, version}`."
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "This backend reaches host files through a gateway."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Elasticsearch or the file read failed."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "Change a note's text; the earlier text is kept with who replaced it (APIARY#4666).",
         "tags": [
           "reports"
         ]

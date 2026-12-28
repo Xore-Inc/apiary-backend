@@ -890,6 +890,11 @@ async fn enforce_keeps_the_admin_only_reads_from_a_viewer() {
         let (status, body) = call(app.clone(), "GET", uri, &[bff]).await;
         assert!(let_in(status), "machine read refused {uri}: {status} {body}");
     }
+    // The handler also wants an actor, so no machine read to compare (APIARY#4666).
+    let notes = "/api/v1/workbench/runs/run-1/viewer/windows-sandbox/notes";
+    let viewer = signer.mint("viewer", "GET", notes, now());
+    let (status, body) = call(app.clone(), "GET", notes, &[bff, ("x-actor-assertion", &viewer)]).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "viewer read {notes}: {body}");
     for uri in ["/api/v1/events", "/api/v1/gpu-queue/page", "/api/v1/store/ml-anomalies", "/api/v1/overview/kpis", "/api/v1/store/agent-campaigns/doc-1", "/api/v1/canarytokens/types", "/api/v1/canarytokens/page"] {
         let viewer = signer.mint("viewer", "GET", uri, now());
         let (status, body) = call(app.clone(), "GET", uri, &[bff, ("x-actor-assertion", &viewer)]).await;

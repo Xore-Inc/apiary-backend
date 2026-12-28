@@ -186,6 +186,14 @@ pub struct WorkbenchRun {
     pub archived_at: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub archived_by: String,
+    /// APIARY#4697/#4708: one record per attempt since this was kept. A run
+    /// from before has none, and nothing is made up for it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempt_log: Vec<crate::run_attempts::Attempt>,
+    /// An ended attempt still waits for its host's clean-up receipt, so the
+    /// sweep looks at this run again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cleanup_pending: bool,
 }
 
 /// Archives or restores `run` for `actor` (apiary-dashboard#607). False when
@@ -439,6 +447,11 @@ pub fn url_classification() -> crate::payload_kind::PayloadClassification {
 }
 
 const URL_NOT_FILE: &str = "a URL is not a file; this analyzer reads a sample's bytes";
+
+/// The name of a registered analyzer.
+pub fn analyzer_name(id: &str) -> Option<String> {
+    registry_base(&url_classification()).into_iter().find(|analyzer| analyzer.id == id).map(|analyzer| analyzer.display_name)
+}
 
 fn registry_base(
     classification: &crate::payload_kind::PayloadClassification,

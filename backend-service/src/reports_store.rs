@@ -822,6 +822,7 @@ pub async fn add_generated(
     mut meta: GeneratedReportMeta,
     pdf: Vec<u8>,
     occurrence: Option<&str>,
+    evidence: Option<String>,
 ) -> anyhow::Result<GeneratedReportMeta> {
     if pdf.is_empty() {
         anyhow::bail!("refusing to record an empty report PDF");
@@ -832,7 +833,10 @@ pub async fn add_generated(
     if meta.origin.is_empty() {
         meta.origin = "manual".into();
     }
-    let doc = generated_document(&meta, pdf, GENERATED_MAX_BYTES)?;
+    let mut doc = generated_document(&meta, pdf, GENERATED_MAX_BYTES)?;
+    if let Some(evidence) = evidence {
+        doc["evidence_json"] = serde_json::Value::String(evidence);
+    }
     if let Some(id) = occurrence {
         match state.es.index_doc_create(GENERATED_INDEX, id, doc).await {
             Ok(()) => {}
@@ -874,7 +878,7 @@ pub async fn list_generated(state: &AppState) -> anyhow::Result<Vec<GeneratedRep
         .es
         .search_index(
             &[GENERATED_INDEX],
-            json!({"size": 10000, "_source": {"excludes": ["pdf_base64"]}, "sort": [{"created_at": {"order": "asc", "unmapped_type": "date"}}]}),
+            json!({"size": 10000, "_source": {"excludes": ["pdf_base64", "evidence_json"]}, "sort": [{"created_at": {"order": "asc", "unmapped_type": "date"}}]}),
         )
         .await?;
     Ok(result["hits"]["hits"]

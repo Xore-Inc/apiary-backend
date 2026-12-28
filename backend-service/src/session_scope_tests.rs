@@ -174,3 +174,50 @@ fn the_rule_matches_of_a_session_are_those_of_its_flows_and_time() {
     assert!(crate::test_store::matches(&hit("2026-12-20T10:00:10.000Z"), &scope.detections_clause()));
     assert!(!crate::test_store::matches(&hit("2026-12-20T11:10:00.000Z"), &scope.detections_clause()));
 }
+
+/// APIARY#4664: a download that ends after the attacker left is reported late.
+/// It is the session's event, with its own time, and nothing more.
+#[tokio::test]
+async fn a_late_result_moves_neither_the_end_nor_the_window_of_a_session() {
+    let mut late = cowrie("late", "aaaa00000001", FLOW, "2026-12-20T10:05:00.000Z");
+    late.2["honeypot"]["late"] = json!(true);
+    let docs = vec![
+        cowrie("a1", "aaaa00000001", FLOW, "2026-12-20T10:00:00.000Z"),
+        cowrie("a2", "aaaa00000001", FLOW, "2026-12-20T10:00:30.000Z"),
+        wire("suricata-v2-2026.12.20", "in-margin", FLOW, "2026-12-20T10:01:00.000Z"),
+        wire("zeek-v1-2026.12.20", "after", FLOW, "2026-12-20T10:04:30.000Z"),
+        late,
+    ];
+    let state = state(docs).await;
+    let scope = resolve(&state, "aaaa00000001").await.unwrap();
+    assert_eq!(events(&state, &scope).await, ["a1", "a2", "in-margin", "late"]);
+    let (status, page) = get(&state, "/api/v1/sessions/aaaa00000001").await;
+    assert_eq!(status, 200, "{page}");
+    // The page ends with its last record that is not late, here the network's.
+    assert!(page["last"].as_str().unwrap().contains("10:01:00"), "{page}");
+    assert!(page["events"].to_string().contains("10:05:00"), "the late result keeps its own time: {page}");
+    // The rule match of the late event is still the session's, one the network
+    // raised at that time is not.
+    let found = |sensor: &str| json!({"_id": "d", "_source": {"@timestamp": "2026-12-20T10:05:00.000Z", "event": {"sensor": sensor}, "session": {"id": FLOW}}});
+    assert!(crate::test_store::matches(&found("cowrie"), &scope.detections_clause()));
+    assert!(!crate::test_store::matches(&found("suricata"), &scope.detections_clause()));
+}
+
+#[tokio::test]
+async fn a_session_of_late_events_alone_ends_with_the_last_of_them() {
+    let docs: Vec<Doc> = ["2026-12-20T10:00:00.000Z", "2026-12-20T10:05:00.000Z"]
+        .iter()
+        .enumerate()
+        .map(|(index, at)| {
+            let mut late = cowrie(["l1", "l2"][index], "aaaa00000001", FLOW, at);
+            late.2["honeypot"]["late"] = json!(true);
+            late
+        })
+        .collect();
+    let state = state(docs).await;
+    let scope = resolve(&state, "aaaa00000001").await.unwrap();
+    assert_eq!(scope.span.as_ref().map(|(_, last)| last.contains("10:05:00")), Some(true), "{scope:?}");
+    let (status, page) = get(&state, "/api/v1/sessions/aaaa00000001").await;
+    assert_eq!(status, 200, "{page}");
+    assert!(page["last"].as_str().unwrap().contains("10:05:00"), "{page}");
+}
