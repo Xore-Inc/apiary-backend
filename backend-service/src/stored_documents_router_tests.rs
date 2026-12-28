@@ -82,7 +82,8 @@ fn planted() -> Vec<Value> {
     login["_source"]["user"] = json!({"name": "marigold", "password": "hush-a"});
     let request = json!({
         "eventid": "http.request", "method": "POST", "path": "/marigold", "username": "marigold", "password": "hush-b",
-        "headers": {"Authorization": "Basic hush-c", "Cookie": "sid=hush-d", "Accept": "marigold"},
+        "headers": {"Authorization": "Basic hush-c", "Cookie": "sid=hush-d", "Accept": "marigold", "X-Api-Key": "hush-o"},
+        "content": "hush-p",
         "body": "user=marigold&password=hush-e&next=%2F", "query": "token=hush-f", "form": {"session_id": "hush-g", "comment": "marigold"},
         "canonical_shasum": "a".repeat(64), "shasum": "a".repeat(64), "canonical_pass": "hush-n",
     });
@@ -617,9 +618,10 @@ async fn a_raw_document_says_where_something_is_hidden() {
         let (request, login) = read("viewer").await;
         let record = &request["honeypot"];
         assert_eq!(record["body"], "user=marigold&password=[redacted]&next=%2F", "{address}");
-        for hidden in ["/password", "/headers/Authorization", "/headers/Cookie", "/form/session_id"] {
+        for hidden in ["/password", "/headers/Authorization", "/headers/Cookie", "/headers/X-Api-Key", "/form/session_id"] {
             assert_eq!(record.pointer(hidden), Some(&json!("[redacted]")), "{address} {hidden}: {record}");
         }
+        assert_eq!(record["content"], "[message of 6 bytes, administrators only]", "{address}");
         assert_eq!((&record["username"], &record["path"], &record["headers"]["Accept"]), (&json!("marigold"), &json!("/marigold"), &json!("marigold")));
         assert_eq!((&login["honeypot"]["password"], &login["user"]["password"]), (&json!("[redacted]"), &json!("[redacted]")), "{address}");
         assert_eq!(login["honeypot"]["message"], "login attempt [marigold/[redacted]] failed");
