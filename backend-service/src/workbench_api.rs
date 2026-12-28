@@ -92,6 +92,8 @@ pub struct AnalyzersQuery {
 pub struct PlacementQuery {
     route: String,
     #[serde(default)]
+    guest_image: String,
+    #[serde(default)]
     start_location: String,
     #[serde(default)]
     start_subfolder: String,
@@ -105,6 +107,7 @@ pub struct PlacementQuery {
     summary = "Where a file run would put the sample and start it (APIARY#4673).",
     params(
         ("route" = inline(String), Query, description = "The analyzer: the Linux or the Windows sandbox."),
+        ("guest_image" = inline(Option<String>), Query, description = "Guest image id; blank is the route's default."),
         ("start_location" = inline(Option<String>), Query, description = "Start location id; blank is the route's default."),
         ("start_subfolder" = inline(Option<String>), Query, description = "Folder below the start location, as typed."),
         ("working_directory" = inline(Option<String>), Query, description = "Working directory id; blank is the folder the sample lies in."),
@@ -117,7 +120,7 @@ pub struct PlacementQuery {
 )]
 pub async fn placement(Query(query): Query<PlacementQuery>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let (sample_folder, working_directory) =
-        crate::run_options::placement(&query.route, &query.start_location, &query.start_subfolder, &query.working_directory)
+        crate::run_options::placement(&query.route, &query.guest_image, &query.start_location, &query.start_subfolder, &query.working_directory)
             .map_err(|message| error(StatusCode::BAD_REQUEST, message))?;
     Ok(Json(json!({"sample_folder": sample_folder, "working_directory": working_directory})))
 }

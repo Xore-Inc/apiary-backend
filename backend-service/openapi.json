@@ -18546,6 +18546,15 @@
             }
           },
           {
+            "description": "Guest image id; blank is the route's default.",
+            "in": "query",
+            "name": "guest_image",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "description": "Start location id; blank is the route's default.",
             "in": "query",
             "name": "start_location",
