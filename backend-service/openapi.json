@@ -13058,6 +13058,55 @@
         ]
       }
     },
+    "/api/v1/port-demand": {
+      "get": {
+        "operationId": "get_api_v1_port_demand",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Success."
+          },
+          "401": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          },
+          "502": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Elasticsearch (or a sibling it proxies) refused or failed the query."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "Ports asked for while nothing answers, ranked over the last 14 days (administrators).",
+        "tags": [
+          "other"
+        ]
+      }
+    },
     "/api/v1/preferences": {
       "get": {
         "operationId": "get_api_v1_preferences",
@@ -15225,6 +15274,24 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "One captured URL, matched exactly against the downloaded URL lists.",
+            "in": "query",
+            "name": "url",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Comma-separated AS numbers (digits only), at most 100.",
+            "in": "query",
+            "name": "asns",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -15234,7 +15301,7 @@
                 "schema": {}
               }
             },
-            "description": "{checked_at, rows: {<indicator>: {level (malicious|suspicious|benign|unknown), flagged, outdated, not_looked_up: [lookup service], sources: [{source, kind (feed|lookup), verdict, score, summary, version, looked_up_at, state (found|no_result|outdated), expires_at, reference, malware, tags, pulses: [{id, name, url}], ports, cves, details}]}}}. An indicator no feed lists and no service was asked about has no sources; it is absent when no lookup service handles it (a private address, or the source list unreadable)."
+            "description": "{checked_at, rows: {<indicator>: {level (malicious|suspicious|benign|unknown), flagged, sources: [{source, kind (feed|lookup), verdict, score, summary, version, looked_up_at, reference, malware, tags, pulses: [{id, name, url}], ports, cves, details}]}}}. An indicator no source knows is absent."
           },
           "400": {
             "content": {
@@ -15244,7 +15311,7 @@
                 }
               }
             },
-            "description": "A value is not an address, hash or domain, or a list is too long."
+            "description": "A value is not an address, hash, domain or AS number, or a list or the URL is too long."
           },
           "401": {
             "content": {
@@ -15266,7 +15333,7 @@
             "serviceToken": []
           }
         ],
-        "summary": "Reputation of IP addresses, payload SHA-256 hashes and domains: every upstream feed and lookup service that knows them (#4339).",
+        "summary": "Reputation of IP addresses, payload SHA-256 hashes, domains, captured URLs and networks: every upstream feed and lookup service that knows them (#4339).",
         "tags": [
           "other"
         ]
@@ -21558,6 +21625,112 @@
           }
         ],
         "summary": "What one sandbox analyzer of a run recorded, for the run view (#4182): its output excerpts (standard output by section, logcat included; standard error; the runner's log), the files it created or changed with their content previews, and the files it exported with their download links.",
+        "tags": [
+          "reports"
+        ]
+      }
+    },
+    "/api/v1/workbench/runs/{id}/related": {
+      "get": {
+        "operationId": "get_api_v1_workbench_runs__id__related",
+        "parameters": [
+          {
+            "description": "Workbench run id.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "1-based page; 20 samples each.",
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The IANA time zone the browser reports, used when the caller's time-zone preference is `browser`.",
+            "in": "query",
+            "name": "tz",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Operator identity the BFF forwards.",
+            "in": "header",
+            "name": "X-Actor-Username",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Success: `{run_id, sha256, ranking, basis, notice, recorded: [{kind, label, count, recorded, text}], compared: {samples, runs, text}, not_counted: [{kind, label, value, samples, text}], not_counted_total, pager: {page, pages, total, size}, empty_text, rows: [{id, sha256, name, run_id, href, started, runs, runs_text, reason, shared_text, evidence: [{id, kind, label, value, here, there, run_id}], evidence_total, evidence_note, differs: [{kind, label, only_here, only_there, text}], not_recorded, setup: {comparable, here, there, text}}]}`. One row per sample. Only runs the caller may open are compared and counted."
+          },
+          "400": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Rejected: the query string is not acceptable."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "No such run in the caller's scope."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Elasticsearch refused or failed a read."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "The runs of other samples that share exact evidence with this run, each with its reasons (APIARY#4704).",
         "tags": [
           "reports"
         ]

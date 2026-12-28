@@ -47,6 +47,7 @@ pub mod caller_limits;
 pub mod audit;
 pub mod canary_lifecycle;
 pub mod canary_values;
+pub mod capture_health;
 pub mod canarytokens;
 pub mod charts;
 pub mod config;
@@ -129,6 +130,7 @@ pub mod run_report_llm;
 pub mod run_presets;
 pub mod run_purge;
 pub mod run_records;
+pub mod run_related;
 pub mod run_exports;
 pub mod run_family_hints;
 pub mod run_zip;
@@ -163,6 +165,7 @@ pub mod reports_store;
 pub mod reporter_stats;
 pub mod result_envelope;
 pub mod page_rollup;
+pub mod port_demand;
 #[cfg(test)]
 mod page_rollup_tests;
 #[cfg(test)]
@@ -1174,6 +1177,7 @@ pub fn api_router() -> ContractRouter {
         .routes(utoipa_axum::routes!(investigate::cidr))
         .routes(utoipa_axum::routes!(investigate::cluster))
         .routes(utoipa_axum::routes!(health::source_health))
+        .routes(utoipa_axum::routes!(port_demand::port_demand))
         // apiary-dashboard#578: the shell's one read per page.
         .merge(
             ContractRouter::default()
@@ -1462,6 +1466,8 @@ pub fn api_router() -> ContractRouter {
         .routes(utoipa_axum::routes!(run_groups::cancel))
         // #4182: what a sandbox analyzer of a run recorded, for the run view.
         .routes(utoipa_axum::routes!(run_records::records))
+        // APIARY#4704: other samples' runs that share exact evidence.
+        .routes(utoipa_axum::routes!(run_related::related))
         .routes(utoipa_axum::routes!(run_tags::list, run_tags::create))
         .routes(utoipa_axum::routes!(run_tags::delete))
         .routes(utoipa_axum::routes!(run_notes::list, run_notes::create))

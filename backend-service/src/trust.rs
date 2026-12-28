@@ -847,6 +847,8 @@ const ADMIN_READ_ROUTES: &[&str] = &[
     "/api/v1/workbench/runs/{id}/records/{analyzer_id}",
     // Two runs of one sample side by side (APIARY#4674).
     "/api/v1/workbench/comparisons/{id}",
+    // What a run shares with other samples' runs: files, mutexes, URLs (APIARY#4704).
+    "/api/v1/workbench/runs/{id}/related",
     // Which runs produced a file and what they produced, with paths in the
     // guest (APIARY#4663).
     "/api/v1/payloads/{hash}/derivations",
@@ -895,6 +897,8 @@ const ADMIN_READ_ROUTES: &[&str] = &[
     "/api/v1/canarytokens/self-tests",
     // One token with its places, retirement and firings (APIARY#4474, #4475).
     "/api/v1/canarytokens/{id}",
+    // Which unanswered ports are in demand (APIARY#4661).
+    "/api/v1/port-demand",
 ];
 
 /// Stores behind `/api/v1/store/{name}` (and `/{name}/{id}`) only an
