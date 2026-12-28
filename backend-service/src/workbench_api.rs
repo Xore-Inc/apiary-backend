@@ -310,7 +310,10 @@ pub async fn get_run(
         }
     }
     match workbench_orchestrator::get_run(&state, &id, &actor).await {
-        Ok(run) => Ok(Json(json!({"run": run}))),
+        Ok(run) => {
+            crate::run_groups::run_seen(&run);
+            Ok(Json(json!({"run": run})))
+        }
         Err(UpdateRunError::NotFound) => {
             Err(error(StatusCode::NOT_FOUND, "workbench record not found"))
         }
@@ -571,7 +574,10 @@ pub async fn child_action(
     let actor = require_actor(&headers)?;
     match workbench_orchestrator::child_action(&state, &run_id, &analyzer_id, &action, &actor).await
     {
-        Ok(run) => Ok(Json(json!({"run": run}))),
+        Ok(run) => {
+            crate::run_groups::run_seen(&run);
+            Ok(Json(json!({"run": run})))
+        }
         Err(UpdateRunError::NotFound) => {
             Err(error(StatusCode::NOT_FOUND, "workbench record not found"))
         }

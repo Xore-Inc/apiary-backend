@@ -242,7 +242,7 @@ pub const ELEMENT_EVENT_APPENDIX: &str = "event_appendix";
 pub const ELEMENT_PARAMETERS: &str = "parameters";
 
 /// One ranked key/count row (mirrors dashboard/pages_data.go's `kv`).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct Kv {
     pub key: String,
     pub count: i64,
@@ -257,7 +257,7 @@ pub struct Kv {
 /// in this crate). `Count` there is how often a check saw the alert, which
 /// says nothing about the attack, so the events are shown instead (#5328).
 /// Only the fields `operational_alerts()` actually renders are kept here.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct AlertRecord {
     pub message: String,
     /// The events behind the alert, where there is something to count: those
@@ -279,7 +279,7 @@ impl AlertRecord {
 /// report-specific shape rather than this crate's ECS-oriented EventRow
 /// (src/events.rs) — the appendix wants alert/detail/command/path as
 /// distinct fallback fields, which EventRow doesn't carry.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct ReportEventRow {
     pub time: String,
     pub sensor: String,
@@ -291,7 +291,7 @@ pub struct ReportEventRow {
     pub path: String,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct ReportSummary {
     pub events: i64,
     pub alerts: i64,
@@ -310,7 +310,7 @@ pub struct ReportSummary {
     pub risk_level: String,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct ReportData {
     pub generated: chrono::DateTime<chrono::Utc>,
     pub title: String,
@@ -1170,7 +1170,7 @@ fn limit_strings(values: &[String], limit: usize) -> Vec<String> {
 
 /// Keeps the designer's ordering but anchors the cover at the start and the
 /// parameters section at the end when selected.
-fn normalize_report_elements(elements: &[String]) -> Vec<String> {
+pub(crate) fn normalize_report_elements(elements: &[String]) -> Vec<String> {
     let mut body = Vec::new();
     let (mut has_cover, mut has_parameters) = (false, false);
     for element in elements {

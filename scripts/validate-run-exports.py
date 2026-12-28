@@ -6,7 +6,10 @@ Every ``*.stix-2.1.json`` under the given directory must pass the OASIS STIX
 listed in ``ACCEPTED_STIX_WARNINGS``. Every ``*.misp-event.json`` must validate
 against the strict MISP event schema PyMISP ships (``data/schema.json``), use
 only type/category pairs MISP's ``describeTypes.json`` allows, and load into
-PyMISP. The
+PyMISP. Every
+``*.attack-layer.json`` (APIARY#4711) must be an ATT&CK Navigator layer of
+format 4.5 for the release in ``attack-ids.json``, naming only techniques that
+release lists, with no tactic guessed and no link. The
 directory holds the golden exports the backend's ``run_exports`` test keeps
 equal to what the code renders, so a change to the code that breaks a
 standard fails here.
@@ -33,6 +36,9 @@ from stix2validator import ValidationOptions, validate_file
 ACCEPTED_STIX_WARNINGS = ("{103}", "{302}")
 
 MISP_DATA = Path(pymisp.__file__).parent / "data"
+ATTACK_IDS = (
+    Path(__file__).resolve().parent.parent / "backend-service/src/run_exports/attack-ids.json"
+)
 
 
 def check_stix(path: Path) -> list[str]:
@@ -75,6 +81,32 @@ def check_misp(path: Path) -> list[str]:
     return problems
 
 
+def check_layer(path: Path) -> list[str]:
+    release = json.loads(ATTACK_IDS.read_text(encoding="utf-8"))
+    layer = json.loads(path.read_text(encoding="utf-8"))
+    versions = layer.get("versions", {})
+    problems = []
+    if not layer.get("name"):
+        problems.append("no name")
+    if layer.get("domain") != "enterprise-attack":
+        problems.append(f"domain is {layer.get('domain')!r}")
+    if versions.get("layer") != "4.5" or not versions.get("navigator"):
+        problems.append(f"versions are {versions}")
+    if versions.get("attack") != release["version"].split(".")[0]:
+        problems.append(f"ATT&CK {versions.get('attack')!r} is not the release's")
+    if "customDataURL" in layer or "links" in layer:
+        problems.append("the layer links elsewhere")
+    seen = set()
+    for technique in layer.get("techniques", []):
+        identifier = technique.get("techniqueID")
+        if identifier not in release["current"] or identifier in seen:
+            problems.append(f"{identifier!r} is twice there or not in the release")
+        seen.add(identifier)
+        if "tactic" in technique or "links" in technique:
+            problems.append(f"{identifier} names a tactic or a link")
+    return problems
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print(__doc__.strip().splitlines()[-1], file=sys.stderr)
@@ -82,6 +114,7 @@ def main() -> int:
     root = Path(sys.argv[1])
     checks = [(p, check_stix) for p in sorted(root.glob("*.stix-2.1.json"))]
     checks += [(p, check_misp) for p in sorted(root.glob("*.misp-event.json"))]
+    checks += [(p, check_layer) for p in sorted(root.glob("*.attack-layer.json"))]
     if not checks:
         print(f"no exports under {root}", file=sys.stderr)
         return 1

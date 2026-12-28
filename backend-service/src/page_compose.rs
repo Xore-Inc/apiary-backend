@@ -833,7 +833,7 @@ pub async fn sensor_page(
         async {
             part(
                 "source health",
-                crate::health::source_health(State(state.clone())).await,
+                crate::health::source_health(State(state.clone()), None).await,
             )
             .await
         },
@@ -894,7 +894,7 @@ pub async fn sensor_page(
     path = "/api/v1/topology/page",
     summary = "The topology page in one read (apiary-dashboard#578).",
     responses(
-        (status = 200, description = "{shape: GET /api/v1/topology, health: GET /api/v1/source-health, services: GET /api/v1/services (its 503 body when the Docker API is unreachable), view: the page as drawn: {flow: {nodes: [{name}], links: [{source, target, value: 1}] (node indices)}, sensors: [{sensor, ingress (traefik, portbridge, tunnel-only, direct or proxy only), hostnames, ports: [{proto: tcp|udp, public, host}], rawIndex, feed: fresh|delayed|stale|silent}], stacks: [{stack, containers: [{name, state: running|restarting|exited|unknown, exitCode? (an exited container's)}]}]}}.", body = inline(serde_json::Value), content_type = "application/json"),
+        (status = 200, description = "{view: the page as drawn: {flow: {nodes: [{name}], links: [{source, target, value: 1}] (node indices)}, sensors: [{sensor, ingress (traefik, portbridge, tunnel-only, direct or proxy only), hostnames, ports: [{proto: tcp|udp, public, host}], rawIndex, feed: fresh|delayed|stale|silent}], stacks: [{stack, containers: [{name, state: running|restarting|exited|unknown, exitCode? (an exited container's)}]}]}}.", body = inline(serde_json::Value), content_type = "application/json"),
         (status = 502, description = "A part failed.", body = String, content_type = "text/plain"),
     ),
     security(("serviceToken" = [])),
@@ -905,7 +905,7 @@ pub async fn topology_page(State(state): State<AppState>) -> Answer {
         async {
             part(
                 "source health",
-                crate::health::source_health(State(state.clone())).await,
+                crate::health::source_health(State(state.clone()), None).await,
             )
             .await
         },
@@ -917,11 +917,10 @@ pub async fn topology_page(State(state): State<AppState>) -> Answer {
             .await
         },
     );
-    let (shape, health, services) = (shape?, health?, services?);
-    let view = topology_view(&shape, &health, &services);
-    Ok(Json(
-        json!({"shape": shape, "health": health, "services": services, "view": view}),
-    ))
+    // The parts stay here: the page draws the view, and the service list is
+    // the administration's.
+    let view = topology_view(&shape?, &health?, &services?);
+    Ok(Json(json!({"view": view})))
 }
 
 /// A source-health sensor state as the page names it.

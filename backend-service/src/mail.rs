@@ -19,7 +19,7 @@
 use axum::{
     extract::{Path, State},
     http::StatusCode,
-    Json,
+    Extension, Json,
 };
 use base64::Engine;
 use mail_parser::{AddressList, Mailbox, MessageParser};
@@ -27,6 +27,7 @@ use serde::Serialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
+use crate::trust::{Role, VerifiedActor};
 use crate::AppState;
 
 #[derive(Serialize)]
@@ -56,10 +57,14 @@ pub struct Mail {
     pub message_id: String,
     pub body_text: String,
     pub attachments: Vec<MailAttachment>,
+    /// Every attachment occurrence against the payload inventory, attached
+    /// messages included (APIARY#4716). For a verified administrator.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inventory: Option<crate::mail_inventory::Occurrences>,
     pub eml_base64: String,
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -146,6 +151,7 @@ fn parse_eml(raw: &[u8]) -> Option<ParsedMail> {
 )]
 pub async fn get(
     State(state): State<AppState>,
+    verified: Option<Extension<VerifiedActor>>,
     Path(session_id): Path<String>,
 ) -> Result<Json<Mail>, (StatusCode, String)> {
     let session_id = session_id.trim().to_string();
@@ -194,6 +200,13 @@ pub async fn get(
 
     let parsed = parse_eml(&raw).ok_or((StatusCode::BAD_GATEWAY, "unparseable mail body".to_string()))?;
 
+    let inventory = match verified {
+        Some(Extension(reader)) if reader.role == Role::Admin && !crate::credential_view::accounts_only() => {
+            Some(crate::mail_inventory::join(&state, &raw, event_hit["_source"]["honeypot"]["truncated"] == true).await)
+        }
+        _ => None,
+    };
+
     Ok(Json(Mail {
         session_id,
         body_path,
@@ -206,6 +219,7 @@ pub async fn get(
         message_id: parsed.message_id,
         body_text: parsed.body_text,
         attachments: parsed.attachments,
+        inventory,
         eml_base64: encoded,
     }))
 }

@@ -461,13 +461,13 @@ pub async fn report_data_for(
         "aggs": {
             "sensors": {"terms": {"field": "event.sensor", "size": 10, "order": [{"_count": "desc"}, {"_key": "asc"}]}},
             "unique_sources": {"cardinality": {"field": "source.ip"}},
-            "top_sources": {"terms": {"field": "source.ip", "size": 12, "order": [{"_count": "desc"}, {"_key": "asc"}]}},
+            "top_sources": crate::es::of_visitors(json!({"terms": {"field": "source.ip", "size": 12, "order": [{"_count": "desc"}, {"_key": "asc"}]}})),
             "top_signatures": {"terms": {"field": "suricata.eve.alert.signature.keyword", "size": 12, "order": [{"_count": "desc"}, {"_key": "asc"}]}},
-            "top_asns": {
+            "top_asns": crate::es::of_visitors(json!({
                 "terms": {"field": "source.as.asn", "size": 10, "order": [{"_count": "desc"}]},
                 "aggs": {"org": {"terms": {"field": "source.as.organization_name", "size": 1}}}
-            },
-            "top_countries": {"terms": {"field": "source.geo.country_iso_code", "size": 10, "order": [{"_count": "desc"}, {"_key": "asc"}]}},
+            })),
+            "top_countries": crate::es::of_visitors(json!({"terms": {"field": "source.geo.country_iso_code", "size": 10, "order": [{"_count": "desc"}, {"_key": "asc"}]}})),
             "top_ports": {"terms": {"field": "destination.port", "size": 10, "order": [{"_count": "desc"}]}},
             "alerts": {"filter": {"exists": {"field": "suricata.eve.alert.signature"}}},
             "high_severity": {"filter": {"bool": {"filter": [
@@ -492,7 +492,7 @@ pub async fn report_data_for(
 
     let aggs = &agg_result["aggregations"];
     let kv_rows = |agg: &str, size: usize| -> Vec<Kv> {
-        aggs[agg]["buckets"]
+        crate::es::visitors(&aggs[agg])["buckets"]
             .as_array()
             .into_iter()
             .flatten()
@@ -505,7 +505,7 @@ pub async fn report_data_for(
             })
             .collect()
     };
-    let top_asns = aggs["top_asns"]["buckets"]
+    let top_asns = crate::es::visitors(&aggs["top_asns"])["buckets"]
         .as_array()
         .into_iter()
         .flatten()

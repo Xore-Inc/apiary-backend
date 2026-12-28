@@ -22,6 +22,7 @@ use crate::run_viewer::{list, text};
 
 /// The smaller bundle for an internal handoff (APIARY#4700).
 pub mod handoff;
+pub mod navigator;
 
 /// Names the code that rendered an export; part of every id it mints.
 pub const GENERATOR: &str = "apiary-backend run-exports 1";
@@ -53,6 +54,14 @@ pub fn build(kind: &str, id: &str, record: &Value) -> Vec<ExportFile> {
     crate::exports::mask_own_in(&mut record);
     let record = &record;
     render(&if kind == "cape" { cape_facts(id, record) } else { sandbox_facts(id, record) })
+}
+
+/// What a run's single downloads and its archive carry: [`build`]'s files and
+/// the Navigator layer. The reduced handoff renders without the layer.
+pub fn downloads(kind: &str, id: &str, record: &Value) -> Vec<ExportFile> {
+    let mut files = build(kind, id, record);
+    files.push(navigator::file(kind, id, record));
+    files
 }
 
 /// The files of a set of facts.
@@ -798,7 +807,7 @@ mod tests {
         let mut stale = Vec::new();
         for (kind, id) in [("sandbox", "windows-20261213T010000Z-0123456789ab"), ("cape", "ab6c0e2b8f4ad1e1c3b4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f7081920")] {
             let record: Value = serde_json::from_str(&std::fs::read_to_string(dir.join(format!("{kind}.record.json"))).expect("fixture record")).expect("fixture JSON");
-            for file in build(kind, id, &record) {
+            for file in downloads(kind, id, &record) {
                 let name = format!("{kind}.{}", file.path.trim_start_matches("report/"));
                 let path = dir.join(&name);
                 if update {

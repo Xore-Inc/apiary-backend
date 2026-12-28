@@ -495,7 +495,7 @@ mod tests {
         assert_eq!(body["query"]["bool"]["filter"], json!([{"range":{"@timestamp":{"gte":"now-10d"}}}]));
         assert_eq!(body["query"]["bool"]["must_not"], json!([crate::es::internal_probe_exclusion()]));
         let population = &body["aggs"]["source_events"];
-        assert_eq!(population["filter"], json!({"exists":{"field":"source.ip"}}));
+        assert_eq!(population["filter"], json!({"bool":{"filter":[{"exists":{"field":"source.ip"}}],"must_not":[crate::es::own_sources()]}}));
         assert_eq!(population["aggs"]["countries"]["terms"]["field"], "source.geo.country_iso_code");
         assert_eq!(population["aggs"]["countries"]["terms"]["missing"], "-");
         assert_eq!(population, &aggregates::sources_body(1000)["aggs"]["source_events"]);

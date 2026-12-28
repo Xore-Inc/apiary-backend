@@ -276,6 +276,14 @@ const EXPOSURE: &[SensorExposure] = &[
         hostnames: &[],
     },
     SensorExposure {
+        sensor: "camera",
+        stack: "sensor-camera",
+        containers: &["camera"],
+        ingress: &[PORTBRIDGE],
+        ports: &[tcpx(554, 19554), tcpx(8899, 19899)],
+        hostnames: &[],
+    },
+    SensorExposure {
         sensor: "coap",
         stack: "sensor-coap",
         containers: &["coap"],
@@ -424,6 +432,7 @@ const SENSOR_RAW_INDEX: &[(&str, &str)] = &[
     ("dicompot", "honeypot-v2-*"),
     ("dns-honeypot", "honeypot-v2-*"),
     ("ipp-printer", "honeypot-v2-*"),
+    ("camera", "honeypot-v2-*"),
     ("coap", "honeypot-v2-*"),
     ("citrix-honeypot", "honeypot-v2-*"),
     ("cisco-asa-honeypot", "honeypot-v2-*"),

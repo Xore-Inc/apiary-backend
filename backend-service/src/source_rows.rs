@@ -276,6 +276,12 @@ pub(crate) async fn refresh_within(state: &AppState, cutoff: DateTime<Utc>, limi
     let mut changed: Vec<String> =
         edges.iter().filter(|(ip, now)| before.get(*ip) != Some(&Some(**now))).map(|(ip, _)| ip.clone()).collect();
     changed.sort_unstable();
+    // Under more change than one cycle counts, a fixed start would leave the same
+    // addresses out every time: each cycle begins at another one.
+    if !changed.is_empty() {
+        let start = cutoff.timestamp_millis().rem_euclid(changed.len() as i64);
+        changed.rotate_left(start as usize);
+    }
     let gone: Vec<&str> = before.keys().filter(|ip| !edges.contains_key(*ip)).map(String::as_str).collect();
 
     let counting = Instant::now();

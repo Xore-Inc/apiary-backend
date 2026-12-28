@@ -13,7 +13,8 @@
 //! - `report/run.json`: the run's record as stored (the sandbox export, or
 //!   CAPE's whole report);
 //! - `report/report.txt`, `report/summary.json`, `report/iocs.json`,
-//!   `report/iocs.csv`, `report/stix-2.1.json` and `report/misp-event.json`:
+//!   `report/iocs.csv`, `report/stix-2.1.json`, `report/misp-event.json` and
+//!   `report/attack-layer.json` (an ATT&CK Navigator layer):
 //!   the text report, JSON summary, IOC list, STIX 2.1 bundle and MISP event
 //!   (`run_exports`), rendered from the record;
 //! - `report/summary.md` and `sigma/*.yml`: the local-LLM summary and the
@@ -382,7 +383,7 @@ fn url_run(record: &Value) -> bool {
     params(
         ("kind" = inline(String), Path, description = "sandbox (a sandbox job id) or cape (a CAPE SHA-256)."),
         ("id" = inline(String), Path, description = "The run's key."),
-        ("name" = inline(String), Path, description = "report.txt, summary.json, iocs.json, iocs.csv, stix-2.1.json or misp-event.json."),
+        ("name" = inline(String), Path, description = "report.txt, summary.json, iocs.json, iocs.csv, stix-2.1.json, misp-event.json or attack-layer.json."),
     ),
     responses(
         (status = 200, description = "The export.", body = Vec<u8>, content_type = "application/octet-stream"),
@@ -424,7 +425,7 @@ pub(crate) async fn read_record(
 
 /// The named export of a record, as an attachment.
 fn export_response(kind: &str, id: &str, name: &str, record: &Value) -> Response {
-    let Some(file) = crate::run_exports::build(kind, id, record)
+    let Some(file) = crate::run_exports::downloads(kind, id, record)
         .into_iter()
         .find(|file| file.path.strip_prefix("report/") == Some(name))
     else {
@@ -470,7 +471,7 @@ fn mask_reports(parts: &mut [Part]) {
 #[utoipa::path(
     get,
     path = "/api/v1/run-reports/{kind}/{id}/zip",
-    summary = "All of a run's data as one zip, built here (APIARY#4560): its record, its text report, JSON summary, IOC list (JSON and CSV), STIX 2.1 bundle and MISP event, the local-LLM output, every exported capture and the sample, with a manifest of sizes and SHA-256s. Malicious content is AES-256 encrypted with the password `infected`. Administrators only.",
+    summary = "All of a run's data as one zip, built here (APIARY#4560): its record, its text report, JSON summary, IOC list (JSON and CSV), STIX 2.1 bundle, MISP event and ATT&CK Navigator layer, the local-LLM output, every exported capture and the sample, with a manifest of sizes and SHA-256s. Malicious content is AES-256 encrypted with the password `infected`. Administrators only.",
     params(
         ("kind" = inline(String), Path, description = "sandbox (a sandbox job id) or cape (a CAPE SHA-256)."),
         ("id" = inline(String), Path, description = "The run's key."),
@@ -517,7 +518,7 @@ pub async fn zip(State(state): State<AppState>, Path((kind, id)): Path<(String, 
     });
 
     // The reports and exports, rendered from the record (APIARY#4560).
-    parts.extend(crate::run_exports::build(&kind, &id, &record).into_iter().map(|file| Part {
+    parts.extend(crate::run_exports::downloads(&kind, &id, &record).into_iter().map(|file| Part {
         path: file.path.into(),
         source: Source::Bytes(file.bytes),
         encrypted: false,
@@ -734,7 +735,7 @@ mod tests {
     #[tokio::test]
     async fn an_export_is_the_archives_own_file() {
         let record = json!({"sandbox": {"risk_score": 0, "iocs": {"dns_domains": ["example.org"]}}});
-        for file in crate::run_exports::build("sandbox", "linux-1", &record) {
+        for file in crate::run_exports::downloads("sandbox", "linux-1", &record) {
             let name = file.path.trim_start_matches("report/");
             let response = export_response("sandbox", "linux-1", name, &record);
             assert_eq!(response.status(), StatusCode::OK, "{name}");

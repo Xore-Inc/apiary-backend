@@ -170,6 +170,10 @@ pub struct WorkbenchRun {
     /// Never in an answer: `run_tags` serves the live ones.
     #[serde(default, skip_serializing)]
     pub tag_log: Vec<crate::run_tags::RunTag>,
+    /// APIARY#4705: what the run's followers are not told of yet; absent once
+    /// they are. Never in an answer (`run_subscriptions`).
+    #[serde(default, skip_serializing)]
+    pub updates_due: Option<crate::run_subscriptions::Due>,
     pub idempotency_key: String,
     pub state: String,
     pub created_at: String,
@@ -186,6 +190,9 @@ pub struct WorkbenchRun {
     pub archived_at: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub archived_by: String,
+    /// APIARY#4674: the comparison this run is one side of (run_groups.rs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comparison: Option<RunComparison>,
     /// APIARY#4697/#4708: one record per attempt since this was kept. A run
     /// from before has none, and nothing is made up for it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -194,6 +201,51 @@ pub struct WorkbenchRun {
     /// sweep looks at this run again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cleanup_pending: bool,
+}
+
+/// A run's place in a comparison (APIARY#4674). While `stage` is `waiting`
+/// nothing of the run has been handed to an analyzer; it already counts toward
+/// its owner's limits.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct RunComparison {
+    pub id: String,
+    /// "a" or "b".
+    pub member: String,
+    pub label: String,
+    /// The run that has to end before this one starts; empty for the first.
+    pub after: String,
+    /// `waiting`, `starting`, `started`, `cancelled` or `expired`.
+    pub stage: String,
+    /// When the stage last changed (RFC 3339).
+    pub stage_at: String,
+    /// SHA-256 of the guest image when the comparison was submitted and when
+    /// this run started; empty when the host reported none.
+    pub image_planned: String,
+    pub image_started: String,
+}
+
+impl WorkbenchRun {
+    fn comparison_stage(&self) -> &str {
+        self.comparison.as_ref().map(|c| c.stage.as_str()).unwrap_or("")
+    }
+
+    /// Whether the run waits for the other side of its comparison.
+    pub fn is_held(&self) -> bool {
+        self.comparison_stage() == "waiting"
+    }
+
+    /// Whether its requests are being written right now.
+    pub fn is_starting(&self) -> bool {
+        self.comparison_stage() == "starting"
+    }
+
+    pub fn set_comparison_stage(&mut self, stage: &str, now: &str) {
+        if let Some(comparison) = &mut self.comparison {
+            comparison.stage = stage.into();
+            comparison.stage_at = now.into();
+        }
+    }
 }
 
 /// Archives or restores `run` for `actor` (apiary-dashboard#607). False when
@@ -782,11 +834,15 @@ pub fn idempotency_key(
 pub const SUBMIT_WINDOW_SECONDS: i64 = 30;
 
 /// The run id for a submit (#4582): the identical-submit key, the window it
-/// falls in, and a salt (empty for the window's own id). Ids stay
-/// `run_` + 64 hex.
-pub fn run_id_for(idempotency: &str, window: i64, salt: &str) -> String {
-    let digest = Sha256::digest(format!("{idempotency}\x00{window}\x00{salt}").as_bytes());
-    format!("run_{}", to_hex(&digest))
+/// falls in, and for a repeat in the same window what tells it apart (nothing
+/// for the window's own id). Ids stay `run_` + 64 hex.
+pub fn run_id_for(idempotency: &str, window: i64, repeat: Option<&str>) -> String {
+    let mut digest = Sha256::new();
+    digest.update(format!("{idempotency}\x00{window}\x00"));
+    if let Some(repeat) = repeat {
+        digest.update(repeat);
+    }
+    format!("run_{}", to_hex(&digest.finalize()))
 }
 
 /// The windows an identical submit at `unix_seconds` may share a run with:
@@ -892,11 +948,14 @@ mod registry_tests {
     #[test]
     fn an_identical_submit_shares_a_run_only_within_its_window() {
         let key = "k".repeat(64);
-        let a = run_id_for(&key, 100, "");
+        let a = run_id_for(&key, 100, None);
         assert!(valid_run_id(&a));
-        assert_eq!(a, run_id_for(&key, 100, ""), "the same window is the same run");
-        assert_ne!(a, run_id_for(&key, 101, ""), "a later window is a new run");
-        assert_ne!(a, run_id_for(&key, 100, "1"), "a salted id is a new run");
+        assert_eq!(a, run_id_for(&key, 100, None), "the same window is the same run");
+        assert_ne!(a, run_id_for(&key, 101, None), "a later window is a new run");
+        assert_ne!(a, run_id_for(&key, 100, Some("1")), "a repeat is a new run");
+        // Ids that are already stored stay the same.
+        let stored = format!("run_{}", to_hex(&Sha256::digest(b"key\x0042\x00")));
+        assert_eq!(run_id_for("key", 42, None), stored);
         assert_eq!(submit_windows(SUBMIT_WINDOW_SECONDS * 7), [7, 6]);
         assert_eq!(submit_windows(SUBMIT_WINDOW_SECONDS * 7 + SUBMIT_WINDOW_SECONDS - 1), [7, 6]);
     }

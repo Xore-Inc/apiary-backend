@@ -9,10 +9,11 @@
 //! purposes; pipeline_health below reuses the same FILEBEAT_URL /stats
 //! shape for the read-only status card source_health.html had.
 
-use axum::{extract::State, http::StatusCode, Json};
+use axum::{extract::Extension, extract::State, http::StatusCode, Json};
 use serde::Serialize;
 use serde_json::json;
 
+use crate::trust::{Role, VerifiedActor};
 use crate::AppState;
 
 #[derive(Serialize)]
@@ -132,7 +133,8 @@ pub struct SourceHealth {
     /// because this is the page an operator opens when something is not
     /// arriving — "the pipeline is fine, the webhook is refusing us" is
     /// the distinction it can now make.
-    pub webhook: crate::webhook_delivery::DeliveryHealth,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub webhook: Option<crate::webhook_delivery::DeliveryHealth>,
     /// Events in the last 24h whose source address could not be recovered
     /// — the same documents the events explorer renders as `unattributed`
     /// (#1723). They are counted in every total above but belong to no
@@ -749,7 +751,10 @@ fn with_recent(snapshot: &serde_json::Value, recent: &serde_json::Value) -> serd
     ),
     security(("serviceToken" = [])),
 )]
-pub async fn source_health(State(state): State<AppState>) -> Result<Json<SourceHealth>, (StatusCode, String)> {
+pub async fn source_health(
+    State(state): State<AppState>,
+    actor: Option<Extension<VerifiedActor>>,
+) -> Result<Json<SourceHealth>, (StatusCode, String)> {
     let (mut health, capture, dispositions) = tokio::join!(
         read_source_health(&state),
         crate::capture_health::load(&state.es),
@@ -758,6 +763,10 @@ pub async fn source_health(State(state): State<AppState>) -> Result<Json<SourceH
     if let Ok(health) = &mut health {
         health.capture = Some(capture);
         health.file_dispositions = dispositions;
+        // Where the alerts are delivered to is for administrators.
+        if !actor.is_some_and(|Extension(actor)| actor.role == Role::Admin) {
+            health.webhook = None;
+        }
     }
     health.map(Json)
 }
@@ -832,7 +841,7 @@ pub(crate) async fn read_source_health(state: &AppState) -> Result<SourceHealth,
         // Never a hard failure of this endpoint: a delivery record that
         // cannot be read leaves the rest of the page worth rendering, and
         // the card states its own reason.
-        webhook: crate::webhook_delivery::summary(&state.es).await,
+        webhook: Some(crate::webhook_delivery::summary(&state.es).await),
         unattributed_24h: result["aggregations"]["unattributed"]["doc_count"].as_u64().unwrap_or(0),
         fleet_internal_24h: result["aggregations"]["fleet_internal"]["doc_count"].as_u64().unwrap_or(0),
         workbench,

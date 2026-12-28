@@ -62,6 +62,15 @@ pub(crate) async fn administrators(state: &AppState) -> anyhow::Result<Vec<(Stri
         .collect())
 }
 
+/// The role an account had when it was last seen; `None` for one that is not
+/// stored.
+pub(crate) async fn last_role(state: &AppState, username: &str) -> anyhow::Result<Option<String>> {
+    let users = load_users_doc(state).await?.doc["payload"]["users"].take();
+    let seen = |user: &&Value| user["last_seen_at"].as_str().unwrap_or_default().to_string();
+    let user = users.as_array().into_iter().flatten().filter(|user| user["last_username"] == username).max_by_key(seen);
+    Ok(user.map(|user| user["role_snapshot"].as_str().unwrap_or_default().to_string()))
+}
+
 async fn load_users_doc(state: &AppState) -> anyhow::Result<UsersVersion> {
     if let Some(version) = current_users(state).await? {
         return Ok(version);

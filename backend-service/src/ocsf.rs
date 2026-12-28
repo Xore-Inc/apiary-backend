@@ -68,9 +68,9 @@ impl NetworkQuery {
     }
 }
 
-/// Networks no visitor comes from: loopback, private, shared and link-local ones.
-const INSIDE: [&str; 9] = [
-    "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16", "::1/128", "fc00::/7", "fe80::/10",
+/// Networks no visitor comes from: unspecified, loopback, private, shared and link-local ones.
+const INSIDE: [&str; 11] = [
+    "0.0.0.0/8", "::/128", "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16", "::1/128", "fc00::/7", "fe80::/10",
 ];
 
 /// Everything of ours, so that the file names visitors only. The search leaves it out too: an
@@ -85,8 +85,16 @@ fn port(value: &Value) -> Option<u16> {
     value.as_u64().and_then(|port| u16::try_from(port).ok()).filter(|port| *port > 0)
 }
 
+/// Whether a record names a source of ours. The search leaves out those it can
+/// see in `source.ip`; one that is written another way, or whose ingest step
+/// failed, goes here, before anything is counted.
+fn is_own_record(hit: &Value, ours: &[String]) -> bool {
+    let source = hit["_source"]["portbridge"]["src_ip"].as_str().and_then(|text| text.trim().parse::<IpAddr>().ok());
+    source.is_some_and(|ip| crate::dashboard::listed(ours, &ip.to_string()) || crate::own_addresses::is_ours(ip))
+}
+
 /// One search hit as one event, or why not.
-fn observation(hit: &Value, ours: &[String]) -> Result<Value, &'static str> {
+fn observation(hit: &Value) -> Result<Value, &'static str> {
     let uid = hit["_id"].as_str().ok_or("no_event_id")?;
     let record = &hit["_source"]["portbridge"];
     // connect: the relay accepted a TCP connection, or saw the first datagram of a UDP session
@@ -104,12 +112,7 @@ fn observation(hit: &Value, ours: &[String]) -> Result<Value, &'static str> {
     let original = record["time"].as_str().ok_or("no_time")?;
     let time = chrono::DateTime::parse_from_rfc3339(original).map_err(|_| "no_time")?.timestamp_millis();
     let source = record["src_ip"].as_str().and_then(|text| text.parse::<IpAddr>().ok()).ok_or("no_source")?.to_canonical();
-    let written = source.to_string();
-    if crate::dashboard::listed(ours, &written) {
-        return Err("no_source");
-    }
-
-    let mut source_endpoint = json!({"ip": written});
+    let mut source_endpoint = json!({"ip": source.to_string()});
     if let Some(source_port) = port(&record["src_port"]) {
         source_endpoint["port"] = source_port.into();
     }
@@ -152,12 +155,11 @@ fn convert(hits: &[Value]) -> (Vec<Value>, BTreeMap<&'static str, usize>) {
     let mut events = Vec::with_capacity(hits.len());
     let mut skipped = BTreeMap::new();
     let mut seen = HashSet::new();
-    let ours = ours();
     for hit in hits {
         let record = &hit["_source"]["portbridge"];
         // A line shipped twice has two document ids but one content.
         let content = ["time", "event", "proto", "port", "src_ip", "src_port", "via_port"].map(|key| record[key].to_string()).join("|");
-        match observation(hit, &ours) {
+        match observation(hit) {
             Ok(_) if !seen.insert(content) => *skipped.entry("duplicate").or_default() += 1,
             Ok(event) => events.push(event),
             Err(reason) => *skipped.entry(reason).or_default() += 1,
@@ -225,8 +227,9 @@ pub async fn network_activity(
         }
     };
     let status = if page.next.is_some() { "limited" } else { "complete" };
-    let (events, skipped) = convert(&page.hits);
-    let hits = &page.hits;
+    let ours = ours();
+    let hits: Vec<Value> = page.hits.into_iter().filter(|hit| !is_own_record(hit, &ours)).collect();
+    let (events, skipped) = convert(&hits);
     let skipped = skipped.iter().map(|(reason, count)| format!("{reason}={count}")).collect::<Vec<_>>().join(",");
     audit(vec![format!("read={}", hits.len()), format!("written={}", events.len()), format!("state={status}")], "success");
 
@@ -309,7 +312,7 @@ mod tests {
         no_time["time"] = json!("yesterday");
         let mut no_port = record("connect", "tcp", "198.51.100.9");
         no_port["port"] = json!(0);
-        let (events, skipped) = convert(&[
+        let hits = [
             hit("a", record("shed", "udp", "198.51.100.7")),
             hit("b", record("connect", "sctp", "198.51.100.7")),
             hit("c", no_time),
@@ -323,10 +326,17 @@ mod tests {
             hit("k", record("connect", "tcp", "127.0.0.1")),
             hit("l", record("connect", "tcp", "fe80::1")),
             hit("m", record("connect", "tcp", "100.64.0.9")),
-        ]);
+            hit("n", record("connect", "tcp", "0.0.0.0")),
+            hit("o", record("connect", "tcp", "64:ff9b::cb00:7107")),
+            hit("p", record("connect", "tcp", "2002:cb00:7107::1")),
+        ];
+        // Ours are gone before anything is counted.
+        let hits: Vec<Value> = hits.into_iter().filter(|hit| !is_own_record(hit, &ours())).collect();
+        assert_eq!(hits.len(), 7);
+        let (events, skipped) = convert(&hits);
         assert_eq!(
             skipped,
-            BTreeMap::from([("duplicate", 1), ("no_source", 7), ("no_time", 1), ("not_a_connection", 1), ("unknown_protocol", 1)])
+            BTreeMap::from([("duplicate", 1), ("no_source", 1), ("no_time", 1), ("not_a_connection", 1), ("unknown_protocol", 1)])
         );
         events.iter().for_each(assert_required);
         assert_eq!(events.len(), 2);

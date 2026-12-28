@@ -108,8 +108,10 @@ pub mod live;
 pub mod loop_health;
 pub mod llm_search;
 pub mod mail;
+pub mod mail_inventory;
 pub mod ml_health;
 pub mod ocsf;
+mod own_addresses;
 pub mod overview;
 pub mod overview_range;
 pub mod payload_bytes;
@@ -127,6 +129,7 @@ pub mod payload_static_analysis;
 pub mod mail_upload;
 pub mod payload_upload;
 pub mod run_again;
+pub mod run_groups;
 pub mod run_attempts;
 pub mod run_performance;
 pub mod run_options;
@@ -136,6 +139,7 @@ pub mod run_presets;
 pub mod run_purge;
 pub mod run_records;
 pub mod run_related;
+pub mod run_subscriptions;
 pub mod run_exports;
 pub mod run_family_hints;
 pub mod run_zip;
@@ -1157,8 +1161,15 @@ pub type ContractRouter = utoipa_axum::router::OpenApiRouter<AppState>;
 /// `state` is not a parameter because nothing here needs it: the token
 /// middleware is layered on by [`router`] below, so the same table serves
 /// the process and the contract generator.
+///
+/// In parts: an unoptimised build keeps the whole router on the stack once
+/// for every call of a chain, and one chain of them all needs 2 MB.
 pub fn api_router() -> ContractRouter {
-    ContractRouter::default()
+    routes_of_the_records(routes_of_the_charts(routes_of_the_views(first_routes(ContractRouter::default()))))
+}
+
+fn first_routes(routes: ContractRouter) -> ContractRouter {
+    routes
         .routes(utoipa_axum::routes!(overview::kpis))
         // apiary-dashboard#578: the overview's live view, one region per call, composed and written out here.
         .routes(utoipa_axum::routes!(overview_page::page))
@@ -1229,6 +1240,10 @@ pub fn api_router() -> ContractRouter {
         .routes(utoipa_axum::routes!(session::detail))
         .routes(utoipa_axum::routes!(session_transfers::transfers))
         .routes(utoipa_axum::routes!(search::search))
+}
+
+fn routes_of_the_views(routes: ContractRouter) -> ContractRouter {
+    routes
         .routes(utoipa_axum::routes!(topology::topology))
         .routes(utoipa_axum::routes!(health::storage))
         .routes(utoipa_axum::routes!(config::get_config))
@@ -1313,6 +1328,10 @@ pub fn api_router() -> ContractRouter {
         .routes(utoipa_axum::routes!(kill_chain::campaign_timeline))
         // apiary-dashboard#578: the kill-chain page, its three charts composed and shaped here.
         .routes(utoipa_axum::routes!(kill_chain::page))
+}
+
+fn routes_of_the_charts(routes: ContractRouter) -> ContractRouter {
+    routes
         .routes(utoipa_axum::routes!(charts::ml_backlog))
         .routes(utoipa_axum::routes!(charts::netflow_bytes))
         .routes(utoipa_axum::routes!(charts::netflow_packets))
@@ -1402,6 +1421,10 @@ pub fn api_router() -> ContractRouter {
         .routes(utoipa_axum::routes!(reports_api::generate_payload_report))
         .routes(utoipa_axum::routes!(stores::generic, stores::generic_delete))
         .routes(utoipa_axum::routes!(entity_details::store_detail))
+}
+
+fn routes_of_the_records(routes: ContractRouter) -> ContractRouter {
+    routes
         .routes(utoipa_axum::routes!(entity_details::source_events))
         .routes(utoipa_axum::routes!(entity_details::source_sessions))
         .routes(utoipa_axum::routes!(entity_details::source_timeline))
@@ -1485,10 +1508,21 @@ pub fn api_router() -> ContractRouter {
         .routes(utoipa_axum::routes!(live_view::artifact))
         // apiary-dashboard#683: a run repeated with exactly its settings.
         .routes(utoipa_axum::routes!(run_again::run_again))
+        // APIARY#4674: two runs of one sample with different settings, as one group.
+        .routes(utoipa_axum::routes!(run_groups::create))
+        .routes(utoipa_axum::routes!(run_groups::preview))
+        .routes(utoipa_axum::routes!(run_groups::get))
+        .routes(utoipa_axum::routes!(run_groups::cancel))
         // #4182: what a sandbox analyzer of a run recorded, for the run view.
         .routes(utoipa_axum::routes!(run_records::records))
         // APIARY#4704: other samples' runs that share exact evidence.
         .routes(utoipa_axum::routes!(run_related::related))
+        // APIARY#4705: follow finished runs, and the inbox of what matched.
+        .routes(utoipa_axum::routes!(run_subscriptions::list, run_subscriptions::create))
+        .routes(utoipa_axum::routes!(run_subscriptions::preview))
+        .routes(utoipa_axum::routes!(run_subscriptions::updates))
+        .routes(utoipa_axum::routes!(run_subscriptions::mark_read))
+        .routes(utoipa_axum::routes!(run_subscriptions::update, run_subscriptions::delete))
         .routes(utoipa_axum::routes!(run_tags::list, run_tags::create))
         .routes(utoipa_axum::routes!(run_tags::delete))
         .routes(utoipa_axum::routes!(run_notes::list, run_notes::create))

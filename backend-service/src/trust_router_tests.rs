@@ -1426,6 +1426,12 @@ async fn a_viewer_reads_nothing_of_the_administration_page() {
         "/api/v1/services",
         "/api/v1/services/cowrie/logs",
         "/api/v1/config/history",
+        "/api/v1/webhook-delivery",
+        "/api/v1/workbench/automation-profiles",
+        "/api/v1/auth-events/page",
+        "/api/v1/store/auth-events",
+        "/api/v1/store/auth-events/one",
+        "/api/v1/store/auth%2Devents",
     ] {
         for (role, refused) in [("viewer", true), ("admin", false)] {
             let assertion = signer.mint(role, "GET", uri, now());
@@ -1448,5 +1454,25 @@ async fn the_config_gives_a_viewer_the_shared_sections_only() {
         let payload = serde_json::from_str::<serde_json::Value>(&body).expect("json")["payload"].clone();
         assert_eq!(payload["behavior"]["show_problem_report_button"], true, "{role}: {body}");
         assert_eq!(payload.get("honeypot").is_some(), administration, "{role}: {body}");
+    }
+}
+
+/// The administration's part of the config and of source health needs a
+/// verified administrator: the service token alone gets neither.
+#[tokio::test]
+async fn the_token_alone_gets_the_shared_part_only() {
+    let b = bound(AssertionMode::Enforce, "admin-only-parts").await;
+    let payload = |body: &str| serde_json::from_str::<serde_json::Value>(body).expect("json")["payload"].clone();
+    let (status, body) = call(b.app.clone(), "GET", "/api/v1/config", &[("x-service-token", BFF)]).await;
+    if status == StatusCode::OK {
+        assert_eq!(payload(&body).get("honeypot"), None, "{body}");
+    } else {
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    }
+    for (role, told) in [("viewer", false), ("admin", true)] {
+        let assertion = b.signer.mint(role, "GET", "/api/v1/source-health", now());
+        let (status, body) = call(b.app.clone(), "GET", "/api/v1/source-health", &[("x-service-token", BFF), ("x-actor-assertion", &assertion)]).await;
+        assert_eq!(status, StatusCode::OK, "{role}: {body}");
+        assert_eq!(body.contains("\"webhook\""), told, "{role}: {body}");
     }
 }

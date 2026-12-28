@@ -23,6 +23,7 @@ use axum::{
 use serde::Serialize;
 use serde_json::{json, Value};
 
+use crate::es::of_visitors;
 use crate::events::{build_filters, is_fleet_address, suricata_noise_exclusion, EventsQuery};
 use crate::AppState;
 
@@ -83,15 +84,15 @@ pub fn facet_body(filters: Vec<Value>) -> Value {
         "query": {"bool": {"filter": filters, "must_not": suricata_noise_exclusion()}},
         "aggs": {
             "sensors": terms("event.sensor", FACET_LIMIT),
-            "sources": terms("source.ip", FACET_LIMIT * SOURCE_OVERFETCH),
-            "countries": terms("source.geo.country_iso_code", COUNTRY_LIMIT),
+            "sources": of_visitors(terms("source.ip", FACET_LIMIT * SOURCE_OVERFETCH)),
+            "countries": of_visitors(terms("source.geo.country_iso_code", COUNTRY_LIMIT)),
             "protocols": terms("network.protocol", FACET_LIMIT),
             "ports": terms("destination.port", FACET_LIMIT),
             // `.keyword` is the aggregatable sub-field of the text mapping.
             "signatures": terms("suricata.eve.alert.signature.keyword", FACET_LIMIT),
             "kinds": terms("honeypot.event", FACET_LIMIT),
             "personas": terms("honeypot.persona_id", FACET_LIMIT),
-            "cities": terms("source.geo.city_name", FACET_LIMIT),
+            "cities": of_visitors(terms("source.geo.city_name", FACET_LIMIT)),
         }
     })
 }
@@ -108,7 +109,7 @@ pub fn provider_body(filters: Vec<Value>) -> Value {
         "size": 0,
         "track_total_hits": false,
         "query": {"bool": {"filter": filters, "must_not": suricata_noise_exclusion()}},
-        "aggs": {"providers": terms("source.as.type", FACET_LIMIT)}
+        "aggs": {"providers": of_visitors(terms("source.as.type", FACET_LIMIT))}
     })
 }
 
@@ -149,7 +150,7 @@ pub struct FacetCoverage {
 }
 
 fn parse_list(result: &Value, name: &str, limit: usize) -> (Vec<FacetValue>, FacetCoverage) {
-    let agg = &result["aggregations"][name];
+    let agg = crate::es::visitors(&result["aggregations"][name]);
     let buckets = agg["buckets"].as_array();
     let mut values: Vec<_> = buckets.into_iter().flatten().filter_map(|bucket| {
         let value = bucket_value(bucket);
@@ -309,8 +310,19 @@ mod tests {
         assert_eq!(body["aggs"]["signatures"]["terms"]["field"], "suricata.eve.alert.signature.keyword");
         assert_eq!(body["aggs"]["kinds"]["terms"]["field"], "honeypot.event");
         assert_eq!(body["aggs"].as_object().unwrap().len(), 9);
+        let _own = crate::dashboard::override_self_ips("203.0.113.7");
+        let body = facet_body(build_filters(&query("7d", None)));
         let providers = provider_body(build_filters(&query("7d", None)));
-        assert_eq!(providers["aggs"]["providers"]["terms"]["field"], "source.as.type");
+        // What says where somebody is or who, leaves our own hosts out.
+        for (counted, field) in [
+            (&body["aggs"]["sources"], "source.ip"),
+            (&body["aggs"]["countries"], "source.geo.country_iso_code"),
+            (&body["aggs"]["cities"], "source.geo.city_name"),
+            (&providers["aggs"]["providers"], "source.as.type"),
+        ] {
+            assert_eq!(counted["aggs"]["of_visitors"]["terms"]["field"], field);
+            assert!(counted["filter"]["bool"]["must_not"][0]["terms"]["source.ip"].as_array().unwrap().contains(&json!("203.0.113.7")));
+        }
         assert_eq!(providers["query"]["bool"]["must_not"], body["query"]["bool"]["must_not"]);
     }
 
@@ -336,6 +348,8 @@ mod tests {
         assert_eq!(f.countries, vec![FacetValue { value: "DE".into(), count: 2 }]);
         assert_eq!(f.providers, vec![FacetValue { value: "cloud:aws".into(), count: 4 }]);
         assert!(f.signatures.is_empty() && f.cities.is_empty());
+        let step = json!({"aggregations": {"countries": {"doc_count": 2, "of_visitors": {"buckets": [{"key": "DE", "doc_count": 2}]}}}});
+        assert_eq!(parse_facets("events", &step, &json!({})).countries, f.countries);
     }
 
     #[test]

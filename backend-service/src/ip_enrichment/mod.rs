@@ -124,19 +124,19 @@ fn discover_sources(
     out_dir: &Path,
     state_dir: &Path,
     health: &loop_health::LoopHealth,
+    watched: &[crate::sensor_catalog::Watched],
 ) -> Vec<Source> {
     let mut sources = Vec::new();
-    let mut add = |name: &str, input: PathBuf, enrich: EnrichFn| {
-        sources.push(Source {
-            name: name.to_string(),
-            input,
-            output: out_dir.join(format!("{name}.json")),
-            state_path: state_dir.join(format!("{name}.offset")),
-            enrich,
-            stats: Arc::new(SourceStats::default()),
-            health: health.source(name),
-        });
+    let source = |name: &str, input: PathBuf, enrich: EnrichFn| Source {
+        name: name.to_string(),
+        input,
+        output: out_dir.join(format!("{name}.json")),
+        state_path: state_dir.join(format!("{name}.offset")),
+        enrich,
+        stats: Arc::new(SourceStats::default()),
+        health: health.source(name),
     };
+    let mut add = |name: &str, input: PathBuf, enrich: EnrichFn| sources.push(source(name, input, enrich));
 
     add("cowrie", logs_dir.join("cowrie").join("cowrie.json"), enrich_line);
     // APIARY#3219: a second machine from cowrie's image. Same lines and fields, but the
@@ -186,6 +186,16 @@ fn discover_sources(
         for persona in personas {
             let input = logs_dir.join(&persona).join("conpot.json");
             add(&persona, input, enrich_line);
+        }
+    }
+
+    // An add-on whose manifest asks for the generic enrichment needs no line
+    // above. The conpot personas stay with the folder search. Like the list
+    // above, a log that isn't there yet is watched too.
+    for row in watched {
+        let known = sources.iter().any(|source: &Source| source.name == row.sensor);
+        if !known && !row.sensor.starts_with("conpot") {
+            sources.push(source(&row.sensor, logs_dir.join(&row.dir).join(&row.file), enrich_line));
         }
     }
 
@@ -451,7 +461,7 @@ pub async fn ip_enrichment_loop(_state: crate::AppState) {
         }
     }
 
-    let sources = discover_sources(&logs_dir, &out_dir, &state_dir, &health);
+    let sources = discover_sources(&logs_dir, &out_dir, &state_dir, &health, &crate::sensor_catalog::watched());
     if sources.is_empty() {
         tracing::error!(path = %logs_dir.display(), "ip-enrichment: no input sources found under LOGS_DIR");
         health.fail(&format!("no input sources found under {}", logs_dir.display()));
@@ -542,7 +552,7 @@ mod tests {
             std::fs::write(logs.join(dir).join(file), b"").unwrap();
         }
 
-        let sources = discover_sources(&logs, &temp_dir("out"), &temp_dir("state"), &test_health());
+        let sources = discover_sources(&logs, &temp_dir("out"), &temp_dir("state"), &test_health(), &[]);
         let by_name: std::collections::HashMap<&str, &Source> =
             sources.iter().map(|s| (s.name.as_str(), s)).collect();
 
@@ -581,11 +591,44 @@ mod tests {
         }
     }
 
+    /// An add-on's own manifest is enough to have its log enriched; the sensors
+    /// listed in code keep their source, and nothing is read twice.
+    #[test]
+    fn an_add_on_is_watched_because_its_manifest_says_so() {
+        let row = |sensor: &str| crate::sensor_catalog::Watched { sensor: sensor.into(), dir: sensor.into(), file: "own.json".into() };
+        let logs = temp_dir("watched-logs");
+        let rows = [row("example"), row("cowrie"), row("conpot-s7-1200")];
+        let sources = discover_sources(&logs, &temp_dir("watched-out"), &temp_dir("watched-state"), &test_health(), &rows);
+        assert_eq!(sources.len(), 19);
+        let input = |name: &str| sources.iter().find(|s| s.name == name).map(|s| s.input.clone());
+        assert_eq!(input("example"), Some(logs.join("example").join("own.json")));
+        assert_eq!(input("cowrie"), Some(logs.join("cowrie").join("cowrie.json")));
+        assert_eq!(input("conpot-s7-1200"), None);
+    }
+
+    /// A port without the PROXY header leaves the relay's address in the
+    /// sensor's line. If no source enriches that log, every event keeps it.
+    #[test]
+    fn every_sensor_joined_through_the_relay_has_a_source() {
+        let joined = crate::sensor_catalog::joined_through_the_relay();
+        assert!(joined.iter().any(|sensor| sensor == "dns-honeypot"), "{joined:?}");
+        let logs = temp_dir("joined-logs");
+        for sensor in joined.iter().filter(|sensor| sensor.starts_with("conpot")) {
+            std::fs::create_dir_all(logs.join(sensor)).unwrap();
+            std::fs::write(logs.join(sensor).join("conpot.json"), b"").unwrap();
+        }
+        let watched = crate::sensor_catalog::watched();
+        let sources = discover_sources(&logs, &temp_dir("joined-out"), &temp_dir("joined-state"), &test_health(), &watched);
+        for sensor in joined {
+            assert!(sources.iter().any(|source| source.name == sensor), "{sensor}: tunnel-join, but no source enriches its log");
+        }
+    }
+
     /// The second cowrie writes the same file name into its own folder and gets the same fields.
     #[test]
     fn the_second_cowrie_gets_the_same_fields() {
         let logs = temp_dir("second-cowrie");
-        let sources = discover_sources(&logs, &temp_dir("out"), &temp_dir("state"), &test_health());
+        let sources = discover_sources(&logs, &temp_dir("out"), &temp_dir("state"), &test_health(), &[]);
         let line = br#"{"eventid":"cowrie.login.failed","username":"root","password":"x","protocol":"telnet","src_ip":"203.0.113.7","src_port":40000,"dst_port":23,"session":"0123456789ab","sensor":"cowrie","timestamp":"2026-12-26T08:00:00.000000Z"}"#;
         let [first, second] = ["cowrie", "cowrie-2"].map(|name| {
             let source = sources.iter().find(|s| s.name == name).unwrap();
@@ -600,7 +643,7 @@ mod tests {
     /// and behind the same dialling port: each line names the visitor of its own machine.
     #[test]
     fn each_cowrie_source_names_its_own_visitor() {
-        let sources = discover_sources(&temp_dir("two"), &temp_dir("out"), &temp_dir("state"), &test_health());
+        let sources = discover_sources(&temp_dir("two"), &temp_dir("out"), &temp_dir("state"), &test_health(), &[]);
         let peer = crate::fleet::tunnel_peer_ip();
         let mut vm = ViaMap::new();
         for (visitor, target) in [("203.0.113.80", 19023), ("203.0.113.90", 19223)] {
@@ -628,7 +671,7 @@ mod tests {
             std::fs::write(logs.join(dir).join("conpot.json"), b"").unwrap();
         }
 
-        let sources = discover_sources(&logs, &temp_dir("lookalike-out"), &temp_dir("lookalike-state"), &test_health());
+        let sources = discover_sources(&logs, &temp_dir("lookalike-out"), &temp_dir("lookalike-state"), &test_health(), &[]);
 
         assert!(
             !sources.iter().any(|s| s.name.starts_with("conpot")),
@@ -639,7 +682,7 @@ mod tests {
     #[test]
     fn a_logs_directory_with_no_conpot_personas_still_discovers_the_rest() {
         let logs = temp_dir("empty-logs");
-        let sources = discover_sources(&logs, &temp_dir("empty-out"), &temp_dir("empty-state"), &test_health());
+        let sources = discover_sources(&logs, &temp_dir("empty-out"), &temp_dir("empty-state"), &test_health(), &[]);
 
         // Discovery does not require the files to exist -- only conpot is
         // glob-driven -- so the fixed list is always present.

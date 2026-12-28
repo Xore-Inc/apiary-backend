@@ -677,10 +677,24 @@ pub enum CreateRunError {
     Storage(anyhow::Error),
 }
 
-pub async fn create_run(
-    state: &AppState,
-    request: CreateRunRequest,
-) -> Result<(WorkbenchRun, bool), CreateRunError> {
+/// A request that passed every check a run has to pass, with its settings as
+/// they would be queued. What `create_run` starts and what the preview of a
+/// comparison (run_groups.rs) shows both come from [`prepare`].
+pub(crate) struct Prepared {
+    pub hash: String,
+    pub classification: PayloadClassification,
+    pub url: Option<crate::run_target::UrlTarget>,
+    pub tools: Vec<crate::run_tools::ToolRef>,
+    pub selections: Vec<WorkbenchSelection>,
+    pub recipe_id: String,
+    pub recipe_revision: i64,
+    pub recipe_name: String,
+    pub privacy: crate::run_options::RunPrivacy,
+    pub idempotency: String,
+}
+
+/// Checks a request and settles its options. Starts and stores nothing.
+pub(crate) async fn prepare(state: &AppState, request: CreateRunRequest) -> Result<Prepared, CreateRunError> {
     // #4221: a URL run is checked here (run_target.rs; never fetched) and keyed
     // by the URL's hash; a file run by its sample.
     let url_target = if request.target_url.trim().is_empty() {
@@ -811,26 +825,7 @@ pub async fn create_run(
         }
         tools
     };
-    // #4102 phase 3: a network mode is accepted only while the host's probe
-    // says its gate and first-use isolation probe have passed (and, #4227, a
-    // guest image only while its golden image is verified).
-    let readiness = crate::analyzer_readiness::load();
-    for selection in &selections {
-        crate::run_options::check_network_live(&selection.analyzer_id, &selection.run, readiness.as_ref(), chrono::Utc::now())
-            .map_err(CreateRunError::Validation)?;
-        // #4227: the same for the guest image of a route with several.
-        crate::run_options::check_guest_image_live(&selection.analyzer_id, &selection.run, readiness.as_ref(), chrono::Utc::now())
-            .map_err(CreateRunError::Validation)?;
-        // APIARY#4673: and a subfolder or working directory only with scripts that take them.
-        crate::run_options::check_run_layout_live(&selection.analyzer_id, &selection.run, readiness.as_ref(), chrono::Utc::now())
-            .map_err(CreateRunError::Validation)?;
-    }
-    // #4221/#4224: the browser, locale and software set must be on the chosen
-    // image (its build-time inventory); "default" browser becomes the image's.
-    for selection in &mut selections {
-        crate::run_options::check_inventory_live(&selection.analyzer_id, &mut selection.run, url_run, readiness.as_ref(), chrono::Utc::now())
-            .map_err(CreateRunError::Validation)?;
-    }
+    check_live(&mut selections, url_run).map_err(CreateRunError::Validation)?;
     if let Some(old) = repeats {
         crate::run_again::unchanged(old, &selections).map_err(CreateRunError::Validation)?;
     }
@@ -854,38 +849,83 @@ pub async fn create_run(
         &selections,
         &privacy,
     );
-    // #4582: an identical submit is the same run only while it is in flight
-    // and within a short window (a double click, a retried request). Any other
-    // submit of the same sample and options is a new run with its own id, so
-    // it is queued and executed rather than answered with an older run's
-    // result.
-    let windows = workbench_domain::submit_windows(chrono::Utc::now().timestamp());
-    let mut run_id = workbench_domain::run_id_for(&idempotency, windows[0], "");
-    for window in windows {
-        let candidate = workbench_domain::run_id_for(&idempotency, window, "");
-        if let Some(existing) = crate::workbench_es::find_run(&state.es, &candidate, &request.owner).await {
-            if !workbench_domain::is_terminal_state(&existing.state) {
-                return Ok((existing, true));
-            }
-            if candidate == run_id {
-                // This window's id is taken by a run that already finished.
-                let salt = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default().to_string();
-                run_id = workbench_domain::run_id_for(&idempotency, windows[0], &salt);
+    Ok(Prepared {
+        hash,
+        classification,
+        url: url_target,
+        tools,
+        selections,
+        recipe_id,
+        recipe_revision,
+        recipe_name,
+        privacy,
+        idempotency,
+    })
+}
+
+/// What the host has to confirm at the moment a run starts.
+pub(crate) fn check_live(selections: &mut [WorkbenchSelection], url_run: bool) -> Result<(), String> {
+    // #4102 phase 3: a network mode is accepted only while the host's probe
+    // says its gate and first-use isolation probe have passed (and, #4227, a
+    // guest image only while its golden image is verified).
+    let readiness = crate::analyzer_readiness::load();
+    for selection in selections.iter() {
+        crate::run_options::check_network_live(&selection.analyzer_id, &selection.run, readiness.as_ref(), chrono::Utc::now())?;
+        // #4227: the same for the guest image of a route with several.
+        crate::run_options::check_guest_image_live(&selection.analyzer_id, &selection.run, readiness.as_ref(), chrono::Utc::now())?;
+        // APIARY#4673: and a subfolder or working directory only with scripts that take them.
+        crate::run_options::check_run_layout_live(&selection.analyzer_id, &selection.run, readiness.as_ref(), chrono::Utc::now())?;
+    }
+    // #4221/#4224: the browser, locale and software set must be on the chosen
+    // image (its build-time inventory); "default" browser becomes the image's.
+    for selection in selections {
+        crate::run_options::check_inventory_live(&selection.analyzer_id, &mut selection.run, url_run, readiness.as_ref(), chrono::Utc::now())?;
+    }
+    Ok(())
+}
+
+/// #4031: a route that is not applicable or not ready cannot be queued. The
+/// catalog shows the reason, so the refusal names the same reason.
+pub(crate) fn refuse_unready(registry: &[workbench_domain::WorkbenchAnalyzer], selections: &[WorkbenchSelection]) -> Result<(), String> {
+    for selection in selections {
+        if let Some(analyzer) = workbench_domain::analyzer_by_id(registry, &selection.analyzer_id) {
+            if !analyzer.applicable || !analyzer.available {
+                return Err(format!("{} cannot be queued for this payload: {}", analyzer.display_name, analyzer.reason));
             }
         }
     }
+    Ok(())
+}
+
+/// Refuses unless the store and the account have room for `runs` more runs.
+/// Held from counting an account's runs until the new ones are stored, so two
+/// submits at once do not both take its last place. One process takes submits,
+/// and one account does not wait for another.
+pub(crate) async fn admission(owner: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, LazyLock, Mutex};
+    static HELD: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
+    let own = {
+        let mut held = HELD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        held.retain(|_, lock| Arc::strong_count(lock) > 1);
+        held.entry(owner.to_string()).or_default().clone()
+    };
+    own.lock_owned().await
+}
+
+pub(crate) async fn admit(state: &AppState, owner: &str, runs: usize) -> Result<(), CreateRunError> {
     let count = crate::workbench_es::count_runs(&state.es)
         .await
         .map_err(CreateRunError::Storage)?;
-    if count >= workbench_domain::MAX_RUNS {
+    if count + runs > workbench_domain::MAX_RUNS {
         return Err(CreateRunError::Validation(
             "analysis run retention limit reached; runs leave the store when their auto-delete date passes".into(),
         ));
     }
-    let owned = crate::workbench_es::count_runs_for_owner(&state.es, &request.owner)
+    let owned = crate::workbench_es::count_runs_for_owner(&state.es, owner)
         .await
         .map_err(CreateRunError::Storage)?;
-    if owned >= workbench_domain::MAX_RUNS_PER_OWNER {
+    if owned + runs > workbench_domain::MAX_RUNS_PER_OWNER {
         return Err(CreateRunError::Validation(
             "this account has reached its analysis run limit; archive old runs before creating more".into(),
         ));
@@ -893,127 +933,152 @@ pub async fn create_run(
 
     // Archived runs stay in the store, so they count toward the account's
     // share of it: one account cannot take the whole store.
-    let retained = crate::workbench_es::count_retained_runs_for_owner(&state.es, &request.owner)
+    let retained = crate::workbench_es::count_retained_runs_for_owner(&state.es, owner)
         .await
         .map_err(CreateRunError::Storage)?;
-    if retained >= workbench_domain::MAX_RETAINED_PER_OWNER {
+    if retained + runs > workbench_domain::MAX_RETAINED_PER_OWNER {
         return Err(CreateRunError::Validation(format!(
             "this account holds {retained} stored runs, archived ones included, and may hold at most {}; \
              runs leave the store when their auto-delete date passes",
             workbench_domain::MAX_RETAINED_PER_OWNER
         )));
     }
+    Ok(())
+}
 
-    let now = chrono::Utc::now().to_rfc3339();
-    let registry = workbench_domain::registry(&classification);
-    // #4031: a route that is not applicable or not ready cannot be queued. The
-    // catalog shows the reason, so the refusal names the same reason.
-    for selection in &selections {
-        if let Some(analyzer) = workbench_domain::analyzer_by_id(&registry, &selection.analyzer_id) {
-            if !analyzer.applicable || !analyzer.available {
-                return Err(CreateRunError::Validation(format!(
-                    "{} cannot be queued for this payload: {}",
-                    analyzer.display_name, analyzer.reason
-                )));
+/// The run of a prepared request, with every child queued and none started.
+pub(crate) fn planned_run(prepared: Prepared, id: String, owner: &str, registry: &[workbench_domain::WorkbenchAnalyzer]) -> WorkbenchRun {
+    let now = chrono::Utc::now();
+    let children = prepared
+        .selections
+        .iter()
+        .map(|selection| {
+            let (display_name, detonates, gpu, local_only) = workbench_domain::analyzer_by_id(registry, &selection.analyzer_id)
+                .map(|a| (a.display_name.clone(), a.detonates, a.gpu, a.local_only))
+                .unwrap_or_default();
+            WorkbenchChild {
+                analyzer_id: selection.analyzer_id.clone(),
+                display_name,
+                state: "queued".into(),
+                options: selection.options.clone(),
+                created_at: now.to_rfc3339(),
+                updated_at: now.to_rfc3339(),
+                deadline: (now + chrono::Duration::seconds(selection.options.timeout_seconds)).to_rfc3339(),
+                queue_deadline: (now + chrono::Duration::seconds(selection.options.max_queue_age_seconds)).to_rfc3339(),
+                attempts: 1,
+                detonates,
+                gpu,
+                local_only,
+                run_options: crate::run_options::route_spec(&selection.analyzer_id).map(|_| selection.run.clone()),
+                ..Default::default()
             }
-        }
+        })
+        .collect();
+    WorkbenchRun {
+        schema_version: workbench_domain::SCHEMA_VERSION,
+        id,
+        payload_sha256: prepared.hash,
+        payload_kind: prepared.classification.code,
+        owner: owner.to_string(),
+        recipe_id: prepared.recipe_id,
+        recipe_revision: prepared.recipe_revision,
+        recipe_name: prepared.recipe_name,
+        recipe_snapshot: prepared.selections,
+        visibility: prepared.privacy.visibility,
+        expires_at: crate::run_options::expires_at(now, prepared.privacy.auto_delete_days),
+        url: prepared.url,
+        tools: prepared.tools,
+        idempotency_key: prepared.idempotency,
+        state: "queued".into(),
+        created_at: now.to_rfc3339(),
+        updated_at: now.to_rfc3339(),
+        children,
+        ..Default::default()
     }
+}
+
+/// Hands every waiting child of `run` to its route. A child its route refuses
+/// is failed with the reason; the others go on.
+pub(crate) async fn dispatch(
+    state: &AppState,
+    run: &mut WorkbenchRun,
+    classification: &PayloadClassification,
+    registry: &[workbench_domain::WorkbenchAnalyzer],
+) {
+    let waiting = |child: &WorkbenchChild| !workbench_domain::is_terminal_state(&child.state);
     // Fetched once, up front, only when a "deterministic" child is
     // actually selected — see fetch_yara_matches's own doc comment for why
     // this has to happen here rather than inside submit_child.
-    let yara_matches = if selections.iter().any(|s| s.analyzer_id == "deterministic") {
-        fetch_yara_matches(&state.es, &hash).await
+    let yara_matches = if run.children.iter().any(|c| c.analyzer_id == "deterministic" && waiting(c)) {
+        fetch_yara_matches(&state.es, &run.payload_sha256).await
     } else {
         Vec::new()
     };
-    let run_expires_at = crate::run_options::expires_at(chrono::Utc::now(), privacy.auto_delete_days);
-    let mut marker_run = crate::run_options::MarkerRun::new(&run_id, &run_expires_at, chrono::Utc::now());
-    marker_run.url = url_target.clone();
-    marker_run.tools = tools.clone();
-    marker_run.owner = request.owner.clone();
-    let mut children = Vec::with_capacity(selections.len());
-    for selection in &selections {
-        let analyzer = workbench_domain::analyzer_by_id(&registry, &selection.analyzer_id);
-        let (display_name, detonates, gpu, local_only) = analyzer
-            .map(|a| (a.display_name.clone(), a.detonates, a.gpu, a.local_only))
-            .unwrap_or_default();
-        let deadline =
-            chrono::Utc::now() + chrono::Duration::seconds(selection.options.timeout_seconds);
-        let queue_deadline =
-            chrono::Utc::now() + chrono::Duration::seconds(selection.options.max_queue_age_seconds);
-        let mut child = WorkbenchChild {
-            analyzer_id: selection.analyzer_id.clone(),
-            display_name,
-            state: "queued".into(),
-            options: selection.options.clone(),
-            created_at: now.clone(),
-            updated_at: now.clone(),
-            deadline: deadline.to_rfc3339(),
-            queue_deadline: queue_deadline.to_rfc3339(),
-            attempts: 1,
-            detonates,
-            gpu,
-            local_only,
-            run_options: crate::run_options::route_spec(&selection.analyzer_id)
-                .map(|_| selection.run.clone()),
-            ..Default::default()
-        };
-        match analyzer {
+    let marker_run = marker_run_of(run);
+    let hash = run.payload_sha256.clone();
+    for child in run.children.iter_mut().filter(|c| waiting(c)) {
+        match workbench_domain::analyzer_by_id(registry, &child.analyzer_id) {
             Some(a) if !a.applicable || !a.available => {
                 child.state = "skipped".into();
                 child.reason = a.reason.clone();
             }
             _ => {
-                if let Err(error) = submit_child(&hash, &classification, &mut child, &yara_matches, &marker_run) {
+                if let Err(error) = submit_child(&hash, classification, child, &yara_matches, &marker_run) {
                     child.state = "failed".into();
                     child.reason = error;
                     child.retryable = child.attempts <= child.options.retry_limit;
                 }
             }
         }
-        children.push(child);
     }
-
-    let mut run = WorkbenchRun {
-        schema_version: workbench_domain::SCHEMA_VERSION,
-        id: run_id,
-        payload_sha256: hash,
-        payload_kind: classification.code,
-        owner: request.owner,
-        recipe_id,
-        recipe_revision,
-        recipe_name,
-        recipe_snapshot: selections,
-        visibility: privacy.visibility.clone(),
-        expires_at: run_expires_at,
-        shares: Vec::new(),
-        tag_log: Vec::new(),
-        url: url_target,
-        tools,
-        purge: Value::Null,
-        idempotency_key: idempotency,
-        state: "queued".into(),
-        created_at: now.clone(),
-        updated_at: now,
-        children,
-        archived: false,
-        archived_at: String::new(),
-        archived_by: String::new(),
-        attempt_log: Vec::new(),
-        cleanup_pending: false,
-    };
+    let readiness = crate::analyzer_readiness::load();
     for index in 0..run.children.len() {
         let child = &run.children[index];
         // Ended already: answered in this request, or never handed over.
         let handed_over = !matches!(child.state.as_str(), "failed" | "skipped");
         let admission = crate::run_attempts::admission(child, readiness.as_ref(), chrono::Utc::now(), child.state != "skipped");
-        crate::run_attempts::open(&mut run, index, admission);
+        crate::run_attempts::open(run, index, admission);
         if !handed_over {
-            crate::run_attempts::never_started(&mut run, index);
+            crate::run_attempts::never_started(run, index);
         }
     }
-    track_attempts(&mut run, &[]);
-    workbench_domain::update_run_state(&mut run);
+    track_attempts(run, &[]);
+    workbench_domain::update_run_state(run);
+}
+
+pub async fn create_run(
+    state: &AppState,
+    request: CreateRunRequest,
+) -> Result<(WorkbenchRun, bool), CreateRunError> {
+    let owner = request.owner.clone();
+    let prepared = prepare(state, request).await?;
+    // #4582: an identical submit is the same run only while it is in flight
+    // and within a short window (a double click, a retried request). Any other
+    // submit of the same sample and options is a new run with its own id, so
+    // it is queued and executed rather than answered with an older run's
+    // result.
+    let windows = workbench_domain::submit_windows(chrono::Utc::now().timestamp());
+    let mut run_id = workbench_domain::run_id_for(&prepared.idempotency, windows[0], None);
+    for window in windows {
+        let candidate = workbench_domain::run_id_for(&prepared.idempotency, window, None);
+        if let Some(existing) = crate::workbench_es::find_run(&state.es, &candidate, &owner).await {
+            if !workbench_domain::is_terminal_state(&existing.state) {
+                return Ok((existing, true));
+            }
+            if candidate == run_id {
+                // This window's id is taken by a run that already finished.
+                let repeat = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default().to_string();
+                run_id = workbench_domain::run_id_for(&prepared.idempotency, windows[0], Some(&repeat));
+            }
+        }
+    }
+    let _admission = admission(&owner).await;
+    admit(state, &owner, 1).await?;
+    let classification = prepared.classification.clone();
+    let registry = workbench_domain::registry(&classification);
+    refuse_unready(&registry, &prepared.selections).map_err(CreateRunError::Validation)?;
+    let mut run = planned_run(prepared, run_id, &owner, &registry);
+    dispatch(state, &mut run, &classification, &registry).await;
     crate::workbench_es::create_or_reuse_run(&state.es, run)
         .await
         .map_err(CreateRunError::Storage)
@@ -1022,6 +1087,14 @@ pub async fn create_run(
 /// reconcileWorkbenchRun: re-checks each non-terminal child against local
 /// results/status, applies queue/run timeouts. Returns (run, changed).
 pub fn reconcile_run(run: WorkbenchRun) -> (WorkbenchRun, bool) {
+    // APIARY#4674: nothing of a held run is on a host yet, so there is nothing
+    // to look for; only its longest wait applies.
+    if run.is_held() {
+        return expire_held(run, chrono::Utc::now());
+    }
+    if run.is_starting() {
+        return (run, false);
+    }
     let ended = run
         .children
         .iter()
@@ -1038,6 +1111,26 @@ pub fn reconcile_run(run: WorkbenchRun) -> (WorkbenchRun, bool) {
         return (run, changed);
     }
     reconcile_observations(run, &results, &sandbox_status())
+}
+
+/// Ends a held run whose other side has not ended in time.
+fn expire_held(mut run: WorkbenchRun, now: chrono::DateTime<chrono::Utc>) -> (WorkbenchRun, bool) {
+    let now = now.to_rfc3339();
+    let mut expired = false;
+    for child in run.children.iter_mut().filter(|c| !workbench_domain::is_terminal_state(&c.state) && now > c.deadline) {
+        child.state = "timed_out".into();
+        child.reason = "never started: the first run of the comparison did not end in time".into();
+        child.cancelable = false;
+        child.retryable = child.attempts <= child.options.retry_limit;
+        child.updated_at = now.clone();
+        expired = true;
+    }
+    if expired {
+        run.set_comparison_stage("expired", &now);
+        run.updated_at = now;
+        workbench_domain::update_run_state(&mut run);
+    }
+    (run, expired)
 }
 
 /// A sandbox route's result for one attempt of a run.
@@ -1703,7 +1796,8 @@ pub async fn child_action(
     // while another run still depends on that request.
     if action == "cancel" {
         if let Some(run) = crate::workbench_es::find_run(&state.es, run_id, owner).await {
-            if let Some(child) = run.children.iter().find(|c| c.analyzer_id == analyzer_id) {
+            // A held run (APIARY#4674) has made no request yet, so it shares none.
+            if let Some(child) = run.children.iter().find(|c| c.analyzer_id == analyzer_id && !run.is_held()) {
                 let hash = if child.target_hash.is_empty() {
                     run.payload_sha256.clone()
                 } else {
@@ -1731,6 +1825,15 @@ pub async fn child_action(
         else {
             return Err("analyzer not found on this run".to_string());
         };
+        if run.is_held() || run.is_starting() {
+            // APIARY#4674: no request exists yet, so there is none to remove.
+            if action != "cancel" || run.is_starting() {
+                return Err("this run of a comparison has not started yet".to_string());
+            }
+            return cancel_held(run, |child| child.analyzer_id == analyzer_id)
+                .then_some(true)
+                .ok_or_else(|| "this analyzer has already ended".to_string());
+        }
         match action {
             "cancel" => {
                 let cancelable = run.children[index].cancelable;
@@ -1827,7 +1930,7 @@ pub async fn child_action(
                 let report = crate::analyzer_readiness::load();
                 let admission = crate::run_attempts::admission(&run.children[index], report.as_ref(), now, true);
                 crate::run_attempts::open(run, index, admission);
-                let mut marker_run = retry_marker_run(run);
+                let mut marker_run = marker_run_of(run);
                 marker_run.attempt = run.children[index].attempts;
                 let child = &mut run.children[index];
                 // No YARA fetch on retry — see this file's module doc
@@ -1848,8 +1951,28 @@ pub async fn child_action(
     .await
 }
 
-/// The stored run as its retried child's request sees it.
-fn retry_marker_run(run: &WorkbenchRun) -> crate::run_options::MarkerRun {
+/// Cancels the chosen children of a held run. Returns whether any was waiting.
+pub(crate) fn cancel_held(run: &mut WorkbenchRun, chosen: impl Fn(&WorkbenchChild) -> bool) -> bool {
+    let now = chrono::Utc::now().to_rfc3339();
+    let mut changed = false;
+    for child in run.children.iter_mut().filter(|c| !workbench_domain::is_terminal_state(&c.state) && chosen(c)) {
+        child.state = "cancelled".into();
+        child.reason = "cancelled before it started".into();
+        child.cancelable = false;
+        child.retryable = child.attempts <= child.options.retry_limit;
+        child.updated_at = now.clone();
+        changed = true;
+    }
+    if run.children.iter().all(|c| workbench_domain::is_terminal_state(&c.state)) {
+        run.set_comparison_stage("cancelled", &now);
+    }
+    run.updated_at = now;
+    workbench_domain::update_run_state(run);
+    changed
+}
+
+/// The run as a child's request names it.
+fn marker_run_of(run: &WorkbenchRun) -> crate::run_options::MarkerRun {
     let mut marker_run = crate::run_options::MarkerRun::new(&run.id, &run.expires_at, chrono::Utc::now());
     marker_run.url = run.url.clone();
     marker_run.tools = run.tools.clone();
@@ -1926,6 +2049,14 @@ async fn ended_run_of(state: &AppState, marker: &Value, name: &str) -> Option<Wo
     run.filter(|run| request_is_left_over(marker, name, run))
 }
 
+/// Whether a request of this run for its target still stands in a request folder.
+pub(crate) fn request_waits(run: &WorkbenchRun) -> bool {
+    let name = format!("{}.request", run.payload_sha256);
+    sandbox_request_roots().into_iter().any(|root| {
+        host().read_json(root, &name, MAX_MARKER_READ_BYTES).is_some_and(|marker| named_run_id(&marker) == Some(run.id.as_str()))
+    })
+}
+
 /// Whether a waiting request belongs to an analyzer of `run` that has ended.
 fn request_is_left_over(marker: &Value, name: &str, run: &WorkbenchRun) -> bool {
     named_run_id(marker) == Some(run.id.as_str())
@@ -1974,9 +2105,15 @@ fn sweep_interval() -> std::time::Duration {
 pub async fn workbench_reconcile_loop(state: AppState) {
     let mut ticker = tokio::time::interval(sweep_interval());
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut pass = 0u64;
     loop {
         ticker.tick().await;
         sweep_once(&state).await;
+        crate::run_subscriptions::sweep(&state).await;
+        if pass.is_multiple_of(60) {
+            crate::run_subscriptions::expire(&state).await;
+        }
+        pass += 1;
         match sweep_expired_runs(&state, chrono::Utc::now()).await {
             Ok(0) => {}
             Ok(deleted) => tracing::info!(deleted, "workbench-retention: deleted expired runs"),
@@ -2224,7 +2361,12 @@ async fn sweep_once(state: &AppState) {
     let body = serde_json::json!({
         "size": SWEEP_LIMIT,
         "query": {"bool": {"minimum_should_match": 1, "should": [
-            {"bool": {"must_not": [{"terms": {"state": workbench_domain::TERMINAL_STATES}}]}},
+            // APIARY#4674: a held run does not change, so it would stay the
+            // oldest; run_groups.rs looks after it.
+            {"bool": {"must_not": [
+                {"terms": {"state": workbench_domain::TERMINAL_STATES}},
+                {"terms": {"comparison.stage": ["waiting", "starting"]}}
+            ]}},
             // APIARY#4697: ended, but its host has not said yet whether the
             // guest was cleaned up. An hour at most.
             {"term": {"cleanup_pending": true}}
@@ -2846,7 +2988,7 @@ mod tests {
     #[test]
     fn a_retried_request_keeps_the_runs_owner() {
         let run = WorkbenchRun { id: "run_x".into(), owner: "alice".into(), ..Default::default() };
-        let marker_run = retry_marker_run(&run);
+        let marker_run = marker_run_of(&run);
         assert_eq!((marker_run.run_id.as_str(), marker_run.owner.as_str()), ("run_x", "alice"));
     }
 
