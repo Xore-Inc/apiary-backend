@@ -220,6 +220,36 @@ fn aggregate(hits: &[Value], aggs: &Map<String, Value>) -> Value {
                 buckets.truncate(how["size"].as_u64().unwrap_or(10) as usize);
                 json!({"buckets": buckets})
             }
+            // Keyword sources only, in the order of their values.
+            "composite" => {
+                let sources: Vec<(&String, &str)> = list(&how["sources"]).into_iter().map(|source| {
+                    let (name, source) = source.as_object().unwrap().iter().next().unwrap();
+                    (name, source["terms"]["field"].as_str().unwrap())
+                }).collect();
+                let mut groups: BTreeMap<Vec<String>, Vec<Value>> = BTreeMap::new();
+                for hit in hits {
+                    let key: Option<Vec<String>> = sources.iter().map(|(_, field)| values(hit, field).first()?.as_str().map(String::from)).collect();
+                    if let Some(key) = key {
+                        groups.entry(key).or_default().push(hit.clone());
+                    }
+                }
+                let named = |key: &[String]| Value::Object(sources.iter().zip(key).map(|((name, _), part)| ((*name).clone(), json!(part))).collect());
+                let after: Option<Vec<String>> = how.get("after").map(|after| sources.iter().map(|(name, _)| after[*name].as_str().unwrap().to_string()).collect());
+                let page: Vec<_> = groups.iter().filter(|(key, _)| after.as_ref().is_none_or(|after| *key > after)).take(how["size"].as_u64().unwrap() as usize).collect();
+                let mut found = json!({"buckets": page.iter().map(|(key, group)| below(group, json!({"key": named(key), "doc_count": group.len()}))).collect::<Vec<_>>()});
+                if let Some((key, _)) = page.last() {
+                    found["after_key"] = named(key);
+                }
+                found
+            }
+            "date_histogram" => {
+                assert_eq!((how["fixed_interval"].as_str(), how["min_doc_count"].as_u64()), (Some("1h"), Some(1)), "only filled hours here");
+                let mut hours: BTreeMap<i64, u64> = BTreeMap::new();
+                for value in found() {
+                    *hours.entry(time(value.as_str().unwrap()).timestamp() / 3600).or_default() += 1;
+                }
+                json!({"buckets": hours.iter().map(|(hour, count)| json!({"key": hour * 3_600_000, "doc_count": count})).collect::<Vec<_>>()})
+            }
             "top_hits" => json!({"hits": top(hits, how)}),
             other => panic!("not known here: {other}"),
         }
