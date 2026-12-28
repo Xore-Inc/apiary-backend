@@ -13,6 +13,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::source_rows::{self, Wanted};
 use crate::{es::logins_filter, AppState};
 
 fn text(v: &Value) -> String {
@@ -54,7 +55,7 @@ pub struct SourceRow {
     /// What the upstream feeds and lookup services say about the address
     /// (#4339 feeds-2): worst verdict, how many sources flagged it, their
     /// names. Absent when nothing is known (and past the busiest rows).
-    /// Read per request, never stored with the snapshot's rows.
+    /// Read per request, never stored with the worker's rows.
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub rep: Option<crate::reputation::Badge>,
 }
@@ -89,7 +90,7 @@ pub async fn sources(
     Query(q): Query<PageQuery>,
 ) -> Result<Json<SourcesPage>, (StatusCode, String)> {
     // #3909: a request for named addresses is parameterised, so it never
-    // reads the snapshot. One
+    // reads the worker's rows. One
     // search answers for all of them, where the dashboard used to profile
     // each address with its own investigate/ip.
     if let Some(raw) = q.ips.as_deref() {
@@ -98,20 +99,27 @@ pub async fn sources(
         let result = state.es.search(sources_body_for(wanted, Some(&ips))).await.map_err(bad_gateway)?;
         return Ok(Json(with_reputation(&state, sources_page(&result, 0, wanted)).await));
     }
-    let size = q.offset.saturating_add(q.size).min(SOURCES_CAP);
-    // #3756: the worker's ranked snapshot, when a
-    // recent one exists; otherwise the live aggregation.
-    let mut page = match crate::sources_list::recent(&state).await {
-        Some(snapshot) => {
-            let listed = &snapshot.listed;
-            SourcesPage {
-                total_unique: listed.total_unique,
-                truncated: listed.total_unique > size.min(listed.rows.len() as u64),
-                rows: listed.rows.iter().take(size as usize).skip(q.offset as usize).cloned().collect(),
-            }
-        }
-        None => sources_page(&state.es.search(sources_body(size)).await.map_err(bad_gateway)?, q.offset, size),
+    // APIARY#5013: the worker's rows while they are recent; otherwise the live
+    // aggregation of the busiest.
+    let hidden = crate::sources_list::hidden();
+    let wanted = Wanted {
+        without: &hidden,
+        from: q.offset.min(source_rows::MAX_SOURCES as u64 - SOURCES_CAP) as usize,
+        size: q.size.min(SOURCES_CAP) as usize,
+        ..Default::default()
     };
+    let mut page = match crate::sources_list::recent(&state, &wanted).await {
+        Some(found) => SourcesPage {
+            total_unique: found.summary.found,
+            truncated: found.summary.found > q.offset.saturating_add(found.rows.len() as u64),
+            rows: found.rows,
+        },
+        None => {
+            let size = q.offset.saturating_add(q.size).min(SOURCES_CAP);
+            sources_page(&state.es.search(sources_body(size)).await.map_err(bad_gateway)?, q.offset, size)
+        }
+    };
+    page.rows.retain(|row| !crate::dashboard::listed(&hidden, &row.ip));
     for row in &mut page.rows {
         row.org = None;
     }
@@ -120,7 +128,7 @@ pub async fn sources(
 
 /// The profile of each address in `ips`, in their order (apiary-dashboard#634:
 /// the join the dashboard ran for an indicator's members). An address the
-/// sources snapshot holds is its snapshot row; the others are read
+/// worker's rows hold is its stored row; the others are read
 /// live, at most [`SOURCES_IPS_MAX`] per search (with `org`). An address with
 /// no event in the window, or that is not an address, has no row. Every row
 /// carries its reputation badge when one is known.
@@ -133,10 +141,10 @@ pub(crate) async fn profiles(state: &AppState, ips: &[String]) -> Result<Vec<Sou
         }
     }
     let mut found: std::collections::HashMap<String, SourceRow> = std::collections::HashMap::new();
-    if let Some(snapshot) = crate::sources_list::recent(state).await {
-        for row in snapshot.listed.rows.iter().filter(|row| wanted.contains(&row.ip)) {
-            found.insert(row.ip.clone(), row.clone());
-        }
+    for only in wanted.chunks(SOURCES_CAP as usize) {
+        let wanted = Wanted { only: Some(only), size: only.len(), ..Default::default() };
+        let Some(known) = crate::sources_list::recent(state, &wanted).await else { break };
+        found.extend(known.rows.into_iter().map(|row| (row.ip.clone(), row)));
     }
     let missing: Vec<String> = wanted.iter().filter(|ip| !found.contains_key(*ip)).cloned().collect();
     for chunk in missing.chunks(SOURCES_IPS_MAX) {

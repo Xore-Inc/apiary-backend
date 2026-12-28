@@ -40,6 +40,10 @@ After a merge, CI builds the image and pushes a branch that puts its digest into
 
 `platform.json` tells APIARY which stacks and networks this repository has. It's generated; after a change to a stack file, run `tools/platform_file.py build --repo apiary-backend --write` from apiary-build.
 
+## Bugs, ideas and questions
+
+Read [how to open an issue](https://github.com/Xore-Inc/.github/blob/main/HOW-TO-OPEN-AN-ISSUE.md) first. Only the team opens pull requests.
+
 ## Reading the code
 
 This repository was split out of APIARY in December 2026, with its history. In comments, `#1234` is an [APIARY issue](https://github.com/Xore-Inc/APIARY/issues). Paths that don't exist here, such as `sandbox/` or `vps/`, are in APIARY or in one of its other repositories.

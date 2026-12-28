@@ -1,0 +1,232 @@
+{
+  "id": "bundle--55df14cf-7bfc-5939-97fa-3b6070294c8a",
+  "objects": [
+    {
+      "created": "2026-12-13T00:00:00.000Z",
+      "id": "identity--a2f4de2d-41ab-56d1-9db1-66eb9849f630",
+      "identity_class": "system",
+      "modified": "2026-12-13T00:00:00.000Z",
+      "name": "APIARY",
+      "spec_version": "2.1",
+      "type": "identity"
+    },
+    {
+      "analysis_ended": "2026-12-13T01:04:30.000Z",
+      "analysis_started": "2026-12-13T01:00:20.000Z",
+      "created": "2026-12-13T01:04:30.000Z",
+      "created_by_ref": "identity--a2f4de2d-41ab-56d1-9db1-66eb9849f630",
+      "id": "malware-analysis--ac3e3c3f-3564-5136-a863-44ce02573062",
+      "modified": "2026-12-13T01:04:30.000Z",
+      "product": "apiary-sandbox",
+      "result": "malicious",
+      "spec_version": "2.1",
+      "type": "malware-analysis"
+    },
+    {
+      "created": "2026-12-13T01:04:30.000Z",
+      "created_by_ref": "identity--a2f4de2d-41ab-56d1-9db1-66eb9849f630",
+      "external_references": [
+        {
+          "external_id": "T1059.001",
+          "source_name": "mitre-attack",
+          "url": "https://attack.mitre.org/techniques/T1059/001/"
+        }
+      ],
+      "id": "attack-pattern--e7ed6b77-a45c-5646-bb6c-33c7936fd42d",
+      "modified": "2026-12-13T01:04:30.000Z",
+      "name": "T1059.001",
+      "spec_version": "2.1",
+      "type": "attack-pattern"
+    },
+    {
+      "created": "2026-12-13T01:04:30.000Z",
+      "created_by_ref": "identity--a2f4de2d-41ab-56d1-9db1-66eb9849f630",
+      "external_references": [
+        {
+          "external_id": "T1547.001",
+          "source_name": "mitre-attack",
+          "url": "https://attack.mitre.org/techniques/T1547/001/"
+        }
+      ],
+      "id": "attack-pattern--f1eb2edb-0191-5845-afa7-094a4f53db35",
+      "modified": "2026-12-13T01:04:30.000Z",
+      "name": "T1547.001",
+      "spec_version": "2.1",
+      "type": "attack-pattern"
+    },
+    {
+      "created": "2026-12-13T01:04:30.000Z",
+      "created_by_ref": "identity--a2f4de2d-41ab-56d1-9db1-66eb9849f630",
+      "description": "sha256 of sample 0123456789ab by the APIARY sandbox: the submitted sample.",
+      "id": "indicator--dc5ce904-340c-5289-9fa8-433cbace0fe7",
+      "indicator_types": [
+        "malicious-activity"
+      ],
+      "modified": "2026-12-13T01:04:30.000Z",
+      "name": "sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef (sample)",
+      "pattern": "[file:hashes.'SHA-256' = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef']",
+      "pattern_type": "stix",
+      "spec_version": "2.1",
+      "type": "indicator",
+      "valid_from": "2026-12-13T01:04:30.000Z"
+    },
+    {
+      "created": "2026-12-13T01:04:30.000Z",
+      "created_by_ref": "identity--a2f4de2d-41ab-56d1-9db1-66eb9849f630",
+      "description": "sha1 of sample 0123456789ab by the APIARY sandbox: the submitted sample.",
+      "id": "indicator--9447364a-d79d-5479-b6c1-d60b1505f319",
+      "indicator_types": [
+        "malicious-activity"
+      ],
+      "modified": "2026-12-13T01:04:30.000Z",
+      "name": "sha1 0123456789abcdef0123456789abcdef01234567 (sample)",
+      "pattern": "[file:hashes.'SHA-1' = '0123456789abcdef0123456789abcdef01234567']",
+      "pattern_type": "stix",
+      "spec_version": "2.1",
+      "type": "indicator",
+      "valid_from": "2026-12-13T01:04:30.000Z"
+    },
+    {
+      "created": "2026-12-13T01:04:30.000Z",
+      "created_by_ref": "identity--a2f4de2d-41ab-56d1-9db1-66eb9849f630",
+      "description": "md5 of sample 0123456789ab by the APIARY sandbox: the submitted sample.",
+      "id": "indicator--2c158e2c-d357-51f5-b661-47f70166a992",
+      "indicator_types": [
+        "malicious-activity"
+      ],
+      "modified": "2026-12-13T01:04:30.000Z",
+      "name": "md5 0123456789abcdef0123456789abcdef (sample)",
+      "pattern": "[file:hashes.MD5 = '0123456789abcdef0123456789abcdef']",
+      "pattern_type": "stix",
+      "spec_version": "2.1",
+      "type": "indicator",
+      "valid_from": "2026-12-13T01:04:30.000Z"
+    },
+    {
+      "created": "2026-12-13T01:04:30.000Z",
+      "created_by_ref": "identity--a2f4de2d-41ab-56d1-9db1-66eb9849f630",
+      "description": "ipv4 of sample 0123456789ab by the APIARY sandbox: named by the static analysis only, not seen at run time.",
+      "id": "indicator--3136fdfc-1437-56da-949e-6183ce77d3bd",
+      "indicator_types": [
+        "unknown"
+      ],
+      "modified": "2026-12-13T01:04:30.000Z",
+      "name": "ipv4 192.0.2.55 (static)",
+      "pattern": "[ipv4-addr:value = '192.0.2.55']",
+      "pattern_type": "stix",
+      "spec_version": "2.1",
+      "type": "indicator",
+      "valid_from": "2026-12-13T01:04:30.000Z"
+    },
+    {
+      "created": "2026-12-13T01:04:30.000Z",
+      "created_by_ref": "identity--a2f4de2d-41ab-56d1-9db1-66eb9849f630",
+      "description": "ipv4 of sample 0123456789ab by the APIARY sandbox: an address the run contacted.",
+      "id": "indicator--d024ef4e-4ff7-5513-a98a-4c273a6ae4e1",
+      "indicator_types": [
+        "malicious-activity"
+      ],
+      "modified": "2026-12-13T01:04:30.000Z",
+      "name": "ipv4 198.51.100.20 (contacted)",
+      "pattern": "[ipv4-addr:value = '198.51.100.20']",
+      "pattern_type": "stix",
+      "spec_version": "2.1",
+      "type": "indicator",
+      "valid_from": "2026-12-13T01:04:30.000Z"
+    },
+    {
+      "created": "2026-12-13T01:04:30.000Z",
+      "created_by_ref": "identity--a2f4de2d-41ab-56d1-9db1-66eb9849f630",
+      "description": "ipv4 of sample 0123456789ab by the APIARY sandbox: an address the run contacted.",
+      "id": "indicator--507ed516-fac8-5ee1-b2a9-0b3d57ddef5a",
+      "indicator_types": [
+        "malicious-activity"
+      ],
+      "modified": "2026-12-13T01:04:30.000Z",
+      "name": "ipv4 203.0.113.10 (contacted)",
+      "pattern": "[ipv4-addr:value = '203.0.113.10']",
+      "pattern_type": "stix",
+      "spec_version": "2.1",
+      "type": "indicator",
+      "valid_from": "2026-12-13T01:04:30.000Z"
+    },
+    {
+      "created": "2026-12-13T01:04:30.000Z",
+      "created_by_ref": "identity--a2f4de2d-41ab-56d1-9db1-66eb9849f630",
+      "description": "domain of sample 0123456789ab by the APIARY sandbox: a name the run resolved.",
+      "id": "indicator--6908529e-58a9-5046-b63e-e0a5f55bf6b7",
+      "indicator_types": [
+        "malicious-activity"
+      ],
+      "modified": "2026-12-13T01:04:30.000Z",
+      "name": "domain c2.example.net (resolved)",
+      "pattern": "[domain-name:value = 'c2.example.net']",
+      "pattern_type": "stix",
+      "spec_version": "2.1",
+      "type": "indicator",
+      "valid_from": "2026-12-13T01:04:30.000Z"
+    },
+    {
+      "created": "2026-12-13T01:04:30.000Z",
+      "created_by_ref": "identity--a2f4de2d-41ab-56d1-9db1-66eb9849f630",
+      "description": "domain of sample 0123456789ab by the APIARY sandbox: named by the static analysis only, not seen at run time.",
+      "id": "indicator--1c049ce5-d604-5fa8-b3fb-ae47baae2a16",
+      "indicator_types": [
+        "unknown"
+      ],
+      "modified": "2026-12-13T01:04:30.000Z",
+      "name": "domain fallback.example.com (static)",
+      "pattern": "[domain-name:value = 'fallback.example.com']",
+      "pattern_type": "stix",
+      "spec_version": "2.1",
+      "type": "indicator",
+      "valid_from": "2026-12-13T01:04:30.000Z"
+    },
+    {
+      "created": "2026-12-13T01:04:30.000Z",
+      "created_by_ref": "identity--a2f4de2d-41ab-56d1-9db1-66eb9849f630",
+      "description": "domain of sample 0123456789ab by the APIARY sandbox: a name the run resolved.",
+      "id": "indicator--2402cd45-ac04-5e61-aa0d-9c17410c6b57",
+      "indicator_types": [
+        "malicious-activity"
+      ],
+      "modified": "2026-12-13T01:04:30.000Z",
+      "name": "domain update.example.org (resolved)",
+      "pattern": "[domain-name:value = 'update.example.org']",
+      "pattern_type": "stix",
+      "spec_version": "2.1",
+      "type": "indicator",
+      "valid_from": "2026-12-13T01:04:30.000Z"
+    },
+    {
+      "created": "2026-12-13T01:04:30.000Z",
+      "created_by_ref": "identity--a2f4de2d-41ab-56d1-9db1-66eb9849f630",
+      "description": "APIARY sandbox of sample 0123456789ab. Malicious activity, Risk 85 / 100",
+      "id": "report--710e147a-3fd4-513e-9a7b-646e3b658adf",
+      "modified": "2026-12-13T01:04:30.000Z",
+      "name": "APIARY sandbox run: sample 0123456789ab",
+      "object_refs": [
+        "identity--a2f4de2d-41ab-56d1-9db1-66eb9849f630",
+        "malware-analysis--ac3e3c3f-3564-5136-a863-44ce02573062",
+        "attack-pattern--e7ed6b77-a45c-5646-bb6c-33c7936fd42d",
+        "attack-pattern--f1eb2edb-0191-5845-afa7-094a4f53db35",
+        "indicator--dc5ce904-340c-5289-9fa8-433cbace0fe7",
+        "indicator--9447364a-d79d-5479-b6c1-d60b1505f319",
+        "indicator--2c158e2c-d357-51f5-b661-47f70166a992",
+        "indicator--3136fdfc-1437-56da-949e-6183ce77d3bd",
+        "indicator--d024ef4e-4ff7-5513-a98a-4c273a6ae4e1",
+        "indicator--507ed516-fac8-5ee1-b2a9-0b3d57ddef5a",
+        "indicator--6908529e-58a9-5046-b63e-e0a5f55bf6b7",
+        "indicator--1c049ce5-d604-5fa8-b3fb-ae47baae2a16",
+        "indicator--2402cd45-ac04-5e61-aa0d-9c17410c6b57"
+      ],
+      "published": "2026-12-13T01:04:30.000Z",
+      "report_types": [
+        "threat-report"
+      ],
+      "spec_version": "2.1",
+      "type": "report"
+    }
+  ],
+  "type": "bundle"
+}

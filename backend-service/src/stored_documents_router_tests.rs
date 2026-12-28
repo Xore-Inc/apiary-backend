@@ -807,7 +807,8 @@ async fn a_viewer_cannot_search_record_fields_for_a_part_of_a_token() {
 
 /// Every read route, as a viewer, with a part of a token's id in every place
 /// an address takes a text: as it is and as a pattern. No search it causes
-/// matches a part of anything but the backend's own fixed patterns.
+/// matches a part of anything but the backend's own fixed patterns, and what
+/// the list of sources shows in every row.
 #[tokio::test]
 async fn no_read_route_lets_a_viewer_ask_about_a_part_of_a_value() {
     const PROBE: &str = "edtoken01";
@@ -851,7 +852,10 @@ async fn no_read_route_lets_a_viewer_ask_about_a_part_of_a_value() {
                 let mut found = Vec::new();
                 partial_clauses(&body, &mut found);
                 let fixed = |clause: &String| !clause.contains(PROBE) && clause.starts_with("prefix: ") && ["127.", "169.254.", "192.168.", "172.", "\"10.", "\"f"].iter().any(|start| clause.contains(start));
-                wrong.extend(found.into_iter().filter(|clause| !fixed(clause)).map(|clause| format!("{address}: {clause}")));
+                // The list of sources shows a viewer these two in every row.
+                let shown = |clause: &String| matches!(path.as_str(), "/api/v1/sources/page" | "/api/v1/export/ips.csv")
+                    && ["wildcard: {\"address\":", "wildcard: {\"org_search\":"].iter().any(|start| clause.starts_with(start));
+                wrong.extend(found.into_iter().filter(|clause| !fixed(clause) && !shown(clause)).map(|clause| format!("{address}: {clause}")));
             }
             if text.contains('*') && status == StatusCode::FORBIDDEN && answer == crate::viewer_search::WHOLE_WORDS {
                 refused.insert(format!("{path} {name}"));

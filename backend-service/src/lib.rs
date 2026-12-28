@@ -49,6 +49,7 @@ pub mod canary_lifecycle;
 pub mod canary_values;
 pub mod capture_health;
 pub mod canarytokens;
+pub mod capture_coverage;
 pub mod charts;
 pub mod config;
 pub mod config_history;
@@ -106,6 +107,7 @@ pub mod loop_health;
 pub mod llm_search;
 pub mod mail;
 pub mod ml_health;
+pub mod ocsf;
 pub mod overview;
 pub mod overview_range;
 pub mod payload_bytes;
@@ -191,12 +193,16 @@ pub mod page_compose;
 pub mod source_group;
 pub mod payloads_page;
 pub mod shell_summary;
+mod source_rows;
+#[cfg(test)]
+mod source_rows_tests;
 pub mod sources_geography;
 pub mod sources_list;
 pub mod store_window;
 pub mod stores;
 pub mod ics_severity;
 pub mod ioc_correlation;
+pub mod relevance;
 pub mod reputation;
 pub mod threat_intel;
 pub mod topology;
@@ -1163,6 +1169,7 @@ pub fn api_router() -> ContractRouter {
         .routes(utoipa_axum::routes!(exports::campaigns_csv))
         .routes(utoipa_axum::routes!(exports::clusters_csv))
         .routes(utoipa_axum::routes!(exports::history_json))
+        .routes(utoipa_axum::routes!(ocsf::network_activity))
         .routes(utoipa_axum::routes!(live::stream))
         .routes(utoipa_axum::routes!(mail::get))
         .routes(utoipa_axum::routes!(ml_health::list))
@@ -1180,6 +1187,7 @@ pub fn api_router() -> ContractRouter {
         .routes(utoipa_axum::routes!(investigate::cidr))
         .routes(utoipa_axum::routes!(investigate::cluster))
         .routes(utoipa_axum::routes!(health::source_health))
+        .routes(utoipa_axum::routes!(capture_coverage::coverage))
         .routes(utoipa_axum::routes!(port_demand::port_demand))
         // apiary-dashboard#578: the shell's one read per page.
         .merge(
@@ -1249,6 +1257,9 @@ pub fn api_router() -> ContractRouter {
         .routes(utoipa_axum::routes!(run_zip::zip))
         // apiary-dashboard#727: one export of a run, as the archive carries it.
         .routes(utoipa_axum::routes!(run_zip::export))
+        // APIARY#4700: the smaller bundle for an internal handoff.
+        .routes(utoipa_axum::routes!(run_exports::handoff::preview))
+        .routes(utoipa_axum::routes!(run_exports::handoff::download))
         .routes(utoipa_axum::routes!(detail::github_analysis_run))
         .routes(utoipa_axum::routes!(detail::attackers_graph))
         .routes(utoipa_axum::routes!(detail::attack_vectors))
@@ -1428,6 +1439,7 @@ pub fn api_router() -> ContractRouter {
         // shared-route-table posture as phase 3a — only useful on
         // backend-service-mounted, which has the write-capable spool mounts.
         .routes(utoipa_axum::routes!(workbench_api::analyzers))
+        .routes(utoipa_axum::routes!(workbench_api::placement))
         .routes(utoipa_axum::routes!(workbench_api::list_runs, workbench_api::create_run))
         // APIARY#4675: list a captured archive, choose members, then queue them.
         .routes(utoipa_axum::routes!(archive_selection::list, archive_selection::create))
