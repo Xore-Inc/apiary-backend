@@ -1688,10 +1688,10 @@ mod tests {
     /// in later, so that no scanner reads the test data as a real login.
     fn typed() -> Vec<String> {
         [
-            "wget http://amber:P@192.0.2.1/birch", "http://192.0.2.1/r?u=http://amber:P@192.0.2.3/", "http://192.0.2.1/r?u=http%3A%2F%2Famber%3AP%40192.0.2.3", "http://amber:P/x@192.0.2.1/",
-            "amber:P@192.0.2.1/a?next=http://192.0.2.2/", "http://192.0.2.1/,ftp://amber:P@192.0.2.2/", "CLIENT -u amber:P http://192.0.2.1/", "CLIENT -sku 'amber:P x' http://192.0.2.1/",
+            "wget http://amber:P@h1.example/birch", "http://192.0.2.1/r?u=http://amber:P@h3.example/", "http://192.0.2.1/r?u=http%3A%2F%2Famber%3AP%40h3.example", "http://amber:P/x@h1.example/",
+            "amber:P@h1.example/a?next=http://192.0.2.2/", "http://192.0.2.1/,ftp://amber:P@h2.example/", "CLIENT -u amber:P http://192.0.2.1/", "CLIENT -sku 'amber:P x' http://192.0.2.1/",
             "CLIENT -uamber:P http://192.0.2.1/", "CLIENT --proxy-user=amber:P http://192.0.2.1/", "wget --http-password=P http://192.0.2.1/", "http://192.0.2.1/a?n=1&key=P", "/login?user=a&passwd=P",
-            "CLIENT %2Du amber:P http://192.0.2.1/", "http:\\/\\/amber:P\\u0040192.0.2.1/", "wget \"http://amber:P P@192.0.2.1/\"", "sip:100:P@192.0.2.1", "http://192.0.2.1/a?p%61ssword=P",
+            "CLIENT %2Du amber:P http://192.0.2.1/", "http:\\/\\/amber:P\\u0040192.0.2.1/", "wget \"http://amber:P P@h1.example/\"", "sip:100:P@h1.example", "http://192.0.2.1/a?p%61ssword=P",
         ]
         .iter()
         .enumerate()
@@ -1802,14 +1802,14 @@ mod tests {
             settled(&mut body, true).unwrap();
             assert_eq!(body, json!({"terms": {"url.path": ["/birch"]}}));
         }
-        for text in ["honeypot.seen.http\\:\\/\\/amber\\:hush50\\@192.0.2.1:1", "_exists_:\"honeypot.seen.http://amber:hush50@192.0.2.1\""] {
+        for text in ["honeypot.seen.http\\:\\/\\/amber\\:hush50\\@h1.example:1", "_exists_:\"honeypot.seen.http://amber:hush50@h1.example\""] {
             assert_eq!(viewer_clause(text, EVENTS, &fields).unwrap(), nothing(), "{text}");
         }
         // An analysed field is searched by the words left of it, its own second
         // reading and a rule's words as they are stored.
         assert_eq!(fields.texts.iter().map(|text| text.name.as_str()).collect::<Vec<_>>(), ["message", "suricata.eve.http.url"]);
         let clause = viewer_clause("birch", EVENTS, &fields).unwrap().to_string();
-        assert!(clause.contains("suricata.eve.alert.") && clause.contains(VALUE_FIELD), "{clause}");
+        assert!(clause.contains("suricata.eve.alert.") && clause.contains(VALUE_FIELD));
         let list = store(&[("Message", "text"), ("Command", "keyword"), ("Command.text", "text")]);
         assert_eq!(list.texts.iter().map(|text| text.source.as_str()).collect::<Vec<_>>(), ["Command", "Message"]);
         assert!(viewer_clause("birch", STORES, &list).unwrap().to_string().contains(VALUE_FIELD));

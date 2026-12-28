@@ -38,7 +38,7 @@ fn attempts() -> Vec<Doc> {
         0,
         "cowrie.session.file_download.failed",
         // Made-up words, put in here so that no scanner reads them as real.
-        json!({"url": format!("http://{}@192.0.2.1/x?password={}&a=1", pair("user", "hunter2"), "hunter3"), "error": format!("timed out for ftp://{}@192.0.2.9/y", pair("bob", "hunter4")), "shasum": digest(99)}),
+        json!({"url": format!("http://{}@h1.example/x?password={}&a=1", pair("user", "hunter2"), "hunter3"), "error": format!("timed out for ftp://{}@h9.example/y", pair("bob", "hunter4")), "shasum": digest(99)}),
     ));
     docs.push(event("closed".into(), 23, 0, "cowrie.session.closed", json!({})));
     docs.push(event("log".into(), 23, 1, "cowrie.log.closed", json!({"shasum": digest(500)})));
@@ -101,9 +101,9 @@ async fn a_failed_attempt_shows_no_digest_and_a_viewer_no_password() {
     let failed = |body: &Value| body["rows"].as_array().unwrap().iter().find(|row| row["outcome"] == "failed").unwrap().clone();
     let (all, shown) = (failed(&page(attempts(), false, "").await), failed(&page(attempts(), true, "").await));
     assert_eq!((&shown["sha256"], &shown["capture"]), (&Value::Null, &json!("no_digest")));
-    assert_eq!(shown["url"], "http://user:[redacted]@192.0.2.1/x?password=[redacted]&a=1");
-    assert_eq!(shown["error"], "timed out for ftp://bob:[redacted]@192.0.2.9/y");
-    assert_eq!(all["url"], format!("http://{}@192.0.2.1/x?password={}&a=1", pair("user", "hunter2"), "hunter3"), "an administrator reads what was typed");
+    assert_eq!(shown["url"], "http://user:[redacted]@h1.example/x?password=[redacted]&a=1");
+    assert_eq!(shown["error"], "timed out for ftp://bob:[redacted]@h9.example/y");
+    assert_eq!(all["url"], format!("http://{}@h1.example/x?password={}&a=1", pair("user", "hunter2"), "hunter3"), "an administrator reads what was typed");
 }
 
 /// The part before "@" of a made-up address, joined here so that no scanner
@@ -119,7 +119,7 @@ async fn a_viewers_cursor_does_not_depend_on_the_password() {
     let docs = |password: &str| -> Vec<Doc> {
         (0..PAGE + 1)
             .map(|i| {
-                let url = format!("http://{}@192.0.2.1/{i}?u=http://{}@192.0.2.3/", pair("user", password), pair("other", password));
+                let url = format!("http://{}@h1.example/{i}?u=http://{}@h3.example/", pair("user", password), pair("other", password));
                 event(format!("e{i:03}"), 1, i, "cowrie.session.file_download.failed", json!({"url": url, "destfile": "/tmp/x"}))
             })
             .collect()
@@ -131,7 +131,7 @@ async fn a_viewers_cursor_does_not_depend_on_the_password() {
     assert!(!carried.contains("192.0.2.1"), "{carried}");
     let last = page(docs("hunter2"), true, next).await;
     assert_eq!(last["rows"].as_array().unwrap().len(), 1);
-    assert_eq!(last["rows"][0]["url"], format!("http://user:[redacted]@192.0.2.1/{PAGE}?u=http://other:[redacted]@192.0.2.3/"));
+    assert_eq!(last["rows"][0]["url"], format!("http://user:[redacted]@h1.example/{PAGE}?u=http://other:[redacted]@h3.example/"));
     assert_ne!(page(docs("hunter2"), false, "").await["next"], page(docs("hunter3"), false, "").await["next"], "to an administrator these are two addresses");
 }
 

@@ -673,7 +673,7 @@ Under `enforce`, for requests on the BFF credential:
   token (`strip_canary_ids`). A share-link open gets
   the same treatment. Usernames stay: they are the analytics.
 - **A viewer reads what an attacker typed, without the password in it**
-  (`typed_password.rs`). `wget http://name:[redacted]@host/x`: the command, the
+  (`typed_password.rs`). `wget http://name:[redacted]@host.example/x`: the command, the
   account, the host and the path stay, only the password part goes. An
   administrator reads everything.
   - It covers an address with or without a scheme, also inside the query of

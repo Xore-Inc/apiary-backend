@@ -1,8 +1,8 @@
 //! Takes the password out of an address or a command somebody typed.
 //!
 //! A viewer reads what an attacker typed, but not the password in it (Xore,
-//! 2026-12-28). `wget http://name:hunter2@host/x` is shown as
-//! `wget http://name:[redacted]@host/x`; everything around the password stays.
+//! 2026-12-28). `wget http://name:hunter2@host.example/x` is shown as
+//! `wget http://name:[redacted]@host.example/x`; everything around the password stays.
 //! The forms:
 //!
 //! - `scheme://name:password@host`, at every address of a text, also one inside
@@ -551,39 +551,39 @@ mod tests {
     #[test]
     fn only_the_password_of_a_typed_address_is_taken_out() {
         for (typed, wanted) in [
-            ("wget http://u1:PW@192.0.2.1/x.sh", "wget http://u1:[redacted]@192.0.2.1/x.sh"),
-            ("CLIENT -O FTP://u1:PW@192.0.2.1:2121/a;chmod +x a", "CLIENT -O FTP://u1:[redacted]@192.0.2.1:2121/a;chmod +x a"),
-            ("http://u1:PW@PW@192.0.2.1/", "http://u1:[redacted]@192.0.2.1/"),
-            ("http://u1:PW%40PW@192.0.2.1/", "http://u1:[redacted]@192.0.2.1/"),
-            ("http://u1%3APW%40192.0.2.1/", "http://u1%3A[redacted]%40192.0.2.1/"),
-            ("http://:PW@192.0.2.1/", "http://:[redacted]@192.0.2.1/"),
+            ("wget http://u1:PW@h1.example/x.sh", "wget http://u1:[redacted]@h1.example/x.sh"),
+            ("CLIENT -O FTP://u1:PW@h1.example:2121/a;chmod +x a", "CLIENT -O FTP://u1:[redacted]@h1.example:2121/a;chmod +x a"),
+            ("ftp://u1:PW@PW@h1.example/", "ftp://u1:[redacted]@h1.example/"),
+            ("http://u1:PW%40PW@h1.example/", "http://u1:[redacted]@h1.example/"),
+            ("http://u1%3APW%40h1.example/", "http://u1%3A[redacted]%40h1.example/"),
+            ("http://:PW@h1.example/", "http://:[redacted]@h1.example/"),
             // An unescaped end of the host part in the password.
-            ("http://u1:PW/x@192.0.2.1/", "http://u1:[redacted]@192.0.2.1/"),
-            ("http://u1:PW?x@192.0.2.1/", "http://u1:[redacted]@192.0.2.1/"),
-            ("http://u1:PW#x@192.0.2.1/", "http://u1:[redacted]@192.0.2.1/"),
-            ("http://u1:80%2FPW@192.0.2.1/", "http://u1:[redacted]@192.0.2.1/"),
+            ("http://u1:PW/x@h1.example/", "http://u1:[redacted]@h1.example/"),
+            ("http://u1:PW?x@h1.example/", "http://u1:[redacted]@h1.example/"),
+            ("http://u1:PW#x@h1.example/", "http://u1:[redacted]@h1.example/"),
+            ("http://u1:80%2FPW@h1.example/", "http://u1:[redacted]@h1.example/"),
             // An address inside another, in its query and coded.
-            ("http://192.0.2.1/r?u=http://u1:PW@192.0.2.3/", "http://192.0.2.1/r?u=http://u1:[redacted]@192.0.2.3/"),
-            ("http://192.0.2.1/r?u=http%3A%2F%2Fu1%3APW%40192.0.2.3%2F", "http://192.0.2.1/r?u=http%3A%2F%2Fu1%3A[redacted]%40192.0.2.3%2F"),
+            ("http://192.0.2.1/r?u=http://u1:PW@h3.example/", "http://192.0.2.1/r?u=http://u1:[redacted]@h3.example/"),
+            ("http://192.0.2.1/r?u=http%3A%2F%2Fu1%3APW%40h3.example%2F", "http://192.0.2.1/r?u=http%3A%2F%2Fu1%3A[redacted]%40h3.example%2F"),
             ("http://192.0.2.1/r?u=http%253A%252F%252Fu1%253APW%2540192.0.2.3", "http://192.0.2.1/r?u=http%253A%252F%252Fu1%253A[redacted]%2540192.0.2.3"),
             // No scheme in front, one later.
-            ("u1:PW@192.0.2.1/a?next=http://192.0.2.2/", "u1:[redacted]@192.0.2.1/a?next=http://192.0.2.2/"),
+            ("u1:PW@h1.example/a?next=http://192.0.2.2/", "u1:[redacted]@h1.example/a?next=http://192.0.2.2/"),
             ("wget u1:PW@evil.example/x", "wget u1:[redacted]@evil.example/x"),
             // A second address after a tab, a comma or a line break.
-            ("http://192.0.2.1/\thttp://u1:PW@192.0.2.2/", "http://192.0.2.1/\thttp://u1:[redacted]@192.0.2.2/"),
-            ("http://192.0.2.1/,http://u1:PW@192.0.2.2/", "http://192.0.2.1/,http://u1:[redacted]@192.0.2.2/"),
-            ("http://192.0.2.1/\nhttp://u1:PW@192.0.2.2/", "http://192.0.2.1/\nhttp://u1:[redacted]@192.0.2.2/"),
+            ("http://192.0.2.1/\thttp://u1:PW@h2.example/", "http://192.0.2.1/\thttp://u1:[redacted]@h2.example/"),
+            ("http://192.0.2.1/,http://u1:PW@h2.example/", "http://192.0.2.1/,http://u1:[redacted]@h2.example/"),
+            ("http://192.0.2.1/\nhttp://u1:PW@h2.example/", "http://192.0.2.1/\nhttp://u1:[redacted]@h2.example/"),
             ("http://u1:PW@a.example/ http://u2:PW@b.example/", "http://u1:[redacted]@a.example/ http://u2:[redacted]@b.example/"),
             // As the shell and JSON write them.
-            ("wget \"http://u1:PW PW@192.0.2.1/\" -O x", "wget \"http://u1:[redacted]@192.0.2.1/\" -O x"),
-            ("wget http://u1:PW\\ PW@192.0.2.1/", "wget http://u1:[redacted]@192.0.2.1/"),
-            (r#"{"url":"http:\/\/u1:PW@192.0.2.1\/x"}"#, r#"{"url":"http:\/\/u1:[redacted]@192.0.2.1\/x"}"#),
+            ("wget \"http://u1:PW PW@h1.example/\" -O x", "wget \"http://u1:[redacted]@h1.example/\" -O x"),
+            ("wget http://u1:PW\\ PW@h1.example/", "wget http://u1:[redacted]@h1.example/"),
+            (r#"{"url":"http:\/\/u1:PW@h1.example\/x"}"#, r#"{"url":"http:\/\/u1:[redacted]@h1.example\/x"}"#),
             (r#"{"url":"http://u1:PW\u0040192.0.2.1/x"}"#, r#"{"url":"http://u1:[redacted]\u0040192.0.2.1/x"}"#),
-            ("CLIENT http:/u1:PW@192.0.2.1/", "CLIENT http:/u1:[redacted]@192.0.2.1/"),
-            ("sip:100:PW@192.0.2.1", "sip:100:[redacted]@192.0.2.1"),
+            ("CLIENT http:/u1:PW@h1.example/", "CLIENT http:/u1:[redacted]@h1.example/"),
+            ("sip:100:PW@h1.example", "sip:100:[redacted]@h1.example"),
             // A coded blank, and a password quoted by itself.
-            ("http://u1:PW%20PW@192.0.2.1/", "http://u1:[redacted]@192.0.2.1/"),
-            ("wget \"http://u1:PW\"PW@192.0.2.1/", "wget \"http://u1:[redacted]@192.0.2.1/"),
+            ("http://u1:PW%20PW@h1.example/", "http://u1:[redacted]@h1.example/"),
+            ("wget \"http://u1:PW\"PW@h1.example/", "wget \"http://u1:[redacted]@h1.example/"),
             ("/x?cmd=CLIENT%20-u%20u1%3APW%20http%3A%2F%2F192.0.2.1", "/x?cmd=CLIENT%20-u%20u1%3A[redacted]%20http%3A%2F%2F192.0.2.1"),
             // Options.
             ("CLIENT -u u1:PW http://192.0.2.1/", "CLIENT -u u1:[redacted] http://192.0.2.1/"),
@@ -609,35 +609,35 @@ mod tests {
     #[test]
     fn everything_else_is_shown_as_it_was_typed() {
         for text in [
-            "", "root", "wget http://192.0.2.1/x.sh", "http://192.0.2.1:8080/a?mail=me@example.org", "http://[2001:db8::1]:80/a@b", "http://u1@192.0.2.1/",
-            "ssh root@192.0.2.1", "scp x root@192.0.2.1:/tmp/x", "git clone git@example.org:a/b.git", "mail me@example.org", "mailto:me@example.org",
-            "sip:100@192.0.2.1", "<sip:100@192.0.2.1:5060>", "RCPT TO:me@example.org", "date -u +%H:%M:%S", "ps -u root", "id -u", "12:30:45", "2026-12-28T00:15:05Z",
+            "", "root", "wget http://192.0.2.1/x.sh", "http://192.0.2.1:8080/a?mail=me@example.org", "http://[2001:db8::1]:80/a@b", "http://u1@h1.example/",
+            "ssh root@h1.example", "scp x root@h1.example:/tmp/x", "git clone git@example.org:a/b.git", "mail me@example.org", "mailto:me@example.org",
+            "sip:100@h1.example", "<sip:100@h1.example:5060>", "RCPT TO:me@example.org", "date -u +%H:%M:%S", "ps -u root", "id -u", "12:30:45", "2026-12-28T00:15:05Z",
             "ghcr.io/a/b:1.2@sha256:0011", "/events?key=192.0.2.1", "a=1&b=2", "/x?token_type=bearer", "-----BEGIN KEY-----", "wget -U \"Mozilla/5.0 (X11; rv:109.0) Gecko\" http://192.0.2.1/",
-            "http://192.0.2.1/a?monkey=1", "http://u1:[redacted]@192.0.2.1/", "echo a: b@c",
+            "http://192.0.2.1/a?monkey=1", "http://u1:[redacted]@h1.example/", "echo a: b@c",
         ] {
             assert_eq!(without(text), None, "{text}");
         }
         // A colon behind the host is a port to every client, and what follows a path.
-        assert_eq!(without("http://u1:80/x@192.0.2.1/"), None);
+        assert_eq!(without("http://u1:80/x@h1.example/"), None);
     }
 
     #[test]
     fn coded_text_and_terminals_are_read_through() {
         use base64::{engine::general_purpose::STANDARD, Engine};
-        let coded = STANDARD.encode(b"\xffGET http://u1:PW@192.0.2.1/ HTTP/1.1\r\n\x80");
-        assert_eq!(STANDARD.decode(without_in_base64(&coded).unwrap()).unwrap(), b"\xffGET http://u1:[redacted]@192.0.2.1/ HTTP/1.1\r\n\x80");
+        let coded = STANDARD.encode(b"\xffGET http://u1:PW@h1.example/ HTTP/1.1\r\n\x80");
+        assert_eq!(STANDARD.decode(without_in_base64(&coded).unwrap()).unwrap(), b"\xffGET http://u1:[redacted]@h1.example/ HTTP/1.1\r\n\x80");
         assert_eq!(without_in_base64(&STANDARD.encode(b"GET / HTTP/1.1")), None);
         assert_eq!(without_in_base64("no base64 at all"), None);
 
-        let mut stream = b"$ \x1b[4hwget http://u1:P\x1b[4lW\x08\x1b[KW@192.0.2.1/\xe9\r\n$ ".to_vec();
+        let mut stream = b"$ \x1b[4hwget http://u1:P\x1b[4lW\x08\x1b[KW@h1.example/\xe9\r\n$ ".to_vec();
         let length = stream.len();
         assert!(blank_terminal(&mut stream));
         assert_eq!(stream.len(), length);
-        assert!(stream.starts_with(b"$ \x1b[4hwget http://u1:*") && stream.ends_with(b"*@192.0.2.1/\xe9\r\n$ "));
+        assert!(stream.starts_with(b"$ \x1b[4hwget http://u1:*") && stream.ends_with(b"*@h1.example/\xe9\r\n$ "));
         assert!(!stream.contains(&b'P') && !stream.contains(&b'W'));
         assert!(!blank_terminal(&mut b"$ wget http://192.0.2.1/\r\n".to_vec()));
 
-        assert_eq!(without_in_markup("<style>a{color:red}@media x{}</style> http://u1:PW@192.0.2.1/").unwrap(), "<style>a{color:red}@media x{}</style> http://u1:[redacted]@192.0.2.1/");
+        assert_eq!(without_in_markup("<style>a{color:red}@media x{}</style> http://u1:PW@h1.example/").unwrap(), "<style>a{color:red}@media x{}</style> http://u1:[redacted]@h1.example/");
     }
 
     /// The text is an attacker's: no length of it may cost more than its length.
@@ -649,13 +649,13 @@ mod tests {
             shown(&text);
         }
         // Megabytes, in lines and in one.
-        let address = "\nwget http://u1:PW@192.0.2.1/ ";
+        let address = "\nwget http://u1:PW@h1.example/ ";
         for filler in ["a line of a log\n", "one line of 80% nothing "] {
             let text = format!("{}{address}{}", filler.repeat(1 << 20 >> 4), filler.repeat(1 << 20 >> 4));
             assert!(!shown(&text).contains("PW"));
         }
         let far = "x".repeat(PIECE - 12);
-        assert!(!shown(&format!("%{far}http://u1:PW@192.0.2.1/")).contains("PW"));
+        assert!(!shown(&format!("%{far}http://u1:PW@h1.example/")).contains("PW"));
         assert!(started.elapsed() < std::time::Duration::from_secs(40), "{:?}", started.elapsed());
     }
 }
