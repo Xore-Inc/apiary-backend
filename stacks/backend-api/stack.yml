@@ -28,7 +28,7 @@
 # - `security_opt` is not part of a stack spec; the homeserver runs
 #   daemon-wide no-new-privileges (#3760).
 x-backend-common: &backend-common
-  image: ghcr.io/xore-inc/honeypot-backend-service@sha256:12ef430c51ce0a86db4deb151a204859eacc9c7fa4bf96e23b8ba48ae0e073cf
+  image: ghcr.io/xore-inc/honeypot-backend-service@sha256:64478d1bf702432accc649b3487b7b301536590cca34dfd69d65dc48f0f53318
   cap_drop: [ALL]
 
 x-deploy-common: &deploy-common
@@ -137,6 +137,9 @@ services:
       # stays off until it is switched on in the dashboard.
       ALERTMANAGER_URL: http://alertmanager:9093
       DASHBOARD_LOG_FILE: /logs/dashboard-backend/app.jsonl
+      # APIARY#4694: how far back the audit trail goes, in rotated 8 MiB files
+      # (1 to 100). Both services write the one file, so both say the same.
+      DASHBOARD_AUDIT_KEEP_FILES: "1"
       TZ: Europe/Berlin
     secrets:
       - {<<: *secret, source: api_es_password, target: es_password}
@@ -224,6 +227,8 @@ services:
       PAYLOAD_DIRS: /dionaea-lib/binaries,/cowrie-downloads
       SCRIPT_PAYLOAD_DIR: /state/script-payloads
       DASHBOARD_LOG_FILE: /logs/dashboard-backend-mounted/app.jsonl
+      # The same as in `api` (APIARY#4694).
+      DASHBOARD_AUDIT_KEEP_FILES: "1"
       TZ: Europe/Berlin
     secrets:
       - {<<: *secret, source: mounted_es_password, target: es_password}

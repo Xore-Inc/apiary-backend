@@ -847,6 +847,9 @@ const ADMIN_READ_ROUTES: &[&str] = &[
     "/api/v1/workbench/runs/{id}/records/{analyzer_id}",
     // What a run shares with other samples' runs: files, mutexes, URLs (APIARY#4704).
     "/api/v1/workbench/runs/{id}/related",
+    // Which runs produced a file and what they produced, with paths in the
+    // guest (APIARY#4663).
+    "/api/v1/payloads/{hash}/derivations",
     // APIARY#4399: a model's words on a captured request.
     "/api/v1/workbench/runs/{id}/explanations/{analyzer_id}",
     // A run's whole data as one zip, with the sample (APIARY#4560).
@@ -866,6 +869,14 @@ const ADMIN_READ_ROUTES: &[&str] = &[
     "/api/v1/workbench/runs/{id}/viewer/{analyzer_id}/pages",
     "/api/v1/workbench/runs/{id}/viewer/{analyzer_id}/behaviours",
     "/api/v1/config/history",
+    // The administration page (apiary-dashboard#714): its one composed read
+    // and the reads of its parts.
+    "/api/v1/settings/page",
+    "/api/v1/settings/storage",
+    "/api/v1/users",
+    "/api/v1/audit",
+    "/api/v1/services",
+    "/api/v1/services/{name}/logs",
     // Who gets the alert mail, and the alert silences (APIARY#4477).
     "/api/v1/alert-delivery",
     // Every job of the shared GPU queue with its result (summaries of
