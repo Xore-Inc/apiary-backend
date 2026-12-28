@@ -127,7 +127,7 @@ fn counter_spans(samples: &[Sample], interval_s: i64) -> Vec<Span> {
                     let restarted = uptime < before_uptime
                         || total < before_total
                         || lost < before_lost
-                        || (uptime as i64 - before_uptime as i64 - elapsed).abs() > max_gap;
+                        || (uptime.saturating_sub(before_uptime)).abs_diff(elapsed.unsigned_abs()) > max_gap.unsigned_abs();
                     if restarted {
                         span.reset = true;
                     } else if elapsed <= WINDOW_S {
@@ -153,7 +153,7 @@ fn interval_spans(samples: &[Sample]) -> Vec<Span> {
     samples
         .iter()
         .map(|sample| match sample.counters {
-            Some([covered, total, lost]) => Span { at: sample.at, covered_s: covered as i64, total, lost, ..Span::default() },
+            Some([covered, total, lost]) => Span { at: sample.at, covered_s: covered.try_into().unwrap_or(i64::MAX), total, lost, ..Span::default() },
             None => Span { at: sample.at, unavailable: true, ..Span::default() },
         })
         .collect()
@@ -172,9 +172,9 @@ fn windows(spans: &[Span], min_volume: u64, now: i64) -> Vec<CaptureWindow> {
             let (mut lost, mut total, mut covered, mut samples, mut unavailable, mut reset) = (0, 0, 0, 0, 0, false);
             for span in spans.iter().filter(|span| span.at > from && span.at <= to) {
                 samples += 1;
-                lost += span.lost;
-                total += span.total;
-                covered += span.covered_s;
+                lost = u64::saturating_add(lost, span.lost);
+                total = u64::saturating_add(total, span.total);
+                covered = i64::saturating_add(covered, span.covered_s);
                 reset |= span.reset;
                 unavailable += u64::from(span.unavailable);
             }
