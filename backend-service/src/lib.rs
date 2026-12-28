@@ -47,6 +47,7 @@ pub mod caller_limits;
 pub mod audit;
 pub mod canary_lifecycle;
 pub mod canary_values;
+pub mod capture_health;
 pub mod canarytokens;
 pub mod charts;
 pub mod config;
@@ -78,6 +79,7 @@ pub mod display;
 pub mod display_regions;
 pub mod events;
 pub mod facets;
+pub mod file_disposition;
 pub mod finding;
 pub mod fleet;
 pub mod exports;
@@ -119,15 +121,19 @@ pub mod payload_static_analysis;
 pub mod mail_upload;
 pub mod payload_upload;
 pub mod run_again;
+pub mod run_attempts;
+pub mod run_performance;
 pub mod run_options;
 pub mod request_explain;
 pub mod run_report_llm;
 pub mod run_presets;
 pub mod run_purge;
 pub mod run_records;
+pub mod run_related;
 pub mod run_exports;
 pub mod run_family_hints;
 pub mod run_zip;
+pub mod run_compare;
 pub mod run_viewer;
 pub mod run_viewer_network;
 pub mod run_viewer_process_detail;
@@ -143,6 +149,7 @@ pub mod run_share_access;
 pub mod run_share_token;
 pub mod run_shares;
 pub mod run_tags;
+pub mod run_notes;
 pub mod preferences;
 pub mod problem_reports;
 pub mod record_fields;
@@ -157,6 +164,7 @@ pub mod reports_store;
 pub mod reporter_stats;
 pub mod result_envelope;
 pub mod page_rollup;
+pub mod port_demand;
 #[cfg(test)]
 mod page_rollup_tests;
 #[cfg(test)]
@@ -183,6 +191,7 @@ pub mod shell_summary;
 mod source_rows;
 #[cfg(test)]
 mod source_rows_tests;
+pub mod sources_geography;
 pub mod sources_list;
 pub mod store_window;
 pub mod stores;
@@ -1163,11 +1172,14 @@ pub fn api_router() -> ContractRouter {
         .routes(utoipa_axum::routes!(aggregates::sources))
         // #578: the attack sources list, filtered, totalled and paged here.
         .routes(utoipa_axum::routes!(sources_list::page))
+        // APIARY#4684: the map and the country totals, once for every page of it.
+        .routes(utoipa_axum::routes!(sources_geography::geography))
         .routes(utoipa_axum::routes!(aggregates::filter_values))
         .routes(utoipa_axum::routes!(investigate::ip))
         .routes(utoipa_axum::routes!(investigate::cidr))
         .routes(utoipa_axum::routes!(investigate::cluster))
         .routes(utoipa_axum::routes!(health::source_health))
+        .routes(utoipa_axum::routes!(port_demand::port_demand))
         // apiary-dashboard#578: the shell's one read per page.
         .merge(
             ContractRouter::default()
@@ -1419,6 +1431,8 @@ pub fn api_router() -> ContractRouter {
         // apiary-dashboard#578: every analysis path's runs, merged, paged and formatted here.
         .routes(utoipa_axum::routes!(analysis_runs::list))
         .routes(utoipa_axum::routes!(analysis_runs::counts))
+        // APIARY#4708: where the time of the workbench's attempts goes.
+        .routes(utoipa_axum::routes!(run_performance::performance))
         // apiary-dashboard#579: one payload's analysis paths, each with its newest run.
         .routes(utoipa_axum::routes!(analysis_runs::paths))
         .routes(utoipa_axum::routes!(workbench_api::get_run))
@@ -1448,8 +1462,12 @@ pub fn api_router() -> ContractRouter {
         .routes(utoipa_axum::routes!(run_again::run_again))
         // #4182: what a sandbox analyzer of a run recorded, for the run view.
         .routes(utoipa_axum::routes!(run_records::records))
+        // APIARY#4704: other samples' runs that share exact evidence.
+        .routes(utoipa_axum::routes!(run_related::related))
         .routes(utoipa_axum::routes!(run_tags::list, run_tags::create))
         .routes(utoipa_axum::routes!(run_tags::delete))
+        .routes(utoipa_axum::routes!(run_notes::list, run_notes::create))
+        .routes(utoipa_axum::routes!(run_notes::edit, run_notes::delete))
         // apiary-dashboard#612: the sandbox run viewer's shell and Results menu.
         .routes(utoipa_axum::routes!(run_viewer::viewer))
         .routes(utoipa_axum::routes!(run_viewer::results))
@@ -1462,6 +1480,7 @@ pub fn api_router() -> ContractRouter {
         .routes(utoipa_axum::routes!(run_viewer_network::network))
         .routes(utoipa_axum::routes!(run_viewer_records::files))
         .routes(utoipa_axum::routes!(run_viewer_records::debug))
+        .routes(utoipa_axum::routes!(run_compare::comparison))
         .routes(utoipa_axum::routes!(run_viewer_pages::pages))
         .routes(utoipa_axum::routes!(run_viewer_pages::behaviours))
         .routes(utoipa_axum::routes!(workbench_api::list_automation_profiles, workbench_api::create_automation_profile))

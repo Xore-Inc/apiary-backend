@@ -130,6 +130,8 @@ const SANDBOX_FIELDS: &[(&str, result_envelope::Field)] = &[
     ("failure_reason", result_envelope::Field::Keep),
     ("requested_at", result_envelope::Field::Keep),
     ("completed_at", result_envelope::Field::Keep),
+    ("started_at", result_envelope::Field::Keep),
+    ("attempt", result_envelope::Field::Keep),
     ("risk_score", result_envelope::Field::Keep),
     ("risk_level", result_envelope::Field::Keep),
     ("techniques", result_envelope::Field::Count),
@@ -994,7 +996,20 @@ pub async fn create_run(
         archived: false,
         archived_at: String::new(),
         archived_by: String::new(),
+        attempt_log: Vec::new(),
+        cleanup_pending: false,
     };
+    for index in 0..run.children.len() {
+        let child = &run.children[index];
+        // Ended already: answered in this request, or never handed over.
+        let handed_over = !matches!(child.state.as_str(), "failed" | "skipped");
+        let admission = crate::run_attempts::admission(child, readiness.as_ref(), chrono::Utc::now(), child.state != "skipped");
+        crate::run_attempts::open(&mut run, index, admission);
+        if !handed_over {
+            crate::run_attempts::never_started(&mut run, index);
+        }
+    }
+    track_attempts(&mut run, &[]);
     workbench_domain::update_run_state(&mut run);
     crate::workbench_es::create_or_reuse_run(&state.es, run)
         .await
@@ -1004,15 +1019,69 @@ pub async fn create_run(
 /// reconcileWorkbenchRun: re-checks each non-terminal child against local
 /// results/status, applies queue/run timeouts. Returns (run, changed).
 pub fn reconcile_run(run: WorkbenchRun) -> (WorkbenchRun, bool) {
-    if run
+    let ended = run
         .children
         .iter()
-        .all(|c| workbench_domain::is_terminal_state(&c.state))
-    {
+        .all(|c| workbench_domain::is_terminal_state(&c.state));
+    if ended && !run.cleanup_pending {
         return (run, false);
     }
     let results = local_sandbox_results(results_since_ms(&run.created_at));
+    if ended {
+        // Only a clean-up receipt is open. The run itself did not change, so
+        // its updated_at stays.
+        let mut run = run;
+        let changed = track_attempts(&mut run, &results);
+        return (run, changed);
+    }
     reconcile_observations(run, &results, &sandbox_status())
+}
+
+/// A sandbox route's result for one attempt of a run.
+fn result_of_attempt<'a>(
+    results: &'a [Value],
+    run_id: &str,
+    sha: &str,
+    analyzer_id: &str,
+    number: i64,
+    queued_at: &str,
+    until: Option<&str>,
+) -> Option<&'a Value> {
+    let wanted_prefix = match analyzer_id {
+        "windows-sandbox" | "browser-check" => "windows-",
+        "windows-ghosts" => "windows-ghosts-",
+        "linux-sandbox" => "linux-",
+        _ => return None,
+    };
+    results.iter().find(|r| {
+        let job = r["job"].as_str().unwrap_or("");
+        if matches!(analyzer_id, "windows-sandbox" | "browser-check") && job.starts_with("windows-ghosts-") {
+            return false;
+        }
+        // #4221: the Browser-only check and a Windows sandbox URL run
+        // share the spool; the result says which route made it.
+        let browser_result = r["route"].as_str() == Some("browser-check");
+        (analyzer_id == "browser-check") == browser_result
+            // A result belongs to the run it names, and only to it (#4582),
+            // and there to one attempt (APIARY#4697).
+            && belongs_to_run(r, run_id, analyzer_id)
+            && r["sha256"].as_str() == Some(sha)
+            && job.starts_with(wanted_prefix)
+            && crate::run_attempts::is_result_of(r, number, queued_at, until)
+    })
+}
+
+/// The most of a clean-up receipt that is read.
+const MAX_RECEIPT_BYTES: u64 = 4096;
+
+fn track_attempts(run: &mut WorkbenchRun, results: &[Value]) -> bool {
+    let (id, sha) = (run.id.clone(), run.payload_sha256.clone());
+    crate::run_attempts::track(
+        run,
+        chrono::Utc::now(),
+        |analyzer, number, queued_at, until| result_of_attempt(results, &id, &sha, analyzer, number, queued_at, until).cloned(),
+        |job| host().read_json(crate::run_zip::job_root(job), &format!("{job}.cleanup"), MAX_RECEIPT_BYTES),
+    )
 }
 
 fn reconcile_observations(mut run: WorkbenchRun, sandbox_results: &[Value], status: &Value) -> (WorkbenchRun, bool) {
@@ -1188,37 +1257,8 @@ fn reconcile_observations(mut run: WorkbenchRun, sandbox_results: &[Value], stat
                 child.stale = workbench_domain::spool_status_stale(Root::GhidraResults, Root::GhidraRequests);
             }
             "linux-sandbox" | "windows-sandbox" | "windows-ghosts" | "browser-check" => {
-                let wanted_prefix = match child.analyzer_id.as_str() {
-                    "windows-sandbox" | "browser-check" => "windows-",
-                    "windows-ghosts" => "windows-ghosts-",
-                    _ => "linux-",
-                };
-                let found = sandbox_results.iter().find(|r| {
-                    let job = r["job"].as_str().unwrap_or("");
-                    if (child.analyzer_id == "windows-sandbox" || child.analyzer_id == "browser-check") && job.starts_with("windows-ghosts-")
-                    {
-                        return false;
-                    }
-                    // #4221: the Browser-only check and a Windows sandbox URL run
-                    // share the spool; the result says which route made it.
-                    let browser_result = r["route"].as_str() == Some("browser-check");
-                    if (child.analyzer_id == "browser-check") != browser_result {
-                        return false;
-                    }
-                    // A result belongs to the run it names, and only to it (#4582).
-                    if !belongs_to_run(r, &run.id, &child.analyzer_id) {
-                        return false;
-                    }
-                    r["sha256"].as_str() == Some(run.payload_sha256.as_str())
-                        && job.starts_with(wanted_prefix)
-                        && (result_after(
-                            r["requested_at"].as_str().unwrap_or(""),
-                            &child.created_at,
-                        ) || result_after(
-                            r["completed_at"].as_str().unwrap_or(""),
-                            &child.created_at,
-                        ))
-                });
+                let found =
+                    result_of_attempt(sandbox_results, &run.id, &run.payload_sha256, &child.analyzer_id, child.attempts, &child.created_at, None);
                 if let Some(result) = found {
                     child.updated_at = now_str.clone();
                     child.cancelable = false;
@@ -1335,6 +1375,8 @@ fn reconcile_observations(mut run: WorkbenchRun, sandbox_results: &[Value], stat
             // on. On these routes the marker carries this run's options and a
             // second run of the target is refused while it waits, so it is this
             // child's own; a worker that claimed it meanwhile has renamed it.
+            // The sweep's process may not write there: withdraw_loop, in the
+            // service that may, then removes it (apiary-backend#166).
             if is_serial_sandbox_route(&child.analyzer_id) {
                 if let Some(root) = marker_root(&child.analyzer_id).filter(|root| host().configured(*root)) {
                     let _ = host().remove(root, &format!("{}.request", run.payload_sha256));
@@ -1356,6 +1398,7 @@ fn reconcile_observations(mut run: WorkbenchRun, sandbox_results: &[Value], stat
         child.updated_at = now_str.clone();
     }
     let _ = now;
+    track_attempts(&mut run, sandbox_results);
     workbench_domain::update_run_state(&mut run);
     (run, true)
 }
@@ -1737,6 +1780,7 @@ pub async fn child_action(
                 child.reason = "queued request cancelled".into();
                 child.cancelable = false;
                 child.retryable = child.attempts <= child.options.retry_limit;
+                track_attempts(run, &[]);
             }
             "retry" => {
                 let retryable = run.children[index].retryable;
@@ -1767,12 +1811,21 @@ pub async fn child_action(
                     child.reason.clear();
                     child.summary.clear();
                     child.result_url.clear();
+                    // The earlier attempt keeps these in its own record; this
+                    // one has its own clock, job and result (APIARY#4708).
+                    child.started_at.clear();
+                    child.job.clear();
+                    child.result = Value::Null;
                     child.stale = false;
                     child.retryable = false;
                     child.cancelable = false;
                 }
                 let hash = run.payload_sha256.clone();
-                let marker_run = retry_marker_run(run);
+                let report = crate::analyzer_readiness::load();
+                let admission = crate::run_attempts::admission(&run.children[index], report.as_ref(), now, true);
+                crate::run_attempts::open(run, index, admission);
+                let mut marker_run = retry_marker_run(run);
+                marker_run.attempt = run.children[index].attempts;
                 let child = &mut run.children[index];
                 // No YARA fetch on retry — see this file's module doc
                 // comment and fetch_yara_matches' own comment for why.
@@ -1780,7 +1833,9 @@ pub async fn child_action(
                     child.state = "failed".into();
                     child.reason = error;
                     child.retryable = child.attempts <= child.options.retry_limit;
+                    crate::run_attempts::never_started(run, index);
                 }
+                track_attempts(run, &[]);
             }
             _ => return Err("unknown child action".to_string()),
         }
@@ -1797,6 +1852,70 @@ fn retry_marker_run(run: &WorkbenchRun) -> crate::run_options::MarkerRun {
     marker_run.tools = run.tools.clone();
     marker_run.owner = run.owner.clone();
     marker_run
+}
+
+/// How often the requests of ended runs are looked for.
+const WITHDRAW_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+/// A request younger than this is left alone: a retry writes its request a
+/// moment before the run is stored as waiting again.
+const WITHDRAW_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Removes requests whose run has ended without them (apiary-backend#166): a
+/// host that was down would otherwise run them when it comes back. It has to
+/// run in the service that may write to the request folders; the worker, whose
+/// sweep ends such runs, has them read-only.
+pub async fn withdraw_loop(state: AppState) {
+    let mut ticker = tokio::time::interval(WITHDRAW_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticker.tick().await;
+        crate::isolate::cycle("workbench-withdraw", withdraw_once(&state)).await;
+    }
+}
+
+async fn withdraw_once(state: &AppState) {
+    for root in sandbox_request_roots() {
+        let entries = match host().list(root, &ListFilter::files_with_suffix(".request")) {
+            Ok(entries) => entries,
+            Err(error) => {
+                tracing::warn!(spool = root.env(), %error, "workbench-withdraw: request folder not readable");
+                continue;
+            }
+        };
+        for entry in entries.iter().filter(|entry| entry.age().is_some_and(|age| age >= WITHDRAW_MIN_AGE)) {
+            let Some(marker) = host().read_json(root, &entry.name, MAX_MARKER_READ_BYTES) else { continue };
+            let Some(run_id) = named_run_id(&marker) else { continue };
+            // Unknown and unreadable runs keep their request.
+            let run = match crate::workbench_es::view_run_in_scope(&state.es, run_id, crate::workbench_es::RunScope::AllAccounts).await {
+                Ok(Some(run)) => run,
+                Ok(None) => continue,
+                Err(error) => {
+                    tracing::warn!(run = %run_id, %error, "workbench-withdraw: run not readable");
+                    continue;
+                }
+            };
+            if !request_is_left_over(&marker, &entry.name, &run) {
+                continue;
+            }
+            let result = match host().remove(root, &entry.name) {
+                Ok(()) => "success".to_string(),
+                // The host took it up in the meantime.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => error.to_string(),
+            };
+            tracing::info!(account = %run.owner, action = "workbench_request.withdraw", target = %run.id, spool = root.env(), %result, "request of an ended run");
+        }
+    }
+}
+
+/// Whether a waiting request belongs to an analyzer of `run` that has ended.
+fn request_is_left_over(marker: &Value, name: &str, run: &WorkbenchRun) -> bool {
+    named_run_id(marker) == Some(run.id.as_str())
+        && name.strip_suffix(".request") == Some(run.payload_sha256.as_str())
+        && run
+            .children
+            .iter()
+            .any(|child| marker["route"] == child.analyzer_id.as_str() && workbench_domain::is_terminal_state(&child.state))
 }
 
 /// How many runs one pass will reconcile.
@@ -1913,6 +2032,17 @@ pub fn plan_artifacts(run: &WorkbenchRun, others: &Referenced, completed_at: imp
                     None => {}
                 }
             }
+        }
+    }
+    // The jobs of attempts a retry replaced (APIARY#4697).
+    for attempt in &run.attempt_log {
+        if run.children.iter().any(|c| c.job == attempt.job) {
+            continue;
+        }
+        if crate::run_purge::is_linux_job_id(&attempt.job) {
+            artifacts.push(Artifact::LinuxJob { job: attempt.job.clone() });
+        } else if crate::run_purge::is_windows_job_id(&attempt.job) {
+            artifacts.push(Artifact::WindowsJob { job: attempt.job.clone() });
         }
     }
     for tool in &run.tools {
@@ -2059,6 +2189,11 @@ pub async fn sweep_expired_runs(state: &AppState, now: chrono::DateTime<chrono::
             tracing::warn!(run = %run.id, %error, "workbench-retention: purge log not written; run kept for the next pass");
             continue;
         }
+        // Its notes go with the run (APIARY#4666); first, so a failure keeps both.
+        if let Err(error) = state.es.delete_doc(crate::run_notes::NOTES_INDEX, &run.id).await {
+            tracing::warn!(run = %run.id, %error, "workbench-retention: notes not deleted; run kept for the next pass");
+            continue;
+        }
         match state.es.delete_doc(crate::workbench_es::RUNS_INDEX, &run.id).await {
             Ok(()) => deleted += 1,
             Err(error) => tracing::warn!(run = %run.id, %error, "workbench-retention: delete failed"),
@@ -2070,8 +2205,11 @@ pub async fn sweep_expired_runs(state: &AppState, now: chrono::DateTime<chrono::
 async fn sweep_once(state: &AppState) {
     let body = serde_json::json!({
         "size": SWEEP_LIMIT,
-        "query": {"bool": {"must_not": [
-            {"terms": {"state": workbench_domain::TERMINAL_STATES}}
+        "query": {"bool": {"minimum_should_match": 1, "should": [
+            {"bool": {"must_not": [{"terms": {"state": workbench_domain::TERMINAL_STATES}}]}},
+            // APIARY#4697: ended, but its host has not said yet whether the
+            // guest was cleaned up. An hour at most.
+            {"term": {"cleanup_pending": true}}
         ]}},
         // Oldest first: the runs most likely to have outlived a deadline are
         // the ones nobody has touched in longest.
@@ -2160,6 +2298,71 @@ mod tests {
     }
 
     #[test]
+    fn a_left_over_request_is_removed_and_a_fresh_or_waiting_one_stays() {
+        const ENDED: &str = "run_1111111111111111111111111111111111111111111111111111111111111111";
+        const WAITING: &str = "run_2222222222222222222222222222222222222222222222222222222222222222";
+        let _guard = PAYLOAD_DIRS_LOCK.lock().unwrap();
+        let dir = spool("withdraw");
+        let write = |hash: &str, run: &str, minutes: u64| {
+            let path = dir.join(format!("{hash}.request"));
+            std::fs::write(&path, json!({"run_id": run, "route": "windows-sandbox"}).to_string()).unwrap();
+            let written = std::time::SystemTime::now() - std::time::Duration::from_secs(minutes * 60);
+            std::fs::File::options().write(true).open(&path).unwrap().set_modified(written).unwrap();
+            path
+        };
+        let run = |id: &str, hash: &str, state: &str| {
+            let child = WorkbenchChild { analyzer_id: "windows-sandbox".into(), state: state.into(), ..Default::default() };
+            serde_json::to_value(WorkbenchRun { id: id.into(), owner: "alice".into(), payload_sha256: hash.into(), children: vec![child], ..Default::default() }).unwrap()
+        };
+        let (a, b, c) = ("a".repeat(64), "b".repeat(64), "c".repeat(64));
+        let left_over = write(&a, ENDED, 30);
+        let waiting = write(&b, WAITING, 30);
+        let unknown = write(&c, "run_3333333333333333333333333333333333333333333333333333333333333333", 30);
+        // SAFETY: serialized by PAYLOAD_DIRS_LOCK above.
+        unsafe { std::env::set_var("WINDOWS_SANDBOX_REQUEST_DIR", &dir) };
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (removed, fresh_stays) = runtime.block_on(async {
+            let index = crate::workbench_es::RUNS_INDEX;
+            let store = crate::test_store::serve(vec![(index, ENDED, run(ENDED, &a, "timed_out")), (index, WAITING, run(WAITING, &b, "queued"))]).await;
+            let state = crate::caller_limits_router_tests::state(&store);
+            withdraw_once(&state).await;
+            let removed = !left_over.exists();
+            // A retry has just written this one; its run is not stored yet.
+            let fresh = write(&a, ENDED, 0);
+            withdraw_once(&state).await;
+            (removed, fresh.exists())
+        });
+        unsafe { std::env::remove_var("WINDOWS_SANDBOX_REQUEST_DIR") };
+        let kept = waiting.exists() && unknown.exists();
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(removed && fresh_stays && kept, "{removed} {fresh_stays} {kept}");
+    }
+
+    #[test]
+    fn only_the_request_of_an_ended_run_is_left_over() {
+        let sha = "a".repeat(64);
+        let name = format!("{sha}.request");
+        let marker = json!({"run_id": "run_a", "route": "windows-sandbox"});
+        let run = |id: &str, state: &str| WorkbenchRun {
+            id: id.into(),
+            payload_sha256: sha.clone(),
+            children: vec![
+                WorkbenchChild { analyzer_id: "windows-sandbox".into(), state: state.into(), ..Default::default() },
+                WorkbenchChild { analyzer_id: "deterministic".into(), state: "completed".into(), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        assert!(request_is_left_over(&marker, &name, &run("run_a", "timed_out")));
+        for waiting in ["queued", "claimed", "running", "unknown"] {
+            assert!(!request_is_left_over(&marker, &name, &run("run_a", waiting)), "{waiting}");
+        }
+        assert!(!request_is_left_over(&marker, &name, &run("run_b", "timed_out")), "another run's");
+        assert!(!request_is_left_over(&marker, "other.request", &run("run_a", "timed_out")));
+        assert!(!request_is_left_over(&json!({"run_id": "run_a", "route": "linux-sandbox"}), &name, &run("run_a", "timed_out")));
+        assert!(!request_is_left_over(&json!(null), &name, &run("run_a", "timed_out")), "an empty marker names no run");
+    }
+
+    #[test]
     fn windows_rejections_belong_to_one_run_and_route() {
         let marker = json!({"run_id":"run_a","route":"windows-sandbox","code":"store-unavailable"});
         assert!(windows_rejection(&marker, "run_a", "windows-sandbox").unwrap().contains("unavailable"));
@@ -2188,6 +2391,61 @@ mod tests {
         assert!(belongs_to_run(&unnamed, "run_first", "windows-ghosts"));
         // A queue job (status.json) names its run at the top level.
         assert!(belongs_to_run(&json!({"run_id": "run_second", "state": "failed"}), "run_second", "linux-sandbox"));
+    }
+
+    #[test]
+    fn a_late_result_of_the_first_attempt_does_not_end_the_second() {
+        // APIARY#4697/#4708: given up at its deadline, retried, and then the
+        // host finishes the first request.
+        let now = chrono::Utc::now();
+        let ago = |minutes: i64| (now - chrono::Duration::minutes(minutes)).to_rfc3339();
+        let ahead = (now + chrono::Duration::minutes(30)).to_rfc3339();
+        let sha = "ab".repeat(32);
+        let mut run = WorkbenchRun {
+            id: "run_a".into(),
+            payload_sha256: sha.clone(),
+            created_at: ago(40),
+            children: vec![WorkbenchChild {
+                analyzer_id: "linux-sandbox".into(),
+                state: "timed_out".into(),
+                started_at: ago(39),
+                created_at: ago(40),
+                attempts: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        crate::run_attempts::open(&mut run, 0, Default::default());
+        track_attempts(&mut run, &[]);
+        let child = &mut run.children[0];
+        (child.attempts, child.state, child.created_at) = (2, "claimed".into(), ago(5));
+        (child.deadline, child.queue_deadline) = (ahead.clone(), ahead);
+        child.started_at.clear();
+        crate::run_attempts::open(&mut run, 0, Default::default());
+        let result = |job: &str, taken: i64, ended: i64, attempt: Value| {
+            json!({"job": job, "sha256": sha, "run_id": "run_a", "attempt": attempt, "requested_at": ago(taken),
+                "started_at": ago(taken), "completed_at": ago(ended), "run_status": "completed", "risk_score": 5})
+        };
+        let first = result("linux-20261227T140000Z-abababababab", 39, 3, Value::Null);
+        let (run, _) = reconcile_observations(run, std::slice::from_ref(&first), &json!({}));
+        assert_eq!(run.children[0].state, "claimed");
+        assert_eq!(run.attempt_log[0].job, first["job"].as_str().unwrap());
+        assert_eq!((run.attempt_log[0].state.as_str(), run.attempt_log[1].state.as_str()), ("timed_out", ""));
+        // The second result says which attempt it is.
+        let second = result("linux-20261227T143000Z-abababababab", 4, 1, json!(2));
+        let (run, _) = reconcile_observations(run, &[first.clone(), second.clone()], &json!({}));
+        assert_eq!((run.children[0].state.as_str(), run.children[0].job.as_str()), ("completed", second["job"].as_str().unwrap()));
+        assert_eq!((run.attempt_log[1].state.as_str(), run.attempt_log[1].finished_source.as_str()), ("completed", "host"));
+        assert!(run.cleanup_pending, "both wait for their host");
+
+        // The purge takes both jobs' files, and a share shows none of it.
+        let none = Referenced { results: Default::default(), tools: Default::default() };
+        let (artifacts, _) = plan_artifacts(&run, &none, |_, _, _| None);
+        assert_eq!(artifacts.len(), 2);
+        let shared = crate::run_shares::redacted_view(&run, &Default::default()).to_string();
+        for word in ["attempt", "cleanup", "admission", "linux-2026"] {
+            assert!(!shared.contains(word), "{word}");
+        }
     }
 
     #[test]
