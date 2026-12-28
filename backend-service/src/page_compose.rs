@@ -1136,106 +1136,236 @@ fn score_rows(series: &Value) -> Value {
 
 // ---- Overview views -------------------------------------------------------------
 
+#[derive(serde::Deserialize)]
+pub struct ViewsQuery {
+    #[serde(default)]
+    view: String,
+    #[serde(default)]
+    section: String,
+}
+
+/// What one region of the drill-down views is drawn from (APIARY#4679).
+/// Nothing outside its list is read, so a part that fails elsewhere cannot
+/// take the region with it.
+struct Needs {
+    /// The dashboard aggregation's `?parts=`; `""` is every slice, `None` no read.
+    dashboard: Option<&'static str>,
+    payloads: bool,
+    campaigns: bool,
+    charts: &'static [&'static str],
+}
+
+const EVERY_CHART: &[&str] = &[
+    "os-distribution",
+    "tcp-stack-clusters",
+    "ics-functions",
+    "decoy-requests",
+    "decoy-client-fingerprints",
+    "ja4h-fingerprints",
+    "ja4l-fingerprints",
+    "ja4x-fingerprints",
+    "tls-fingerprints",
+    "ssh-fingerprints",
+    "endlessh-held-histogram",
+    "dionaea-cves",
+    "ml-backlog",
+    "netflow-bytes",
+    "netflow-packets",
+    "anomaly-trend",
+];
+
+/// The reads of one (view, section). No view is the whole answer, as callers
+/// from before the selector get it; a blank section is the view's first one.
+fn needs(view: &str, section: &str) -> Result<Needs, String> {
+    let only = |dashboard, charts| Needs { dashboard, payloads: false, campaigns: false, charts };
+    Ok(match (view, section) {
+        ("", "") => Needs { dashboard: Some(""), payloads: true, campaigns: true, charts: EVERY_CHART },
+        ("health", _) => only(Some("sensors,protocols"), &["ml-backlog"]),
+        ("threats", "" | "who") => only(Some("top_ips,top_ports,countries,asns,providers"), &[]),
+        ("threats", "traffic") => only(None, &["netflow-bytes", "netflow-packets", "anomaly-trend"]),
+        // Its figures are a read of their own (`/api/v1/exploits`).
+        ("threats", "exploits") => only(None, &[]),
+        ("behavior", "" | "input") => only(Some("top_creds,top_commands,clients,top_paths"), &[]),
+        ("behavior", "fingerprints") => only(
+            Some("fingerprints"),
+            &[
+                "os-distribution",
+                "tcp-stack-clusters",
+                "tls-fingerprints",
+                "ssh-fingerprints",
+                "ja4h-fingerprints",
+                "ja4l-fingerprints",
+                "ja4x-fingerprints",
+            ],
+        ),
+        ("behavior", "decoys") => only(None, &["decoy-requests", "decoy-client-fingerprints", "ics-functions", "endlessh-held-histogram"]),
+        ("evidence", _) => Needs { dashboard: Some("alerts,alert_cats"), payloads: true, campaigns: true, charts: &[] },
+        _ => return Err("view: health, threats (who, traffic, exploits), behavior (input, fingerprints, decoys) or evidence".into()),
+    })
+}
+
+/// One chart by its route name.
+async fn chart(state: &AppState, name: &'static str) -> Part {
+    use crate::charts;
+    let s = State(state.clone());
+    match name {
+        "os-distribution" => part(name, charts::os_distribution(s).await).await,
+        "tcp-stack-clusters" => part(name, charts::tcp_stack_clusters(s).await).await,
+        "ics-functions" => part(name, charts::ics_functions(s).await).await,
+        "decoy-requests" => part(name, charts::decoy_requests(s).await).await,
+        "decoy-client-fingerprints" => part(name, charts::decoy_client_fingerprints(s).await).await,
+        "ja4h-fingerprints" => part(name, charts::ja4h_fingerprints(s).await).await,
+        "ja4l-fingerprints" => part(name, charts::ja4l_fingerprints(s).await).await,
+        "ja4x-fingerprints" => part(name, charts::ja4x_fingerprints(s).await).await,
+        "tls-fingerprints" => part(name, charts::tls_fingerprints(s).await).await,
+        "ssh-fingerprints" => part(name, charts::ssh_fingerprints(s).await).await,
+        "endlessh-held-histogram" => part(name, charts::endlessh_histogram(s).await).await,
+        "dionaea-cves" => part(name, charts::dionaea_cves(s).await).await,
+        "ml-backlog" => part(name, charts::ml_backlog(s).await).await,
+        "netflow-bytes" => part(name, charts::netflow_bytes(s).await).await,
+        "netflow-packets" => part(name, charts::netflow_packets(s).await).await,
+        "anomaly-trend" => part(name, charts::anomaly_trend(s).await).await,
+        _ => Ok(Value::Null),
+    }
+}
+
 #[utoipa::path(
     get,
     path = "/api/v1/overview/views",
-    summary = "The overview's views in one read (apiary-dashboard#578).",
+    summary = "The overview's drill-down views, or one region of them (apiary-dashboard#578, APIARY#4679).",
+    params(
+        ("view" = inline(Option<String>), Query, description = "health, threats, behavior or evidence; absent is every part at once."),
+        ("section" = inline(Option<String>), Query, description = "threats: who, traffic or exploits; behavior: input, fingerprints or decoys; blank is the first."),
+    ),
     responses(
-        (status = 200, description = "{dashboard: GET /api/v1/overview/dashboard, payloads: GET /api/v1/payloads?size=15&aggs=sources, campaigns: GET /api/v1/campaigns?size=15, charts: {<chart name>: GET /api/v1/charts/<chart name>} for os-distribution, tcp-stack-clusters, ics-functions, decoy-requests, decoy-client-fingerprints, ja4h-fingerprints, ja4l-fingerprints, ja4x-fingerprints, tls-fingerprints, ssh-fingerprints, endlessh-held-histogram, dionaea-cves, ml-backlog, netflow-bytes, netflow-packets and anomaly-trend}.", body = inline(serde_json::Value), content_type = "application/json"),
+        (status = 200, description = "{dashboard: GET /api/v1/overview/dashboard, payloads: GET /api/v1/payloads?size=15&aggs=sources, campaigns: GET /api/v1/campaigns?size=15, charts: {<chart name>: GET /api/v1/charts/<chart name>}}. With a view, only what that region draws is read: the rest is null and `charts` holds its charts alone.", body = inline(serde_json::Value), content_type = "application/json"),
+        (status = 400, description = "Rejected: no such view or section.", body = String, content_type = "text/plain"),
         (status = 502, description = "A part failed.", body = String, content_type = "text/plain"),
     ),
     security(("serviceToken" = [])),
 )]
-pub async fn overview_views(State(state): State<AppState>) -> Answer {
-    use crate::charts;
+pub async fn overview_views(State(state): State<AppState>, Query(selection): Query<ViewsQuery>) -> Answer {
+    let needs = needs(&selection.view, &selection.section).map_err(|message| (StatusCode::BAD_REQUEST, message))?;
     let s = || State(state.clone());
     let (dashboard, payloads, campaigns) = tokio::join!(
         async {
-            part(
-                "dashboard",
-                crate::dashboard::dashboard(s(), query(json!({}))).await,
-            )
-            .await
+            let Some(parts) = needs.dashboard else { return Ok(Value::Null) };
+            let slices = if parts.is_empty() { json!({}) } else { json!({"parts": parts}) };
+            part("dashboard", crate::dashboard::dashboard(s(), query(slices)).await).await
         },
         async {
+            if !needs.payloads {
+                return Ok(Value::Null);
+            }
             part(
                 "payloads",
-                crate::stores::payloads(
-                    s(),
-                    query(json!({"offset": 0, "size": 15, "aggs": "sources"})),
-                    query(json!({})),
-                )
-                .await,
+                crate::stores::payloads(s(), query(json!({"offset": 0, "size": 15, "aggs": "sources"})), query(json!({}))).await,
             )
             .await
         },
         async {
-            part(
-                "campaigns",
-                crate::stores::campaigns(s(), query(json!({"offset": 0, "size": 15}))).await,
-            )
-            .await
+            if !needs.campaigns {
+                return Ok(Value::Null);
+            }
+            part("campaigns", crate::stores::campaigns(s(), query(json!({"offset": 0, "size": 15}))).await).await
         },
     );
-    let (a, b, c, d, e, f, g, h) = tokio::join!(
-        async { part("os-distribution", charts::os_distribution(s()).await).await },
-        async { part("tcp-stack-clusters", charts::tcp_stack_clusters(s()).await).await },
-        async { part("ics-functions", charts::ics_functions(s()).await).await },
-        async { part("decoy-requests", charts::decoy_requests(s()).await).await },
-        async {
-            part(
-                "decoy-client-fingerprints",
-                charts::decoy_client_fingerprints(s()).await,
-            )
-            .await
-        },
-        async { part("ja4h-fingerprints", charts::ja4h_fingerprints(s()).await).await },
-        async { part("ja4l-fingerprints", charts::ja4l_fingerprints(s()).await).await },
-        async { part("ja4x-fingerprints", charts::ja4x_fingerprints(s()).await).await },
-    );
-    let (i, j, k, l, m, n, o, p) = tokio::join!(
-        async { part("tls-fingerprints", charts::tls_fingerprints(s()).await).await },
-        async { part("ssh-fingerprints", charts::ssh_fingerprints(s()).await).await },
-        async {
-            part(
-                "endlessh-held-histogram",
-                charts::endlessh_histogram(s()).await,
-            )
-            .await
-        },
-        async { part("dionaea-cves", charts::dionaea_cves(s()).await).await },
-        async { part("ml-backlog", charts::ml_backlog(s()).await).await },
-        async { part("netflow-bytes", charts::netflow_bytes(s()).await).await },
-        async { part("netflow-packets", charts::netflow_packets(s()).await).await },
-        async { part("anomaly-trend", charts::anomaly_trend(s()).await).await },
-    );
-    Ok(Json(json!({
-        "dashboard": dashboard?,
-        "payloads": payloads?,
-        "campaigns": campaigns?,
-        "charts": {
-            "os-distribution": a?,
-            "tcp-stack-clusters": b?,
-            "ics-functions": c?,
-            "decoy-requests": d?,
-            "decoy-client-fingerprints": e?,
-            "ja4h-fingerprints": f?,
-            "ja4l-fingerprints": g?,
-            "ja4x-fingerprints": h?,
-            "tls-fingerprints": i?,
-            "ssh-fingerprints": j?,
-            "endlessh-held-histogram": k?,
-            "dionaea-cves": l?,
-            "ml-backlog": m?,
-            "netflow-bytes": n?,
-            "netflow-packets": o?,
-            "anomaly-trend": p?,
-        },
-    })))
+    let (dashboard, payloads, campaigns) = (dashboard?, payloads?, campaigns?);
+    let mut charts = serde_json::Map::new();
+    // Eight at a time, as before the selector.
+    for names in needs.charts.chunks(8) {
+        let answers = futures::future::join_all(names.iter().map(|name| chart(&state, name))).await;
+        for (name, answer) in names.iter().zip(answers) {
+            charts.insert(name.to_string(), answer?);
+        }
+    }
+    Ok(Json(json!({"dashboard": dashboard, "payloads": payloads, "campaigns": campaigns, "charts": charts})))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
+    /// A store that answers every search with nothing, keeps what it was asked
+    /// for, and can fail one index.
+    async fn recording_store(failing: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
+        let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+        let log = asked.clone();
+        let app = axum::Router::new().fallback(axum::routing::any(move |uri: axum::http::Uri| {
+            let log = log.clone();
+            async move {
+                log.lock().unwrap().push(uri.path().to_owned());
+                if !failing.is_empty() && uri.path().contains(failing) {
+                    return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(serde_json::json!({"error": "broken"})));
+                }
+                let empty = serde_json::json!({"id": "pit", "took": 1, "timed_out": false, "_shards": {"total": 1, "successful": 1, "failed": 0}, "hits": {"total": {"value": 0, "relation": "eq"}, "hits": []}, "aggregations": {"points": {"doc_count": 0, "by_place": {"buckets": []}}}});
+                (axum::http::StatusCode::OK, axum::Json(empty))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (address, asked)
+    }
+
+    async fn views(url: &str, view: &str, section: &str) -> super::Answer {
+        let state = crate::caller_limits_router_tests::state(url);
+        let selection = super::ViewsQuery { view: view.into(), section: section.into() };
+        super::overview_views(axum::extract::State(state), axum::extract::Query(selection)).await
+    }
+
+    /// APIARY#4679: a region reads what it draws and nothing else.
+    #[tokio::test]
+    async fn each_overview_region_reads_only_its_own_parts() {
+        let regions = [
+            ("health", "", &["ml-backlog"][..]),
+            ("threats", "who", &[]),
+            ("threats", "traffic", &["netflow-bytes", "netflow-packets", "anomaly-trend"]),
+            ("threats", "exploits", &[]),
+            ("behavior", "", &[]),
+            ("behavior", "fingerprints", &["os-distribution", "tcp-stack-clusters", "tls-fingerprints", "ssh-fingerprints", "ja4h-fingerprints", "ja4l-fingerprints", "ja4x-fingerprints"]),
+            ("behavior", "decoys", &["decoy-requests", "decoy-client-fingerprints", "ics-functions", "endlessh-held-histogram"]),
+            ("evidence", "", &[]),
+        ];
+        let (url, asked) = recording_store("").await;
+        let whole = views(&url, "", "").await.expect("the whole answer").0;
+        assert_eq!(whole["charts"].as_object().unwrap().len(), super::EVERY_CHART.len());
+        let everything = std::mem::take(&mut *asked.lock().unwrap()).len();
+        for (view, section, charts) in regions {
+            let answer = views(&url, view, section).await.expect(view).0;
+            let mut given: Vec<&str> = answer["charts"].as_object().unwrap().keys().map(String::as_str).collect();
+            let mut wanted = charts.to_vec();
+            given.sort_unstable();
+            wanted.sort_unstable();
+            assert_eq!(given, wanted, "{view} {section}");
+            assert_eq!(answer["payloads"].is_null(), view != "evidence", "{view} {section}");
+            assert_eq!(answer["campaigns"].is_null(), view != "evidence", "{view} {section}");
+            let asked = std::mem::take(&mut *asked.lock().unwrap());
+            println!("{view} {section}: {} store requests of {everything}", asked.len());
+            assert!(asked.len() < everything, "{view} {section}: {asked:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_subtitle_is_read_without_the_head() {
+        let (url, asked) = recording_store("").await;
+        let state = crate::caller_limits_router_tests::state(&url);
+        let query = serde_json::from_value(serde_json::json!({"part": "description"})).unwrap();
+        let answer = crate::overview_page::page(axum::extract::State(state), None, axum::extract::Query(query)).await.expect("subtitle").0;
+        assert!(answer["description"].as_str().unwrap().contains(" · generated "), "{answer}");
+        assert!(asked.lock().unwrap().iter().all(|path| !path.ends_with("_search")), "{asked:?}");
+    }
+
+    #[tokio::test]
+    async fn an_overview_region_does_not_fail_with_a_part_it_does_not_draw() {
+        let (url, _) = recording_store("payload").await;
+        let _ = views(&url, "health", "").await.expect("health draws no payload");
+        views(&url, "evidence", "").await.expect_err("evidence draws them");
+        for (view, section) in [("nothing", ""), ("threats", "nothing"), ("", "who")] {
+            let (status, _) = views(&url, view, section).await.unwrap_err();
+            assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{view} {section}");
+        }
+    }
 
     #[test]
     fn the_topology_view_joins_shape_health_and_services_as_the_page_draws_them() {
