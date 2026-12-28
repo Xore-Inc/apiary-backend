@@ -35,6 +35,20 @@ precision reaches them as a task on the encrypted `bff` overlay
 ([`docs/BACKEND-TLS.md`](../../docs/BACKEND-TLS.md), "A dashboard on
 precision"); never a host publish.
 
+## Uploads for the sandbox
+
+`mounted` mounts `/var/lib/apiary-uploads`. Every upload gets a receipt in the
+search store before its file is stored; while that cannot be written, uploads
+answer 503. A caller that sends `idempotency_key` gets the same receipt for a
+retry. `GET /api/v1/payloads/upload/reconciliation` on `mounted`
+(administrators) counts pending receipts, stored receipts whose file is gone,
+files without a receipt and abandoned temporary files, with the age of the
+oldest; samples and tools apart. It changes nothing. A file without a receipt
+is not proof that it may go: check again, and check the age, before removing
+anything by hand. A finished file is published with a hard link, so the folder
+has to be one file system; one that cannot link fails every upload with 500 and
+keeps nothing.
+
 ## Audit trail
 
 `/state/dashboard-audit.jsonl`, on the `dashboard-state` volume, written by
@@ -64,6 +78,7 @@ read -rs v; printf %s "$v" | docker secret create backend-api_<name>_v1 -; unset
 | `api_es_password` | `BACKEND_ES_PASSWORD` |
 | `mounted_es_password` | `BACKEND_MOUNTED_ES_PASSWORD` |
 | `self_ips` | `HONEYPOT_SELF_IPS` |
+| `self_domains` | `HONEYPOT_SELF_DOMAINS`: the content of `/etc/apiary/feeds-own-domains` on the homeserver |
 | `service_token` | `DASHBOARD_SERVICE_TOKEN` |
 | `actor_assertion_public_key` | `ACTOR_ASSERTION_PUBLIC_KEY` |
 | `dev_service_token` | `DEV_SERVICE_TOKEN` |
@@ -72,7 +87,14 @@ read -rs v; printf %s "$v" | docker secret create backend-api_<name>_v1 -; unset
 | `canary_secret_key` | `CANARY_SECRET_KEY` |
 | `live_view_key` | `LIVE_VIEW_KEY` |
 
-The values are in the essentials backup. To replace one, create `_v2` the same way, bump the name
+The values are in the essentials backup.
+
+The internal handoff bundle of a run never carries our own addresses or domain names. It needs
+both lists: `self_ips`, and our domain names in `self_domains` (commas or one per line; every name
+under a listed one counts). A list without a usable name leaves every domain name out. When
+`feeds-own-domains` changes, `self_domains` needs a new version too.
+
+To replace one, create `_v2` the same way, bump the name
 in `stack.yml` and deploy.
 
 ## Rollback

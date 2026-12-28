@@ -18,7 +18,7 @@ use std::collections::HashSet;
 
 use crate::AppState;
 
-const FILE_ROWS: &[&str] = &["zeek-proxy-v1-files-*"];
+pub(crate) const FILE_ROWS: &[&str] = &["zeek-proxy-v1-files-*"];
 const STORED: &[&str] = &["extracted-files-v1-*"];
 const INVENTORY: &[&str] = &["dashboard-payload-inventory-v1"];
 /// Distinct contents looked up per answer; observations beyond are `uncounted`.
@@ -69,11 +69,31 @@ fn above_zero(field: &str) -> Value {
     json!({"bool": {"filter": {"exists": {"field": field}}, "must_not": term(field, "0")}})
 }
 
+/// What makes an extraction less than the whole file.
+struct Flaws {
+    cut: Value,
+    gap: Value,
+    timed_out: Value,
+    empty: Value,
+}
+
+fn flaws() -> Flaws {
+    Flaws {
+        cut: term("zeek.extracted_cutoff", "true"),
+        gap: json!({"bool": {"should": [above_zero("zeek.missing_bytes"), above_zero("zeek.overflow_bytes")], "minimum_should_match": 1}}),
+        timed_out: term("zeek.timedout", "true"),
+        empty: term("zeek.seen_bytes", "0"),
+    }
+}
+
+/// The rows whose file was extracted whole: the `complete` branch of [`body`].
+pub(crate) fn whole() -> Value {
+    let Flaws { cut, gap, timed_out, empty } = flaws();
+    json!({"bool": {"filter": term("zeek.disposition", "extraction_requested"), "must_not": [cut, gap, timed_out, empty]}})
+}
+
 fn body(overdue_before: &str) -> Value {
-    let cut = term("zeek.extracted_cutoff", "true");
-    let gap = json!({"bool": {"should": [above_zero("zeek.missing_bytes"), above_zero("zeek.overflow_bytes")], "minimum_should_match": 1}});
-    let timed_out = term("zeek.timedout", "true");
-    let empty = term("zeek.seen_bytes", "0");
+    let Flaws { cut, gap, timed_out, empty } = flaws();
     json!({
         "size": 0,
         "track_total_hits": true,

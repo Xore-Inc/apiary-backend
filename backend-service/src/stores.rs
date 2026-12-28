@@ -320,6 +320,9 @@ async fn store_page_excluding(
     if let Some(clause) = window {
         body["query"] = json!({"bool": {"filter": [clause, body["query"].clone()]}});
     }
+    if indices == [crate::reports_store::GENERATED_INDEX] && crate::credential_view::accounts_only() {
+        body["query"] = json!({"bool": {"filter": [crate::reports_store::for_viewers(), body["query"].clone()]}});
+    }
     if let Some(field) = counted {
         with_counts(&mut body, field, q);
     }
@@ -622,7 +625,7 @@ pub(crate) fn alert_text_filter(text: Option<&str>) -> Option<Value> {
     }
     if crate::credential_view::accounts_only() {
         return Some(json!({"bool": {
-            "should": [{"term": {"Key": {"value": needle, "case_insensitive": true}}}, {"match_phrase": {"Message": needle}}],
+            "should": [{"term": {"Key": {"value": needle, "case_insensitive": true}}}, viewer_search::shown_phrase("Message", needle)],
             "minimum_should_match": 1
         }}));
     }
