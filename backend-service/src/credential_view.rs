@@ -314,6 +314,22 @@ fn mark_passwords(value: &mut Value) {
     }
 }
 
+/// Whether a viewer would read less of this than an administrator, for a file
+/// that is written once and cannot be redacted afterwards. Asks the value as it
+/// is, so it holds for a read that is not made for a viewer.
+pub(crate) fn tells_a_password(value: &Value) -> bool {
+    let typed = |text: &str| typed_password::without(text).is_some() || redact_login_message(text).is_some();
+    match value {
+        Value::String(text) => typed(text),
+        Value::Array(items) => items.iter().any(tells_a_password),
+        Value::Object(map) => map.iter().any(|(key, value)| {
+            let named = is_secret_key(key) || is_access_name(key);
+            (named && value.as_str().is_some_and(|text| !text.is_empty())) || typed(key) || tells_a_password(value)
+        }),
+        _ => false,
+    }
+}
+
 /// Strips every password from a JSON value, in place (layer 2 above).
 pub fn strip_secrets(value: &mut Value) {
     match value {

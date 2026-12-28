@@ -780,8 +780,9 @@ pub async fn render_definition_to_stored(
     // text cannot be read back.
     // A firing's line names its note.
     let tells = |text: String| hidden.mentioned(&text) || text.contains(crate::credential_view::FIRING_TEXT);
-    let mut names_canary = tells(format!("{def:?}"));
-    let mut drawn_from = |input: &dyn std::fmt::Debug| names_canary |= tells(format!("{input:?}"));
+    let told = |input: Value| tells(input.to_string()) || crate::credential_view::tells_a_password(&input);
+    let mut for_administrators = told(json!(def));
+    let mut drawn_from = |input: Value| for_administrators |= told(input);
 
     // What a payload report was made from and would lose with the next lookup.
     let mut evidence = None;
@@ -795,7 +796,7 @@ pub async fn render_definition_to_stored(
                 .await
                 .map_err(|_| "scope.job does not resolve to a completed sandbox result".to_string())?
                 .0;
-            drawn_from(&doc);
+            drawn_from(json!(&doc));
             crate::report_pdf::render_sandbox_pdf(&doc, generated, theme, branding)
         }
         ReportTemplateKind::Ghidra => {
@@ -807,7 +808,7 @@ pub async fn render_definition_to_stored(
                 .await
                 .map_err(|_| "scope.hash does not resolve to a completed ghidra result".to_string())?
                 .0;
-            drawn_from(&doc);
+            drawn_from(json!(&doc));
             crate::report_pdf::render_ghidra_pdf(&doc, generated, theme, branding)
         }
         ReportTemplateKind::Payload => {
@@ -826,7 +827,7 @@ pub async fn render_definition_to_stored(
                 .await
                 .map(|json| json.0)
                 .unwrap_or(Value::Null);
-            drawn_from(&(hash, &inventory, &analysis, &detail.yara, &sandbox_runs, &github_analysis));
+            drawn_from(json!([hash, &inventory, &analysis, &detail.yara, &sandbox_runs, &github_analysis]));
             let sha256 = std::iter::once(hash).chain(inventory["sha256"].as_str()).find(|h| h.len() == 64);
             if let Some(sha256) = sha256 {
                 let kept = crate::report_evidence::snapshot(state, sha256).await;
@@ -850,7 +851,9 @@ pub async fn render_definition_to_stored(
                 .await
                 .map_err(|e| e.to_string())?;
             data.title = title.clone();
-            drawn_from(&data);
+            // Rows the report does not print do not count.
+            let prints_rows = crate::report_pdf::normalize_report_elements(&def.elements).iter().any(|element| element == crate::report_pdf::ELEMENT_EVENT_APPENDIX);
+            drawn_from(json!(crate::report_pdf::ReportData { events: if prints_rows { data.events.clone() } else { Vec::new() }, ..data.clone() }));
             crate::report_pdf::render_report_pdf(&data, theme, branding, &def.elements, appendix_limit)
         }
     };
@@ -867,7 +870,7 @@ pub async fn render_definition_to_stored(
             size_bytes: 0,
             created_at: String::new(),
             origin: origin.to_string(),
-            viewer_readable: !names_canary,
+            viewer_readable: !for_administrators,
         },
         pdf,
         occurrence,
