@@ -201,6 +201,7 @@ pub mod store_window;
 pub mod stores;
 pub mod ics_severity;
 pub mod ioc_correlation;
+pub mod relevance;
 pub mod reputation;
 pub mod threat_intel;
 pub mod topology;
