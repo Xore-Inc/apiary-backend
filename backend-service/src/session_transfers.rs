@@ -34,8 +34,8 @@ pub struct TransfersQuery {
 /// What makes one reported attempt: the sensor's time to the microsecond, its
 /// session, the event and what it names. The same event delivered again has all
 /// of them and is one row; `@timestamp` alone would merge a loop's retries.
-/// The last part is a digest of what the event names: a page cursor carries the
-/// key, and a URL can hold a password.
+/// The last part is a digest of what the event names, as the reader is shown it:
+/// a page cursor carries the key.
 type Key = (String, String, String, String);
 
 #[derive(Default)]
@@ -59,22 +59,15 @@ fn sha256(value: &Value) -> Option<String> {
     (digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())).then(|| digest.to_ascii_lowercase())
 }
 
-/// A URL without the name and password in front of its host.
-fn without_userinfo(url: &str) -> String {
-    let start = url.find("://").map_or(0, |at| at + 3);
-    let rest = &url[start..];
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    match rest[..end].rfind('@') {
-        Some(at) => format!("{}{}", &url[..start], &rest[at + 1..]),
-        None => url.to_string(),
-    }
-}
-
-/// An attacker's text as it is shown: no credentials in it.
+/// An attacker's text as this request's account reads it: an administrator as
+/// it was recorded, a viewer without the credentials in it.
 fn shown(value: &Value) -> Option<String> {
     let raw = value.as_str().filter(|text| !text.is_empty())?;
-    let words: Vec<String> = raw.split(' ').map(|word| if word.contains("://") { without_userinfo(word) } else { word.to_string() }).collect();
-    Some(crate::secrets_boundary::redact_values(&words.join(" ")))
+    if !crate::credential_view::accounts_only() {
+        return Some(raw.to_string());
+    }
+    let typed = crate::typed_password::without(raw);
+    Some(crate::secrets_boundary::redact_values(typed.as_deref().unwrap_or(raw)))
 }
 
 fn history(hits: &[Value]) -> History {
@@ -101,14 +94,15 @@ fn history(hits: &[Value]) -> History {
         };
         // A failed attempt has no content, whatever its record carries.
         let digest = sha256(&record["shasum"]).filter(|_| outcome == "completed");
-        let url = without_userinfo(text(&record["url"]));
-        let url_shown = (!url.is_empty()).then(|| crate::secrets_boundary::redact_values(&url));
-        let named = [text(&record["url"]), digest.as_deref().unwrap_or_default(), text(&record["filename"]), text(&record["destfile"])].join("\0");
+        let [url, name, destination] = ["url", "filename", "destfile"].map(|key| shown(&record[key]));
+        // Of what is shown, not of what was typed: a digest that a reader gets
+        // would let them try passwords.
+        let named = [&url, &digest, &name, &destination].map(|part| part.as_deref().unwrap_or_default()).join("\0");
         let key = (at.clone(), session.clone(), event.to_string(), Sha256::digest(named).iter().map(|b| format!("{b:02x}")).collect());
         let row = json!({
             "id": hit["_id"], "at": at, "session": session, "sensor": source["event"]["sensor"],
-            "direction": direction, "outcome": outcome, "error": shown(&record["error"]), "url": url_shown,
-            "name": shown(&record["filename"]), "destination": shown(&record["destfile"]), "sha256": digest,
+            "direction": direction, "outcome": outcome, "error": shown(&record["error"]), "url": url,
+            "name": name, "destination": destination, "sha256": digest,
             // Cowrie: the content was on its disk before this attempt.
             "seen_before": record["duplicate"].as_bool(),
             // Only a late event says so; an older sensor says nothing at all.

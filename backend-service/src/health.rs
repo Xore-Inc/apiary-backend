@@ -750,9 +750,14 @@ fn with_recent(snapshot: &serde_json::Value, recent: &serde_json::Value) -> serd
     security(("serviceToken" = [])),
 )]
 pub async fn source_health(State(state): State<AppState>) -> Result<Json<SourceHealth>, (StatusCode, String)> {
-    let (mut health, capture) = tokio::join!(read_source_health(&state), crate::capture_health::load(&state.es));
+    let (mut health, capture, dispositions) = tokio::join!(
+        read_source_health(&state),
+        crate::capture_health::load(&state.es),
+        crate::file_disposition::read(&state)
+    );
     if let Ok(health) = &mut health {
         health.capture = Some(capture);
+        health.file_dispositions = dispositions;
     }
     health.map(Json)
 }
@@ -809,14 +814,14 @@ pub(crate) async fn read_source_health(state: &AppState) -> Result<SourceHealth,
     let workbench = workbench_health(&state).await;
     let gpu_queue = gpu_queue_health(&state).await;
     let payload_capture = crate::payload_seen::capture_health(&state).await;
-    let file_dispositions = crate::file_disposition::read(&state).await;
     let feeds = crate::feeds::load(&state).await;
     Ok(SourceHealth {
         feeds,
         cluster_status,
         capture: None,
         payload_capture,
-        file_dispositions,
+        // Read for the page alone, not for every shell.
+        file_dispositions: None,
         total_documents,
         sensors,
         yara,
@@ -995,7 +1000,7 @@ mod sandbox_isolation_tests {
             "virbr-cape".to_string(),
             BridgeIsolation { route: "cape".into(), verified: false, failures: vec!["zone".into()], ..Default::default() },
         );
-        ReadinessReport { probed_at: probed_at.into(), routes: HashMap::new(), isolation, network_modes: HashMap::new(), guest_images: HashMap::new(), image_inventory: HashMap::new() }
+        ReadinessReport { probed_at: probed_at.into(), routes: HashMap::new(), isolation, network_modes: HashMap::new(), guest_images: HashMap::new(), image_inventory: HashMap::new(), run_layout: HashMap::new() }
     }
 
     #[test]

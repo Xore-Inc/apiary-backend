@@ -21,7 +21,8 @@ use crate::display::{self, TimeDisplay};
 use crate::page_rollup;
 use crate::rollups::geo::{self, Coverage};
 use crate::services_control::urlencode;
-use crate::sources_list::{self, display_age, Snapshot, COUNTRIES_SHOWN};
+use crate::source_rows;
+use crate::sources_list::{self, display_age, Listing, COUNTRIES_SHOWN};
 use crate::trust::VerifiedActor;
 use crate::AppState;
 
@@ -138,8 +139,8 @@ fn map_answer(map: Option<Map>, time: &TimeDisplay) -> Value {
         json!({
             "eligible_events": c.eligible_events,
             "placed_events": c.placed_events,
-            "country_only_events": c.country_events - c.placed_events,
-            "unknown_events": c.eligible_events - c.country_events,
+            "country_only_events": c.country_events.saturating_sub(c.placed_events),
+            "unknown_events": c.eligible_events.saturating_sub(c.country_events),
             "omitted_events": c.placed_events.saturating_sub(shown_events),
             "places": c.places,
             "omitted_places": c.places.saturating_sub(shown),
@@ -151,8 +152,8 @@ fn map_answer(map: Option<Map>, time: &TimeDisplay) -> Value {
                 "{} of {} events have a known city. {} are known by country only, {} have no known location.",
                 display::count(c.placed_events),
                 display::count(c.eligible_events),
-                display::count(c.country_events - c.placed_events),
-                display::count(c.eligible_events - c.country_events),
+                display::count(c.country_events.saturating_sub(c.placed_events)),
+                display::count(c.eligible_events.saturating_sub(c.country_events)),
             );
             if c.places > shown {
                 text.push_str(&format!(
@@ -181,18 +182,18 @@ fn map_answer(map: Option<Map>, time: &TimeDisplay) -> Value {
     })
 }
 
-/// The country totals of the sources snapshot: every event of ten days with a
+/// The country totals beside the list of sources: every event of ten days with a
 /// source address, whether or not its city is known.
-fn countries_answer(snapshot: Option<&Snapshot>, time: &TimeDisplay) -> Value {
-    let read = snapshot.and_then(|s| Some((s, sources_list::country_totals(&s.result)?)));
-    let Some((snapshot, totals)) = read else {
+fn countries_answer(listing: Option<&Listing>, time: &TimeDisplay) -> Value {
+    let read = listing.and_then(|listing| Some((listing, listing.countries.as_ref()?)));
+    let Some((listing, totals)) = read else {
         return json!({
             "state": "unavailable",
             "total": null,
             "total_display": "Unavailable",
             "rows": [],
             "coverage": null,
-            "caption": if snapshot.is_some() {
+            "caption": if listing.is_some() {
                 "Country totals are unavailable because not every event of the last 10 days was counted."
             } else {
                 "Country totals could not be read."
@@ -201,14 +202,14 @@ fn countries_answer(snapshot: Option<&Snapshot>, time: &TimeDisplay) -> Value {
             "empty_text": "",
         });
     };
-    let to = snapshot.made;
+    let to = listing.as_of;
     let from = to - chrono::Duration::days(10);
-    let age = snapshot.age_seconds();
+    let age = listing.age_seconds();
     let stale = age > page_rollup::MAX_AGE_SECS as i64;
     let until = time.absolute(&iso(to));
     let range = urlencode(&event_range(from, to, !stale));
-    let listed = totals.ranked.len().min(COUNTRIES_SHOWN);
-    let others = &totals.ranked[listed..];
+    let shown = totals.ranked.len().min(COUNTRIES_SHOWN);
+    let others = &totals.ranked[shown..];
     let other_events: u64 = others.iter().map(|c| c.1).sum();
     let mut coverage_text = format!(
         "{} of {} events have no known country.",
@@ -229,7 +230,7 @@ fn countries_answer(snapshot: Option<&Snapshot>, time: &TimeDisplay) -> Value {
         "window": {"from": iso(from), "to": iso(to), "hours": 240},
         "total": totals.ranked.len(),
         "total_display": display::count(totals.ranked.len() as u64),
-        "rows": totals.ranked[..listed].iter().map(|(country, events)| json!({
+        "rows": totals.ranked[..shown].iter().map(|(country, events)| json!({
             "country": country,
             "events": events,
             "events_display": display::count(*events),
@@ -272,14 +273,16 @@ pub async fn geography(
     Query(q): Query<GeographyQuery>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     let subject = verified.as_ref().map(|Extension(v)| v.subject.as_str());
-    let snapshot = async { tokio::time::timeout(REGION_BUDGET, sources_list::sources(&state)).await.ok()?.ok() };
-    let (map, snapshot, time) =
-        tokio::join!(map(&state), snapshot, crate::preferences::time_display(&state, subject, q.tz.as_deref()));
-    if map.is_none() && snapshot.is_none() {
+    // No rows: only what stands beside them.
+    let beside = source_rows::Wanted::default();
+    let listing = async { tokio::time::timeout(REGION_BUDGET, sources_list::list(&state, &beside)).await.ok()?.ok() };
+    let (map, listing, time) =
+        tokio::join!(map(&state), listing, crate::preferences::time_display(&state, subject, q.tz.as_deref()));
+    if map.is_none() && listing.is_none() {
         return Err((StatusCode::BAD_GATEWAY, "the map and the country totals could not be read".into()));
     }
     Ok(Json(json!({
         "map": map_answer(map, &time),
-        "countries": countries_answer(snapshot.as_deref(), &time),
+        "countries": countries_answer(listing.as_ref(), &time),
     })))
 }

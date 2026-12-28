@@ -506,6 +506,30 @@ fn ioc_scope(filters: Vec<Value>, extra_must_not: Vec<Value>) -> Value {
     json!({"bool": {"filter": filters, "must_not": must_not}})
 }
 
+/// Where our own sensors' events name an indicator of the reputation page, and
+/// the clause for the events about any of `values`; None for a kind no event names.
+pub(crate) fn own_events_of(kind: crate::reputation::Kind, values: &[String]) -> Option<(&'static str, Value)> {
+    use crate::reputation::Kind;
+    let name = match kind {
+        Kind::Ip => return Some(("source.ip", json!({"terms": {"source.ip": values}}))),
+        Kind::Sha256 => "hash",
+        Kind::Domain => "domain",
+        Kind::Url => "url",
+        Kind::Asn => return None,
+    };
+    let IocShape::Fields([field]) = &ioc_kind(name)?.shape else { return None };
+    let mut filters = vec![json!({"terms": {field.path: values}})];
+    if !field.sensors.is_empty() {
+        filters.push(json!({"terms": {"event.sensor": field.sensors}}));
+    }
+    Some((field.path, json!({"bool": {"filter": filters, "must_not": field_exceptions(field)}})))
+}
+
+/// `clause` over every event on record, without our own traffic.
+pub(crate) fn own_events_scope(clause: Value) -> Value {
+    ioc_scope(vec![time_range("all"), clause], vec![crate::es::internal_probe_exclusion()])
+}
+
 /// The window clause of a `range`: `now-<window>`, or one of the timeline's
 /// two further forms (`timeline_window`), a `<start>..<end>` span and `all`.
 fn time_range(range: &str) -> Value {

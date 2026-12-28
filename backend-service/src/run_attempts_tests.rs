@@ -195,6 +195,7 @@ fn report(minute: i64, verified: bool, drops: u64) -> ReadinessReport {
         routes: [("linux-sandbox".to_string(), RouteProbe { ready: true, reason: String::new() })].into(),
         isolation: [("br0".to_string(), bridge)].into(),
         network_modes: Default::default(),
+        run_layout: Default::default(),
         guest_images: Default::default(),
         image_inventory: Default::default(),
     }
