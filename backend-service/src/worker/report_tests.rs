@@ -103,7 +103,7 @@ async fn save(state: &AppState, occurrence: Option<&str>, byte: u8) -> Generated
         origin: "schedule".into(),
         ..Default::default()
     };
-    add_generated(state, meta, vec![byte], occurrence)
+    add_generated(state, meta, vec![byte], occurrence, None)
         .await
         .unwrap()
 }
