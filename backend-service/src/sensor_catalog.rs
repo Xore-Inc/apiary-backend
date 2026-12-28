@@ -6,13 +6,14 @@
 //!
 //! An installation that runs add-ons from an additional source (APIARY
 //! `docs/MODULES.md`) holds their rows itself, one document per sensor in
-//! `dashboard-sensor-catalog`. They are read at start and every minute, and
+//! `dashboard-sensor-catalog-v1`. They are read at start and every minute, and
 //! never replace a row of the pinned list.
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, RwLock};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 static CATALOG: LazyLock<HashMap<String, Value>> = LazyLock::new(|| {
@@ -42,33 +43,104 @@ static CATALOG: LazyLock<HashMap<String, Value>> = LazyLock::new(|| {
     rows
 });
 
-const ADDITIONS_INDEX: &str = "dashboard-sensor-catalog";
+const ADDITIONS_INDEX: &str = "dashboard-sensor-catalog-v1";
 const ADDITIONS_EVERY: Duration = Duration::from_secs(60);
 static ADDITIONS: LazyLock<RwLock<HashMap<String, Value>>> = LazyLock::new(Default::default);
 
+/// What the pages use of a stored row. Any other key is dropped, and a row
+/// with another shape is not taken.
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Addition {
+    #[serde(skip_serializing)]
+    id: String,
+    kind: String,
+    what: String,
+    #[serde(default)]
+    protocols: Vec<String>,
+    #[serde(default)]
+    ports: Vec<Port>,
+    #[serde(default)]
+    ingress: Vec<String>,
+    #[serde(default)]
+    columns: Vec<Column>,
+    #[serde(default)]
+    artefacts: Vec<Artefact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name_label: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Port {
+    port: std::num::NonZeroU16,
+    proto: Proto,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Proto {
+    Tcp,
+    Udp,
+}
+
+/// One name, or several of which the first present counts.
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum Field {
+    One(String),
+    Several(Vec<String>),
+}
+
+#[derive(Deserialize, Serialize)]
+struct Column {
+    header: String,
+    field: Field,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    badge: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mono: Option<bool>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Artefact {
+    label: String,
+    field: Field,
+}
+
 /// A stored row, if it is one the pages can read and no pinned sensor's.
 fn addition(row: &Value) -> Option<(String, Value)> {
-    let name = |text: &str| !text.is_empty() && text.len() <= 64 && text.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.@-".contains(&b));
-    let id = row["id"].as_str().filter(|id| name(id) && !CATALOG.contains_key(*id))?;
-    ["kind", "what"].iter().all(|key| row[*key].as_str().is_some_and(|text| !text.is_empty())).then_some(())?;
-    let mut row = row.clone();
-    for key in ["protocols", "ports", "ingress", "columns", "artefacts"] {
-        if !row[key].is_array() {
-            row[key] = json!([]);
-        }
-    }
-    // A column's field ends up in the query's `_source` list.
-    let readable = |item: &Value| match &item["field"] {
-        Value::Array(names) => names.iter().all(|n| n.as_str().is_some_and(name)),
-        field => field.as_str().is_some_and(name),
+    let row = Addition::deserialize(row).ok()?;
+    let name = |text: &String| (1..=64).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.@-".contains(&b));
+    // A field ends up in the query's `_source` list.
+    let readable = |field: &Field| match field {
+        Field::One(one) => name(one),
+        Field::Several(all) => (1..=16).contains(&all.len()) && all.iter().all(name),
     };
-    ["columns", "artefacts"].iter().all(|key| row[*key].as_array().is_some_and(|items| items.iter().all(readable))).then_some(())?;
-    Some((id.to_string(), row))
+    let words = |text: &str, most: usize| !text.trim().is_empty() && text.len() <= most && !text.chars().any(char::is_control);
+    let good = name(&row.id)
+        && !CATALOG.contains_key(&row.id)
+        && words(&row.kind, 100)
+        && words(&row.what, 1000)
+        && row.name_label.as_ref().is_none_or(|label| words(label, 100))
+        && row.protocols.len() <= 16
+        && row.protocols.iter().all(|text| words(text, 40))
+        && row.ingress.len() <= 16
+        && row.ingress.iter().all(name)
+        && row.ports.len() <= 64
+        && row.columns.len() <= 16
+        && row.columns.iter().all(|c| words(&c.header, 100) && readable(&c.field) && c.badge.as_ref().is_none_or(name))
+        && row.artefacts.len() <= 16
+        && row.artefacts.iter().all(|a| words(&a.label, 100) && readable(&a.field));
+    good.then_some(())?;
+    Some((row.id.clone(), serde_json::to_value(&row).ok()?))
 }
 
 fn replace_additions(rows: &[Value]) {
-    let rows = rows.iter().filter_map(addition).collect();
-    *ADDITIONS.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = rows;
+    let taken: HashMap<String, Value> = rows.iter().filter_map(addition).collect();
+    if taken.len() < rows.len() {
+        tracing::debug!(stored = rows.len(), taken = taken.len(), "some stored sensor rows are not usable");
+    }
+    *ADDITIONS.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = taken;
 }
 
 /// Keep the installation's own rows current. Without the index there are none;
@@ -183,6 +255,63 @@ mod tests {
         assert_eq!(about("odd")["kind"], "");
         replace_additions(&[]);
         assert_eq!(about("example-banner")["kind"], "");
+    }
+
+    #[test]
+    fn a_stored_row_keeps_only_the_known_keys_in_their_known_shapes() {
+        let good = json!({
+            "id": "example", "kind": "Banner", "what": "A banner", "protocols": ["tcp"], "ingress": ["portbridge"],
+            "ports": [{"port": 99, "proto": "tcp"}], "nameLabel": "Claimed name",
+            "columns": [{"header": "event", "field": ["event", "type"], "badge": "info"}, {"header": "path", "field": "path", "mono": true}],
+            "artefacts": [{"label": "Request", "field": "request"}],
+        });
+        let mut extra = good.clone();
+        extra["link"] = json!("javascript:alert(1)");
+        extra["columns"][0]["href"] = json!("javascript:alert(1)");
+        extra["ports"][0]["note"] = json!("x");
+        let mut expected = good.clone();
+        expected.as_object_mut().unwrap().remove("id");
+        assert_eq!(addition(&extra), Some(("example".into(), expected)));
+
+        for (key, value) in [
+            ("id", json!("a/b")),
+            ("id", json!(1)),
+            ("kind", json!("")),
+            ("kind", json!({"a": 1})),
+            ("what", json!("two\nlines")),
+            ("what", json!("x".repeat(1001))),
+            ("protocols", json!("tcp")),
+            ("protocols", json!([1])),
+            ("ingress", json!(["a b"])),
+            ("ports", json!([99])),
+            ("ports", json!([{"port": 0, "proto": "tcp"}])),
+            ("ports", json!([{"port": 70000, "proto": "tcp"}])),
+            ("ports", json!([{"port": 99, "proto": "icmp"}])),
+            ("columns", json!([{"header": "event"}])),
+            ("columns", json!([{"header": "event", "field": []}])),
+            ("columns", json!([{"header": "event", "field": "a,b*"}])),
+            ("columns", json!([{"header": "event", "field": "event", "badge": "a b"}])),
+            ("artefacts", json!([{"label": {"a": 1}, "field": "event"}])),
+            ("nameLabel", json!(["x"])),
+        ] {
+            let mut row = good.clone();
+            row[key] = value.clone();
+            assert_eq!(addition(&row), None, "{key}: {value}");
+        }
+    }
+
+    /// The pinned rows come from the same generator as an additional source's:
+    /// one under another name must be taken and read the same.
+    #[test]
+    fn every_pinned_row_would_be_taken_as_a_stored_one() {
+        for (id, pinned) in CATALOG.iter() {
+            let mut row = pinned.clone();
+            row["id"] = json!("example");
+            let (_, taken) = addition(&row).unwrap_or_else(|| panic!("{id}"));
+            for (key, value) in taken.as_object().unwrap() {
+                assert_eq!(value, &pinned[key], "{id} {key}");
+            }
+        }
     }
 
     #[test]
