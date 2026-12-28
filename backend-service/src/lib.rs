@@ -62,6 +62,7 @@ pub mod criticality_rules;
 pub mod dashboard;
 pub mod error_scrub;
 pub mod decode_correlate;
+pub mod derivations;
 pub mod detail;
 pub mod entity_details;
 pub mod es;
@@ -172,6 +173,7 @@ pub mod services_control;
 pub mod session;
 pub mod session_class;
 pub mod session_scope;
+pub mod session_transfers;
 pub mod overview_page;
 pub mod page_compose;
 pub mod source_group;
@@ -192,6 +194,8 @@ mod viewer_search;
 mod error_scrub_router_tests;
 #[cfg(test)]
 mod caller_limits_router_tests;
+#[cfg(test)]
+mod run_share_projection_tests;
 #[cfg(test)]
 mod test_store;
 #[cfg(test)]
@@ -1191,6 +1195,7 @@ pub fn api_router() -> ContractRouter {
         .routes(utoipa_axum::routes!(sensors::events))
         .routes(utoipa_axum::routes!(sensors::overview))
         .routes(utoipa_axum::routes!(session::detail))
+        .routes(utoipa_axum::routes!(session_transfers::transfers))
         .routes(utoipa_axum::routes!(search::search))
         .routes(utoipa_axum::routes!(topology::topology))
         .routes(utoipa_axum::routes!(health::storage))
@@ -1348,6 +1353,7 @@ pub fn api_router() -> ContractRouter {
         .routes(utoipa_axum::routes!(payload_signers::by_signer))
         // apiary-dashboard#596/#580: the payload's run view, its runs and the selected one.
         .routes(utoipa_axum::routes!(payload_runs::runs))
+        .routes(utoipa_axum::routes!(derivations::derivations))
         // apiary-dashboard#579: the payload analysis page's sub-pages, one read each.
         .routes(utoipa_axum::routes!(payload_analysis::summary))
         .routes(utoipa_axum::routes!(payload_analysis::indicators))

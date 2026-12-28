@@ -95,6 +95,7 @@ const ADMIN_READS: &[&str] = &[
     "/api/v1/canarytokens/none",
     "/api/v1/canarytokens/none/download",
     "/api/v1/ioc/password/toor",
+    "/api/v1/payloads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/derivations",
 ];
 
 #[tokio::test]

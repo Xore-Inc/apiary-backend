@@ -766,6 +766,13 @@ Under `enforce`, for requests on the BFF credential:
     without being listed; listing it in `FIXED_KEY_SENSORS` makes its
     documents faster, and is right only when no key name in its records is
     the visitor's and every password key it writes is in `TELLING_KEYS`.
+  - Besides passwords, a viewer is not shown what a visitor wrote into a
+    message (`content`, `sip_message`, a string `payload`, and `data` of an
+    HL7 record) nor captured keys, tokens, cookies and the like
+    (`ACCESS_NAMES`). Both count inside a sensor's record only
+    (`hide_record_values`): the field stays and says that something is there,
+    a message also how long it is. A new sensor that keeps a message under
+    another name adds it to `MESSAGE_NAMES`.
   - After a change to `credential_view.rs`, `secrets_boundary.rs` or
     `viewer_search.rs`, and before an Elasticsearch upgrade, run the
     rehearsal. It plants documents in an empty cluster of its own and checks
