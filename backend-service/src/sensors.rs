@@ -903,8 +903,8 @@ pub async fn overview(
             "field": "@timestamp", "fixed_interval": "1h", "min_doc_count": 0,
             "extended_bounds": {"min": "now-7d/h", "max": "now/h"}
         }},
-        "top_sources": {"terms": {"field": "source.ip", "size": 10}},
-        "top_countries": {"terms": {"field": "source.geo.country_iso_code", "size": 10}},
+        "top_sources": crate::es::of_visitors(json!({"terms": {"field": "source.ip", "size": 10}})),
+        "top_countries": crate::es::of_visitors(json!({"terms": {"field": "source.geo.country_iso_code", "size": 10}})),
     });
 
     let (lists, admin_only_lists) = lists_for_role(&sensor);
@@ -1020,8 +1020,8 @@ pub async fn overview(
             .iter()
             .map(|bucket| n(&bucket["doc_count"]))
             .collect(),
-        top_sources: rows_of(&a["top_sources"]),
-        top_countries: rows_of(&a["top_countries"]),
+        top_sources: rows_of(crate::es::visitors(&a["top_sources"])),
+        top_countries: rows_of(crate::es::visitors(&a["top_countries"])),
         top_lists,
         measures,
         admin_only_lists,

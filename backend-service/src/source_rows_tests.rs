@@ -119,6 +119,8 @@ impl Fake {
         }
         let mut aggregations = json!({});
         if body["aggs"]["source_events"].is_object() {
+            let ours = &body["aggs"]["source_events"]["filter"]["bool"]["must_not"][0]["terms"]["source.ip"];
+            let events: Vec<&Event> = events.iter().filter(|e| !ours.as_array().unwrap().contains(&json!(e.ip))).copied().collect();
             let countries: Vec<_> = grouped(&events, |e| e.country).into_iter().map(|(key, n)| json!({"key": key, "doc_count": n})).collect();
             aggregations["source_events"] = json!({"doc_count": events.len(), "countries": {
                 "buckets": countries, "sum_other_doc_count": 0, "doc_count_error_upper_bound": 0}});
@@ -559,6 +561,21 @@ async fn a_viewer_is_not_shown_our_own_addresses_as_a_source() {
         assert_eq!(viewer, (vec!["192.0.2.1".to_string()], vec!["192.0.2.1".to_string()]), "stored: {stored}");
         let found = crate::credential_view::scope(true, page(&state, json!({"q": ours}))).await;
         assert_eq!(found["total"], 0);
-        assert_eq!((addresses(&page(&state, json!({})).await).len(), api().await.len()), (2, 2), "stored: {stored}");
+        let everything = page(&state, json!({})).await;
+        assert_eq!((addresses(&everything).len(), api().await.len()), (2, 2), "stored: {stored}");
+        // No place counts our own hosts, for nobody.
+        let by_country: u64 = everything["by_country"].as_array().unwrap().iter().map(|one| one["events"].as_u64().or(one["count"].as_u64()).unwrap()).sum();
+        assert_eq!(by_country, 1, "stored: {stored} {}", everything["by_country"]);
+        // Naming one of ours tells a viewer no more than the list does.
+        let named = async || {
+            let ips = format!("{ours},192.0.2.1");
+            let rows = crate::aggregates::sources(State(state.clone()), query(json!({"ips": ips}))).await.unwrap().0.rows;
+            let known = crate::aggregates::profiles(&state, &[ours.to_string(), "192.0.2.1".to_string()]).await.unwrap();
+            (rows.len(), known.len())
+        };
+        assert_eq!(crate::credential_view::scope(true, named()).await, (1, 1), "stored: {stored}");
+        assert_eq!(named().await, (2, 2), "stored: {stored}");
+        let only = crate::credential_view::scope(true, crate::aggregates::sources(State(state.clone()), query(json!({"ips": ours})))).await.unwrap().0;
+        assert!(only.rows.is_empty());
     }
 }
