@@ -73,6 +73,8 @@ pub struct Receipt {
     doc: Value,
     /// An earlier attempt under the same key left it.
     pub repeated: bool,
+    /// Named by the caller, so another attempt can have the same receipt.
+    keyed: bool,
 }
 
 /// Writes the pending receipt before anything is stored, or finds the one an
@@ -89,9 +91,9 @@ pub async fn open(es: &Es, kind: Kind, subject: &str, key: &str, mut doc: Value)
         LedgerError::Unavailable
     };
     match es.index_doc_create(index, &id, doc.clone()).await {
-        Ok(()) => Ok(Receipt { id, index, doc, repeated: false }),
+        Ok(()) => Ok(Receipt { id, index, doc, repeated: false, keyed: !key.is_empty() }),
         Err(WriteError::Conflict) if !key.is_empty() => match es.get_doc(index, &id).await {
-            Ok(Some(doc)) => Ok(Receipt { id, index, doc, repeated: true }),
+            Ok(Some(doc)) => Ok(Receipt { id, index, doc, repeated: true, keyed: true }),
             other => Err(unavailable(&other)),
         },
         Err(error) => Err(unavailable(&error)),
@@ -103,9 +105,37 @@ impl Receipt {
         self.doc["state"] == "stored"
     }
 
-    /// The content a finished receipt stands for; a retry has to bring it.
-    pub fn sha256(&self) -> Option<&str> {
-        self.stored().then(|| self.doc["sha256"].as_str()).flatten()
+    /// Whether the content `sha256` may be stored under this receipt. The first
+    /// content to ask is written into the receipt before its file is published,
+    /// and any other is refused from then on. While the search store does not
+    /// answer, only what was already known decides; [`Receipt::complete`] then
+    /// stays pending as well.
+    pub async fn claim(&self, es: &Es, sha256: String) -> bool {
+        let taken = |doc: &Value| ["sha256", "claimed_sha256"].iter().find_map(|field| doc[*field].as_str().map(str::to_string));
+        if let Some(taken) = taken(&self.doc) {
+            return taken == sha256;
+        }
+        if !self.keyed {
+            return true;
+        }
+        for _ in 0..5 {
+            let Ok(Some((mut doc, seq_no, primary_term))) = es.get_doc_meta(self.index, &self.id).await else {
+                break;
+            };
+            if let Some(taken) = taken(&doc) {
+                return taken == sha256;
+            }
+            doc["claimed_sha256"] = json!(sha256);
+            match es.index_doc_cas(self.index, &self.id, doc, seq_no, primary_term).await {
+                Ok(()) => return true,
+                Err(WriteError::Conflict) => continue,
+                Err(error) => {
+                    tracing::warn!(index = self.index, "upload receipt not claimed: {error:?}");
+                    break;
+                }
+            }
+        }
+        true
     }
 
     pub fn uploaded_at(&self) -> &str {

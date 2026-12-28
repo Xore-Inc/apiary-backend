@@ -751,6 +751,7 @@ fn top_fields_for(sensor: &str) -> Vec<(&'static str, &'static str)> {
         "dns-honeypot" => vec![
             ("honeypot.query", "names queried"),
             ("honeypot.qtype", "record types"),
+            ("honeypot.edns_profile", "EDNS profiles"),
         ],
         "dnp3" => vec![
             ("honeypot.function", "function codes"),
@@ -804,7 +805,8 @@ fn lists_for_role(sensor: &str) -> (Vec<(&'static str, &'static str)>, Vec<Strin
     let restricted = crate::credential_view::accounts_only();
     let (held_back, shown): (Vec<_>, Vec<_>) = top_fields_for(sensor).into_iter().partition(|(field, _)| {
         // The decoys' types and notes are an administrator's too.
-        restricted && (sensor == "canarytokens" || crate::credential_view::is_secret_key(field.rsplit('.').next().unwrap_or(field)))
+        let name = field.rsplit('.').next().unwrap_or(field);
+        restricted && (sensor == "canarytokens" || crate::credential_view::is_hidden_name(name))
     });
     (shown, held_back.into_iter().map(|(_, label)| label.to_string()).collect())
 }
@@ -1084,6 +1086,16 @@ mod tests {
             params.insert("page".into(), page.into());
             assert_eq!(event_request("mailoney", &params, true).unwrap_err().0, StatusCode::BAD_REQUEST);
         }
+    }
+
+    /// APIARY#4484: the DNS view lists what the sensor's catalogue entry names.
+    #[test]
+    fn the_dns_lists_are_the_catalogue_ones() {
+        let catalog: serde_json::Value = serde_json::from_str(include_str!("../contracts/sensors/sensor-catalog.json")).expect("catalogue");
+        let tops = catalog["sensors"].as_array().expect("sensors").iter().find(|entry| entry["id"] == "dns-honeypot").expect("entry")["tops"].clone();
+        let named: Vec<_> = tops.as_array().expect("tops").iter().map(|top| format!("honeypot.{}", top["field"].as_str().expect("field"))).collect();
+        let shown: Vec<_> = top_fields_for("dns-honeypot").into_iter().map(|(field, _)| field.to_string()).collect();
+        assert_eq!(shown, named);
     }
 
     #[tokio::test]

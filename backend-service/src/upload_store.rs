@@ -81,15 +81,16 @@ where
     S: futures::Stream<Item = Result<axum::body::Bytes, E>> + Unpin,
     E: std::fmt::Display,
 {
-    store_stream_expecting(stream, dir, max, None).await
+    store_stream_approved(stream, dir, max, |_| std::future::ready(true)).await
 }
 
-/// [`store_stream`] that keeps nothing unless the content has the SHA-256
-/// `expected` names, when it names one (a retry of a finished submission).
-pub async fn store_stream_expecting<S, E>(mut stream: S, dir: &Path, max: u64, expected: Option<&str>) -> Result<Stored, UploadError>
+/// [`store_stream`] that keeps nothing unless `approve` takes the content's
+/// SHA-256. It is asked before the file gets its name.
+pub async fn store_stream_approved<S, E, F>(mut stream: S, dir: &Path, max: u64, approve: impl FnOnce(String) -> F) -> Result<Stored, UploadError>
 where
     S: futures::Stream<Item = Result<axum::body::Bytes, E>> + Unpin,
     E: std::fmt::Display,
+    F: std::future::Future<Output = bool>,
 {
     if !dir.is_dir() {
         return Err(UploadError::Unavailable);
@@ -119,7 +120,7 @@ where
     file.sync_all().await?;
     drop(file);
     let sha256 = hex(&hasher.finalize());
-    if expected.is_some_and(|expected| expected != sha256) {
+    if !approve(sha256.clone()).await {
         return Err(UploadError::OtherContent);
     }
     let path = dir.join(&sha256);

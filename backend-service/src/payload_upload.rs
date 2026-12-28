@@ -129,7 +129,7 @@ fn ledger_error(err: LedgerError) -> (StatusCode, Json<Value>) {
 
 /// Streams the body into `dir` under the receipt's terms.
 async fn receive(state: &AppState, receipt: &Receipt, body: Body, dir: &std::path::Path, max: u64) -> Result<upload_store::Stored, (StatusCode, Json<Value>)> {
-    match upload_store::store_stream_expecting(body.into_data_stream(), dir, max, receipt.sha256()).await {
+    match upload_store::store_stream_approved(body.into_data_stream(), dir, max, |sha256| receipt.claim(&state.es, sha256)).await {
         Ok(stored) => Ok(stored),
         Err(err) => {
             if matches!(err, UploadError::TooLarge(_) | UploadError::Empty) {
@@ -479,6 +479,21 @@ mod tests {
         assert_eq!(s.upload("submission-1", Body::from("other")).await.unwrap_err(), StatusCode::CONFLICT);
         assert_eq!((s.files(), s.store.receipts().len()), (1, 2));
         assert_eq!(s.upload("bad key", Body::from("inert")).await.unwrap_err(), StatusCode::BAD_REQUEST);
+    }
+
+    /// Two contents under one key at the same time: one is kept, with the
+    /// receipt, and the other leaves no file behind.
+    #[tokio::test]
+    async fn one_key_never_keeps_two_contents() {
+        let s = Setup::new("two").await;
+        for round in 0..8 {
+            let key = format!("submission-{round}");
+            let (one, two) = (format!("one {round}"), format!("two {round}"));
+            let (a, b) = tokio::join!(s.upload(&key, Body::from(one)), s.upload(&key, Body::from(two)));
+            assert_eq!([a, b].into_iter().filter_map(Result::err).collect::<Vec<_>>(), [StatusCode::CONFLICT]);
+            assert_eq!((s.files(), s.store.receipts().len()), (round + 1, round + 1));
+        }
+        assert!(s.store.receipts().iter().all(|(_, doc)| doc["state"] == "stored" && doc["sha256"] == doc["claimed_sha256"]));
     }
 
     /// The attempt that did not create the file finishes the receipt first.
