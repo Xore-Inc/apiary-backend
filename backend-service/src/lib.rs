@@ -1419,6 +1419,7 @@ pub fn api_router() -> ContractRouter {
         // shared-route-table posture as phase 3a — only useful on
         // backend-service-mounted, which has the write-capable spool mounts.
         .routes(utoipa_axum::routes!(workbench_api::analyzers))
+        .routes(utoipa_axum::routes!(workbench_api::placement))
         .routes(utoipa_axum::routes!(workbench_api::list_runs, workbench_api::create_run))
         // apiary-dashboard#578: every analysis path's runs, merged, paged and formatted here.
         .routes(utoipa_axum::routes!(analysis_runs::list))

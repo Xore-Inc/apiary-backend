@@ -986,7 +986,7 @@ mod sandbox_isolation_tests {
             "virbr-cape".to_string(),
             BridgeIsolation { route: "cape".into(), verified: false, failures: vec!["zone".into()], ..Default::default() },
         );
-        ReadinessReport { probed_at: probed_at.into(), routes: HashMap::new(), isolation, network_modes: HashMap::new(), guest_images: HashMap::new(), image_inventory: HashMap::new() }
+        ReadinessReport { probed_at: probed_at.into(), routes: HashMap::new(), isolation, network_modes: HashMap::new(), guest_images: HashMap::new(), image_inventory: HashMap::new(), run_layout: HashMap::new() }
     }
 
     #[test]
