@@ -164,6 +164,7 @@ pub mod reports_store;
 pub mod reporter_stats;
 pub mod result_envelope;
 pub mod page_rollup;
+pub mod port_demand;
 #[cfg(test)]
 mod page_rollup_tests;
 #[cfg(test)]
@@ -1175,6 +1176,7 @@ pub fn api_router() -> ContractRouter {
         .routes(utoipa_axum::routes!(investigate::cidr))
         .routes(utoipa_axum::routes!(investigate::cluster))
         .routes(utoipa_axum::routes!(health::source_health))
+        .routes(utoipa_axum::routes!(port_demand::port_demand))
         // apiary-dashboard#578: the shell's one read per page.
         .merge(
             ContractRouter::default()
