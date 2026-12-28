@@ -180,6 +180,23 @@ pub fn internal_probe_exclusion() -> Value {
     serde_json::json!({"term": {"honeypot.internal_probe": true}})
 }
 
+/// What our own hosts sent. They are no visitors: a count by place or address
+/// leaves them out, also where an older record still names one with its place.
+pub(crate) fn own_sources() -> Value {
+    serde_json::json!({"terms": {"source.ip": crate::dashboard::self_networks()}})
+}
+
+/// `aggregation` over the visitors' records only; [`visitors`] reads its answer.
+pub(crate) fn of_visitors(aggregation: Value) -> Value {
+    serde_json::json!({"filter": {"bool": {"must_not": [own_sources()]}}, "aggs": {"of_visitors": aggregation}})
+}
+
+/// The answer to an [`of_visitors`] aggregation. A snapshot of an earlier
+/// version holds it without that step.
+pub(crate) fn visitors(answer: &Value) -> &Value {
+    if answer["of_visitors"].is_object() { &answer["of_visitors"] } else { answer }
+}
+
 /// One page of a cursor walk (see [`Es::search_cursor`]).
 #[derive(Debug)]
 pub struct CursorPage {

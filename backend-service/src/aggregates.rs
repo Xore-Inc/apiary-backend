@@ -94,7 +94,11 @@ pub async fn sources(
     // search answers for all of them, where the dashboard used to profile
     // each address with its own investigate/ip.
     if let Some(raw) = q.ips.as_deref() {
-        let ips = parse_ips(raw).map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+        let mut ips = parse_ips(raw).map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+        without_hidden(&mut ips);
+        if ips.is_empty() {
+            return Ok(Json(SourcesPage { total_unique: 0, truncated: false, rows: Vec::new() }));
+        }
         let wanted = ips.len() as u64;
         let result = state.es.search(sources_body_for(wanted, Some(&ips))).await.map_err(bad_gateway)?;
         return Ok(Json(with_reputation(&state, sources_page(&result, 0, wanted)).await));
@@ -126,6 +130,13 @@ pub async fn sources(
     Ok(Json(with_reputation(&state, page).await))
 }
 
+/// Drops what the list does not show this reader: a named address of ours is
+/// answered like one without events.
+fn without_hidden(ips: &mut Vec<String>) {
+    let hidden = crate::sources_list::hidden();
+    ips.retain(|ip| !crate::dashboard::listed(&hidden, ip));
+}
+
 /// The profile of each address in `ips`, in their order (apiary-dashboard#634:
 /// the join the dashboard ran for an indicator's members). An address the
 /// worker's rows hold is its stored row; the others are read
@@ -140,6 +151,7 @@ pub(crate) async fn profiles(state: &AppState, ips: &[String]) -> Result<Vec<Sou
             wanted.push(ip);
         }
     }
+    without_hidden(&mut wanted);
     let mut found: std::collections::HashMap<String, SourceRow> = std::collections::HashMap::new();
     for only in wanted.chunks(SOURCES_CAP as usize) {
         let wanted = Wanted { only: Some(only), size: only.len(), ..Default::default() };
@@ -252,7 +264,7 @@ pub(crate) fn sources_body_for(size: u64, ips: Option<&[String]>) -> Value {
         // Count events with an address, including those with no geolocation.
         // This sibling sees every matching document before the IP terms cap.
         body["aggs"]["source_events"] = json!({
-            "filter": {"exists": {"field": "source.ip"}},
+            "filter": {"bool": {"filter": [{"exists": {"field": "source.ip"}}], "must_not": [crate::es::own_sources()]}},
             "aggs": {"countries": {"terms": {
                 "field": "source.geo.country_iso_code", "size": COUNTRY_CAP, "missing": "-"
             }}}
@@ -363,11 +375,11 @@ pub(crate) fn filter_values_body() -> Value {
         }},
         "aggs": {
             "sensors": {"terms": {"field": "event.sensor", "size": 60}},
-            "countries": {"terms": {"field": "source.geo.country_iso_code", "size": 200}},
+            "countries": crate::es::of_visitors(json!({"terms": {"field": "source.geo.country_iso_code", "size": 200}})),
             // Same field the map's multi_terms buckets on; a city term is
             // only useful alongside its country, so the size follows the
             // map pin cap (dashboard.rs, 500) rather than a bar-length one.
-            "cities": {"terms": {"field": "source.geo.city_name", "size": 500}},
+            "cities": crate::es::of_visitors(json!({"terms": {"field": "source.geo.city_name", "size": 500}})),
             "protos": {"terms": {"field": "network.protocol", "size": 60}},
             "ports": {"terms": {"field": "destination.port", "size": 60}},
             "kinds": {"terms": {"field": "honeypot.event", "size": 40}}
@@ -377,7 +389,7 @@ pub(crate) fn filter_values_body() -> Value {
 
 fn filter_values_from(result: &Value) -> FilterValues {
     let keys = |agg: &str| -> Vec<String> {
-        result["aggregations"][agg]["buckets"]
+        crate::es::visitors(&result["aggregations"][agg])["buckets"]
             .as_array()
             .into_iter()
             .flatten()
