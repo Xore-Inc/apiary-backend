@@ -19,7 +19,7 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs::TryLockError;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -34,6 +34,8 @@ const KEEP_DAYS: i64 = 365;
 const PRUNE_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 /// The longest a change waits for another process's hold on the files.
 const LOCK_WAIT: Duration = Duration::from_millis(500);
+/// What a writer without the lock may need from opening the file to its record.
+const LATE_WRITER: Duration = Duration::from_millis(50);
 /// What can stop a record from reaching the disk. Fixed, so they can label a
 /// metric: no path, account or event content.
 const CAUSES: [&str; 4] = ["directory", "encode", "open", "write"];
@@ -236,18 +238,26 @@ impl AuditLogger {
     /// Deletes the records written before `cutoff`, from the live file and
     /// every rotated one, also those a higher retention left behind. A file
     /// with nothing left goes; the live one stays, empty. Under the same lock
-    /// as rotating and appending, so both services on the volume may call it.
-    /// None when the other process held the files, or when they could not be
+    /// as rotating and appending, so both services on the volume may call it;
+    /// taken anew for each file, so that a writer waits for one file at most.
+    /// Returns how many went, and false when a file was not looked at (the other
+    /// process held the files, or there is no lock to be had) or could not be
     /// read or replaced: the next round tries again and no record is lost.
-    fn prune_before(&self, cutoff: chrono::DateTime<chrono::Utc>) -> Option<u64> {
-        let _files = self.file_lock().ok()?;
+    fn prune_before(&self, cutoff: chrono::DateTime<chrono::Utc>) -> (u64, bool) {
         let mut removed = 0;
         let mut failed = false;
-        let rotated = (1..=MAX_KEEP_FILES).map(|n| generation(&self.path, n));
-        for path in std::iter::once(self.path.clone()).chain(rotated).filter(|path| path.exists()) {
+        // The oldest first: a rotation in between moves files up only.
+        let rotated = (1..=MAX_KEEP_FILES).rev().map(|n| generation(&self.path, n));
+        for path in rotated.chain(std::iter::once(self.path.clone())).filter(|path| path.exists()) {
+            let Ok(Some(_files)) = self.file_lock() else {
+                failed = true;
+                break;
+            };
             let pruned = (|| -> std::io::Result<u64> {
                 let written = std::fs::metadata(&path)?;
-                let raw = std::fs::read(&path)?;
+                let mut old = std::fs::File::open(&path)?;
+                let mut raw = Vec::new();
+                old.read_to_end(&mut raw)?;
                 let (kept, removed) = split_records(&raw, written.modified()?.into(), cutoff);
                 if removed == 0 {
                     return Ok(0);
@@ -264,11 +274,18 @@ impl AuditLogger {
                 new.set_permissions(written.permissions())?;
                 new.write_all(&kept)?;
                 // A writer that gave up waiting for the lock appends without it: take
-                // over what it added since the file was read.
-                let late = std::fs::read(&path)?;
-                new.write_all(late.get(raw.len()..).unwrap_or_default())?;
+                // over what it added since the file was read, and what it still adds
+                // to the old file while the new one takes its name.
+                let mut late = Vec::new();
+                old.read_to_end(&mut late)?;
+                new.write_all(&late)?;
                 new.sync_data()?;
                 std::fs::rename(&scratch, &path)?;
+                std::thread::sleep(LATE_WRITER);
+                late.clear();
+                old.read_to_end(&mut late)?;
+                new.write_all(&late)?;
+                new.sync_data()?;
                 Ok(removed)
             })();
             match pruned {
@@ -280,16 +297,24 @@ impl AuditLogger {
             }
         }
         self.health_lock().pruned += removed;
-        (!failed).then_some(removed)
+        (removed, !failed)
     }
 
-    /// Deletes what is older than a year.
+    /// Deletes what is older than a year, and writes down that it did. None when
+    /// a file is left for the next round.
     pub fn prune(&self) -> Option<u64> {
-        let removed = self.prune_before(chrono::Utc::now() - chrono::Duration::days(KEEP_DAYS))?;
+        let (removed, complete) = self.prune_before(chrono::Utc::now() - chrono::Duration::days(KEEP_DAYS));
         if removed > 0 {
             tracing::info!(removed, days = KEEP_DAYS, actor = "system", action = "audit.prune", "audit records past their year deleted");
+            self.log(AuditEvent {
+                actor_subject: "system".into(),
+                action: "audit.prune".into(),
+                fields: vec![format!("removed={removed}"), format!("older_than_days={KEEP_DAYS}")],
+                result: "success".into(),
+                ..Default::default()
+            });
         }
-        Some(removed)
+        complete.then_some(removed)
     }
 
     /// Prunes now and then every few hours, off the request threads.
@@ -653,11 +678,12 @@ mod tests {
         assert_eq!(logger.prune(), Some(5));
         assert!(!generation(&path, 2).exists(), "nothing left in it");
         assert_eq!(std::fs::read_to_string(generation(&path, 1)).unwrap().lines().count(), 2, "a broken line goes with the record before it");
-        assert_eq!(stored(&logger), ["f", "d"]);
+        assert_eq!(stored(&logger), ["audit.prune", "f", "d"], "the deletion is a record itself");
+        assert_eq!(logger.read(1)[0]["fields"], json!(["removed=5", "older_than_days=365"]));
         assert_eq!(logger.prune(), Some(0), "a second round finds nothing");
         assert_eq!((logger.health()["pruned"].as_u64(), logger.health()["keep_days"].as_i64()), (Some(5), Some(365)));
         logger.log(event(1));
-        assert_eq!(stored(&logger).len(), 3);
+        assert_eq!(stored(&logger).len(), 4);
     }
 
     #[test]
@@ -674,7 +700,8 @@ mod tests {
         });
         services[0].prune();
         let left = stored(&services[0]);
-        assert_eq!((left.len(), left.iter().filter(|action| *action == "old").count()), (80, 0));
+        let of = |name: &str| left.iter().filter(|action| *action == name).count();
+        assert_eq!((left.len() - of("audit.prune"), of("old"), of("audit.prune") > 0), (80, 0, true));
         assert_eq!(services.iter().map(|service| service.health()["pruned"].as_u64().unwrap()).sum::<u64>(), 200);
     }
 
@@ -689,6 +716,38 @@ mod tests {
         assert_eq!(stored(&two).len(), 1);
         drop(held);
         assert_eq!(one.prune(), Some(1));
+    }
+
+    #[test]
+    fn nothing_is_deleted_without_a_lock() {
+        let path = dir("prune-no-lock").join("audit.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap().join("audit.jsonl.lock")).unwrap();
+        std::fs::write(&path, at(400, "old")).unwrap();
+        let logger = AuditLogger::bounded(&path, AUDIT_MAX_BYTES, 1);
+        assert_eq!(logger.prune(), None);
+        assert_eq!(stored(&logger), ["old"]);
+    }
+
+    /// A record written to the old file while the new one takes its name.
+    #[test]
+    fn a_writer_without_the_lock_loses_no_record_to_a_prune() {
+        let path = dir("prune-late").join("audit.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, at(400, "old").repeat(20_000)).unwrap();
+        let logger = AuditLogger::bounded(&path, AUDIT_MAX_BYTES, 1);
+        let written = std::thread::scope(|scope| {
+            let pruning = scope.spawn(|| logger.prune());
+            let mut written = 0;
+            while !pruning.is_finished() {
+                let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+                std::thread::sleep(Duration::from_millis(2));
+                file.write_all(at(0, "late").as_bytes()).unwrap();
+                written += 1;
+            }
+            written
+        });
+        assert_eq!(stored(&logger).iter().filter(|action| *action == "late").count(), written);
+        assert_eq!(stored(&logger).iter().filter(|action| *action == "old").count(), 0);
     }
 
     #[test]

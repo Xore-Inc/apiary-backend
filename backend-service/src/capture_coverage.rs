@@ -1,8 +1,8 @@
 //! `GET /api/v1/source-health/capture-coverage` (APIARY#4701): how many
 //! complete files each sensor brought in that no other sensor brought in.
 //!
-//! Nothing is stored for this. Every request reads the reports of its window
-//! and works the sets out exactly, so a late second sighting takes the first
+//! Nothing is stored for this. A request reads the reports of its window (or
+//! takes what one read less than two minutes ago) and works the sets out exactly, so a late second sighting takes the first
 //! sensor's exclusivity away, a replay changes nothing, and a file seen on two
 //! days is one file. Daily numbers are never added up.
 //!
@@ -15,6 +15,8 @@
 //! found and which of them are whole, never which sensor wrote them.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Instant;
 
 use axum::extract::{Extension, Query, State};
 use axum::http::StatusCode;
@@ -356,7 +358,7 @@ fn observed_text(observed: &Observed, hours: u64, time: &TimeDisplay) -> String 
     format!("Observed in {} of {hours} hours, from {} to {}", observed.hours, time.absolute(first), time.absolute(last))
 }
 
-fn answer(input: Input, time: &TimeDisplay) -> Value {
+fn answer(input: &Input, time: &TimeDisplay) -> Value {
     let mut files: BTreeMap<&str, File> = BTreeMap::new();
     let mut left_out: BTreeMap<LeftOut, BTreeSet<&str>> = BTreeMap::new();
     let mut left_out_by: BTreeMap<&str, BTreeMap<LeftOut, BTreeSet<&str>>> = BTreeMap::new();
@@ -449,7 +451,7 @@ fn answer(input: Input, time: &TimeDisplay) -> Value {
     })
 }
 
-async fn read_at(state: &AppState, days: i64, to: DateTime<Utc>, time: &TimeDisplay, page: usize, ceiling: usize) -> anyhow::Result<Value> {
+async fn gather(state: &AppState, days: i64, to: DateTime<Utc>, page: usize, ceiling: usize) -> anyhow::Result<Input> {
     let window = window(to - Duration::days(days), to);
     let mut input = Input {
         days,
@@ -480,7 +482,30 @@ async fn read_at(state: &AppState, days: i64, to: DateTime<Utc>, time: &TimeDisp
     input.unread.retain(|sensor| !input.sensors.contains_key(sensor));
     let names: HashSet<&String> = input.reports.iter().flat_map(HashMap::keys).collect();
     input.identities = identities(state, names.into_iter()).await?;
-    Ok(answer(input, time))
+    Ok(input)
+}
+
+/// How long one count answers every request for its period: a count over 30 days
+/// reads much of the store, and files come in slower than that.
+const FRESH: std::time::Duration = std::time::Duration::from_secs(120);
+
+type Kept = Arc<tokio::sync::Mutex<Option<(Instant, Arc<Input>)>>>;
+
+/// One slot a store and period.
+static KEPT: LazyLock<Mutex<HashMap<(String, i64), Kept>>> = LazyLock::new(Mutex::default);
+
+/// The count of a period, at most [`FRESH`] old. Requests that come together
+/// wait for one read; a failed one is not kept.
+async fn shared_count(state: &AppState, days: i64) -> anyhow::Result<Arc<Input>> {
+    let slot = KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry((state.es.cluster().to_string(), days)).or_default().clone();
+    let mut slot = slot.lock().await;
+    if let Some((at, input)) = slot.as_ref().filter(|(at, _)| at.elapsed() < FRESH) {
+        tracing::debug!(days, age = at.elapsed().as_secs(), "capture coverage answered from the kept count");
+        return Ok(input.clone());
+    }
+    let input = Arc::new(gather(state, days, Utc::now(), PAGE, CEILING).await?);
+    *slot = Some((Instant::now(), input.clone()));
+    Ok(input)
 }
 
 #[derive(Deserialize, Default, Debug)]
@@ -496,7 +521,7 @@ pub struct CoverageQuery {
     get,
     path = "/api/v1/source-health/capture-coverage",
     summary = "How many complete files each sensor captured that no other sensor did, over 1, 7 or 30 days (APIARY#4701).",
-    description = "Worked out at every request from the reports of the window; files are compared by SHA-256 over the whole window. `fleet` counts each file once, so it is not the sum of the sensors. A reported file that does not count is in `left_out` with its reason. `state` of a sensor tells a measured zero (`none`) from a sensor without records in the window (`not_observed`). `complete_answer` is false when a period held more than one answer reads.",
+    description = "Worked out from the reports of the window, at most two minutes before the answer; files are compared by SHA-256 over the whole window. `fleet` counts each file once, so it is not the sum of the sensors. A reported file that does not count is in `left_out` with its reason. `state` of a sensor tells a measured zero (`none`) from a sensor without records in the window (`not_observed`). `complete_answer` is false when a period held more than one answer reads.",
     params(
         ("days" = inline(Option<i64>), Query, description = "1, 7 (default) or 30."),
         ("tz" = inline(Option<String>), Query, description = "The IANA time zone the browser reports, used when the caller's time-zone preference is `browser`."),
@@ -519,7 +544,7 @@ pub async fn coverage(
     }
     let subject = verified.as_ref().map(|Extension(actor)| actor.subject.as_str());
     let time = crate::preferences::time_display(&state, subject, query.tz.as_deref()).await;
-    read_at(&state, days, Utc::now(), &time, PAGE, CEILING).await.map(Json).map_err(|error| {
+    shared_count(&state, days).await.map(|input| Json(answer(&input, &time))).map_err(|error| {
         tracing::error!(%error, "capture coverage read failed");
         (StatusCode::BAD_GATEWAY, "the captures could not be counted".into())
     })

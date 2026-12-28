@@ -108,6 +108,7 @@ pub mod llm_search;
 pub mod mail;
 pub mod ml_health;
 pub mod ocsf;
+mod own_addresses;
 pub mod overview;
 pub mod overview_range;
 pub mod payload_bytes;
