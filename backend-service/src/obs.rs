@@ -508,7 +508,7 @@ pub async fn observe(
 pub async fn metrics_route(State(state): State<AppState>) -> Response {
     (
         [(axum::http::header::CONTENT_TYPE, "text/plain; version=0.0.4")],
-        state.observability.metrics.render(),
+        state.observability.metrics.render() + &state.audit.metrics(),
     )
         .into_response()
 }

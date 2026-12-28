@@ -395,6 +395,7 @@ pub async fn detail(
     let mut rows: Vec<EventRow> = Vec::new();
     let mut total = 0u64;
     let mut last = (String::new(), String::new(), String::new());
+    let mut end = String::new();
     let mut after: Option<String> = None;
     let mut first_page = true;
     loop {
@@ -417,6 +418,11 @@ pub async fn detail(
             tally.add(hit);
             evidence.add(&hit["_source"]);
             let row = crate::events::row_from_hit(hit);
+            // A late event (a download that ended after the attacker left)
+            // keeps its own time and does not move the session's end (#4664).
+            if hit["_source"]["honeypot"]["late"] != true {
+                end.clone_from(&row.time);
+            }
             last = (row.time.clone(), row.src_ip.clone(), row.country.clone());
             if rows.len() < SESSION_PAGE as usize {
                 rows.push(row);
@@ -488,7 +494,7 @@ pub async fn detail(
         ip,
         country,
         first,
-        last: last_time,
+        last: if end.is_empty() { last_time } else { end },
         total,
         aggregated: tally.aggregated,
         aggregates_complete,

@@ -72,7 +72,20 @@ pub const TYPES: &[TokenType] = &[
     // APIARY#4522: the URL and hostname themselves are the bait (no file to download).
     TokenType { id: "web", label: "Web bug (URL)", description: "A URL that fires when anything fetches it: a browser, a link in a document or a mail, a script.", download_fmt: "", content_type: "", filename_suffix: "", requires_upload: false, supports_snippet: false },
     TokenType { id: "dns", label: "DNS hostname", description: "A hostname that fires when it is resolved, even when nothing connects to it.", download_fmt: "", content_type: "", filename_suffix: "", requires_upload: false, supports_snippet: false },
+    // APIARY#4476: needs the token service's own mutual-TLS channel.
+    TokenType { id: "kubeconfig", label: "Kubernetes config file", description: "A kubeconfig that fires when a Kubernetes client uses it.", download_fmt: "kubeconfig", content_type: "application/yaml", filename_suffix: ".yaml", requires_upload: false, supports_snippet: false },
 ];
+
+/// Whether this installation can mint a type: the kubeconfig one only where
+/// `CANARYTOKENS_KUBECONFIG=true` says the channel is on. A type that is off
+/// is neither listed nor minted; its earlier tokens stay readable.
+fn offered(entry: &TokenType, kubeconfig_channel: bool) -> bool {
+    entry.id != "kubeconfig" || kubeconfig_channel
+}
+
+fn kubeconfig_channel() -> bool {
+    std::env::var("CANARYTOKENS_KUBECONFIG").is_ok_and(|value| value == "true")
+}
 
 pub(crate) fn base_url() -> Option<String> {
     let api = std::env::var("CANARYTOKENS_API_URL").ok()?;
@@ -115,8 +128,10 @@ pub(crate) fn has_artifact(token_type: &str) -> bool {
     security(("serviceToken" = [])),
 )]
 pub async fn types() -> Json<Value> {
+    let kubeconfig = kubeconfig_channel();
     Json(json!(TYPES
         .iter()
+        .filter(|entry| offered(entry, kubeconfig))
         .map(|entry| json!({
             "token_type": entry.id,
             "label": entry.label,
@@ -383,7 +398,9 @@ async fn mint(state: &AppState, body: CreateBody) -> Result<CreatedToken, (Statu
             StatusCode::SERVICE_UNAVAILABLE,
             "canarytoken adapter webhook is not configured on this host".to_string(),
         ))?;
+    // Asked again here: a page can still hold a list from before a change.
     let info = type_info(&body.token_type)
+        .filter(|entry| offered(entry, kubeconfig_channel()))
         .ok_or((StatusCode::BAD_REQUEST, "unsupported token_type".to_string()))?;
     let memo = minted_memo(&body.memo, body.self_test).map_err(|problem| (StatusCode::BAD_REQUEST, problem.to_string()))?;
     if !body.replaces.is_empty() {
@@ -855,8 +872,16 @@ mod page_tests {
     fn every_mintable_type_is_offered() {
         let Json(types) = tokio_test_block(types());
         let offered: Vec<Value> = types.as_array().unwrap().iter().map(page_type).collect();
-        assert_eq!(offered.len(), TYPES.len());
+        assert_eq!(offered.len(), TYPES.iter().filter(|entry| super::offered(entry, kubeconfig_channel())).count());
         assert!(offered.iter().all(|t| t["type"].is_string() && t["requiresUpload"].is_boolean()));
+    }
+
+    #[test]
+    fn the_kubeconfig_type_needs_its_channel() {
+        let listed = |on| TYPES.iter().filter(|entry| offered(entry, on)).map(|entry| entry.id).collect::<Vec<_>>();
+        assert!(!listed(false).contains(&"kubeconfig"));
+        assert_eq!(listed(true).len(), listed(false).len() + 1);
+        assert!(has_artifact("kubeconfig"));
     }
 
     fn tokio_test_block<F: std::future::Future>(future: F) -> F::Output {

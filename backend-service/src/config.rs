@@ -31,7 +31,7 @@
 
 use crate::contract;
 use axum::{
-    extract::{Path, Query, State},
+    extract::{Extension, Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
@@ -41,7 +41,7 @@ use serde_json::{json, Value};
 
 use crate::audit::AuditEvent;
 use crate::config_history::HistoryEntry;
-use crate::trust::ActorBinding;
+use crate::trust::{ActorBinding, Role, VerifiedActor};
 use crate::AppState;
 
 const CONFIG_INDEX: &str = "dashboard-config-v1";
@@ -73,12 +73,27 @@ pub(crate) async fn load_config(state: &AppState) -> anyhow::Result<Option<Value
     ),
     security(("serviceToken" = [])),
 )]
-pub async fn get_config(State(state): State<AppState>) -> Result<Json<Value>, (StatusCode, String)> {
-    let doc = load_config(&state)
+pub async fn get_config(
+    State(state): State<AppState>,
+    actor: Option<Extension<VerifiedActor>>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let mut doc = load_config(&state)
         .await
         .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?
         .unwrap_or_else(|| json!({"revision": 0, "payload": {}}));
+    if actor.is_some_and(|Extension(actor)| actor.role == Role::Viewer) {
+        without_administration(&mut doc);
+    }
     Ok(Json(doc))
+}
+
+/// Keeps the sections every page renders with. All others are the
+/// administration page's, so a section added later is not sent to a viewer
+/// until it is named here.
+fn without_administration(doc: &mut Value) {
+    if let Some(payload) = doc["payload"].as_object_mut() {
+        payload.retain(|section, _| matches!(section.as_str(), "presentation" | "behavior"));
+    }
 }
 
 /// settings_store.go's errStaleRevision message, verbatim — the frontend
@@ -905,5 +920,20 @@ mod tests {
             assert!(help_link_problem(&json!({"help_link_url": bad})).is_some(), "accepted {bad:?}");
         }
         assert!(help_link_problem(&json!({"help_link_url": 7})).is_some(), "a non-string is refused");
+    }
+
+    #[test]
+    fn a_viewer_s_config_has_no_administration_sections() {
+        let mut doc = json!({"revision": 3, "payload": {
+            "presentation": {"app_name": "A"}, "behavior": {"read_only": true},
+            "honeypot": {"yara_max_bytes": 5}, "report_presets": {"daily": {"limit": 1}}, "added_later": 1
+        }});
+        without_administration(&mut doc);
+        assert_eq!(doc, json!({"revision": 3, "payload": {
+            "presentation": {"app_name": "A"}, "behavior": {"read_only": true}
+        }}));
+        let mut empty = json!({"revision": 0, "payload": {}});
+        without_administration(&mut empty);
+        assert_eq!(empty, json!({"revision": 0, "payload": {}}));
     }
 }
