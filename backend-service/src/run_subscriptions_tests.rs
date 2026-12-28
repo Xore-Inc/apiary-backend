@@ -11,6 +11,10 @@ use crate::trust::Role;
 
 type Docs = Arc<Mutex<BTreeMap<(String, String), (Value, i64)>>>;
 
+/// Marks in the store below: how `owner` is mapped there.
+const BY_WORD: &str = "owner is matched by word";
+const TEXT: &str = "owner is text";
+
 /// An Elasticsearch that keeps what it is given: create, compare-and-swap,
 /// delete and the searches the module sends.
 async fn store() -> (Docs, AppState) {
@@ -33,6 +37,12 @@ fn answer(docs: &Docs, method: &Method, uri: &Uri, body: Value) -> (StatusCode, 
     let mut parts = path.splitn(3, '/');
     let (index, action, id) = (parts.next().unwrap_or("").to_string(), parts.next().unwrap_or(""), parts.next().unwrap_or("").to_string());
     let hit = |(index, id): &(String, String), source: &Value| json!({"_index": index, "_id": id, "_source": source});
+    // An index made without the set-up: `owner` is text, matched word by word.
+    let by_word = docs.contains_key(&(BY_WORD.into(), String::new()));
+    let mut body = body;
+    if let Some(filter) = body["query"]["bool"]["filter"].as_array_mut().filter(|_| by_word && action != "_doc") {
+        filter.retain(|part| part["term"].get("owner").is_none());
+    }
     let fitting = |docs: &BTreeMap<(String, String), (Value, i64)>| -> Vec<Value> {
         docs.iter().filter(|((of, _), _)| *of == index).map(|(key, (source, _))| hit(key, source)).filter(|doc| crate::test_store::matches(doc, &body["query"])).collect()
     };
@@ -60,11 +70,25 @@ fn answer(docs: &Docs, method: &Method, uri: &Uri, body: Value) -> (StatusCode, 
             ids.iter().for_each(|id| drop(docs.remove(&(index.clone(), id.clone()))));
             (StatusCode::OK, Json(json!({"deleted": ids.len()})))
         }
-        ("HEAD", _) => (StatusCode::OK, Json(json!({}))),
+        ("POST", "_update_by_query") => {
+            assert_eq!(body["script"]["source"], "ctx._source.remove('updates_due')");
+            let ids: Vec<String> = fitting(&docs).iter().map(|doc| doc["_id"].as_str().unwrap().to_string()).collect();
+            ids.iter().for_each(|id| drop(docs.get_mut(&(index.clone(), id.clone())).unwrap().0.as_object_mut().unwrap().remove("updates_due")));
+            (StatusCode::OK, Json(json!({"updated": ids.len()})))
+        }
+        ("PUT", "_mapping") if docs.contains_key(&(TEXT.into(), String::new())) => (StatusCode::BAD_REQUEST, Json(json!({"error": "mapper [owner] cannot be changed from type [text] to [keyword]"}))),
+        ("HEAD", _) | ("PUT", "_mapping") => (StatusCode::OK, Json(json!({}))),
         (_, "_search") => {
             let mut hits = fitting(&docs);
             hits.sort_by_key(|doc| std::cmp::Reverse(doc["_source"]["due_at"].to_string()));
-            (StatusCode::OK, Json(json!({"hits": {"total": {"value": hits.len()}, "hits": hits}, "_shards": {"total": 1, "successful": 1, "failed": 0}})))
+            let total = hits.len();
+            if body["sort"][1]["id"] == "asc" {
+                hits.sort_by_key(|doc| doc["_id"].to_string());
+                hits.iter_mut().for_each(|doc| doc["sort"] = json!([0, doc["_id"]]));
+                hits.retain(|doc| body["search_after"][1].is_null() || doc["_id"].to_string() > body["search_after"][1].to_string());
+            }
+            hits.truncate(body["size"].as_u64().unwrap() as usize);
+            (StatusCode::OK, Json(json!({"hits": {"total": {"value": total}, "hits": hits}, "_shards": {"total": 1, "successful": 1, "failed": 0}})))
         }
         other => panic!("not known here: {other:?} {path}"),
     }
@@ -339,4 +363,99 @@ fn an_update_and_an_answered_run_hold_nothing_they_should_not() {
     let update = json!(updates_for(&finished, &[subscription("two", everyones())], "2026-12-20T00:00:01Z")[0]);
     assert!(!update.to_string().contains(&finished.payload_sha256), "{update}");
     assert!(update.get("read_at").is_none(), "an unset date is absent");
+}
+
+#[tokio::test]
+async fn another_accounts_filters_are_not_told_whatever_the_search_finds() {
+    let (docs, state) = store().await;
+    assert_eq!(ask(&state, "ana-ops", Role::Admin, "POST", "/s", json!({"name": "Case 17"})).await.0, StatusCode::OK);
+    let run = started(&state, 1, "ana-ops").await;
+    finish(&state, &run, "completed").await;
+    assert_eq!(deliver(&state.es, &run.id).await.unwrap(), 1);
+    docs.lock().unwrap().insert((BY_WORD.into(), String::new()), (Value::Null, 0));
+    for (who, role) in [("ana", Role::Admin), ("ops", Role::Viewer)] {
+        assert_eq!(ask(&state, who, role, "GET", "/s", Value::Null).await.1["subscriptions"], json!([]), "{who}");
+        assert_eq!(ask(&state, who, role, "GET", "/s/updates", Value::Null).await.1["pager"]["total"], 0, "{who}");
+    }
+    let (_, own) = ask(&state, "ana-ops", Role::Admin, "GET", "/s", Value::Null).await;
+    assert_eq!((&own["subscriptions"][0]["name"], &own["unread"]), (&json!("Case 17"), &json!(1)));
+}
+
+#[tokio::test]
+async fn a_store_that_would_match_a_part_of_a_name_is_refused() {
+    let (docs, state) = store().await;
+    docs.lock().unwrap().insert((TEXT.into(), String::new()), (Value::Null, 0));
+    let id = places("ana").next().unwrap();
+    for (method, path, body) in [
+        ("GET", "/s".to_string(), Value::Null),
+        ("GET", "/s/updates".to_string(), Value::Null),
+        ("POST", "/s".to_string(), json!({"name": "Mine"})),
+        ("POST", "/s/updates/read".to_string(), json!({"ids": ["a".repeat(64)]})),
+        ("PUT", format!("/s/{id}"), json!({"name": "Mine"})),
+        ("DELETE", format!("/s/{id}"), Value::Null),
+    ] {
+        assert_eq!(ask(&state, "ana", Role::Admin, method, &path, body).await.0, StatusCode::BAD_GATEWAY, "{method} {path}");
+    }
+    let run = started(&state, 1, "ana").await;
+    finish(&state, &run, "completed").await;
+    assert!(deliver(&state.es, &run.id).await.is_err());
+    assert!(!due(&docs, &run.id).is_null(), "the mark waits for the set-up");
+}
+
+#[tokio::test]
+async fn the_limit_holds_for_requests_at_the_same_moment() {
+    let (_, state) = store().await;
+    let save = |n: usize| {
+        let state = &state;
+        async move { ask(state, "one", Role::Admin, "POST", "/s", json!({"name": format!("Filter {n}"), "filter": {"tag": format!("tag{n}")}})).await.0 }
+    };
+    let answers = futures::future::join_all((0..60).map(save)).await;
+    assert_eq!(answers.iter().filter(|status| **status == StatusCode::OK).count(), MAX_PER_ACCOUNT, "{answers:?}");
+    let (_, listed) = ask(&state, "one", Role::Admin, "GET", "/s", Value::Null).await;
+    let listed = listed["subscriptions"].as_array().unwrap().clone();
+    assert_eq!(listed.len(), MAX_PER_ACCOUNT);
+    // One that is removed makes room for one.
+    assert_eq!(ask(&state, "one", Role::Admin, "DELETE", &format!("/s/{}", listed[0]["id"].as_str().unwrap()), Value::Null).await.0, StatusCode::OK);
+    assert_eq!((save(98).await, save(99).await), (StatusCode::OK, StatusCode::BAD_REQUEST));
+    assert_eq!(save(97).await, StatusCode::BAD_REQUEST);
+    assert_eq!(ask(&state, "two", Role::Admin, "POST", "/s", json!({"name": "Mine"})).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_new_filter_does_not_take_over_the_items_of_the_one_before_it() {
+    let (docs, state) = store().await;
+    let (_, first) = ask(&state, "one", Role::Admin, "POST", "/s", json!({"name": "First"})).await;
+    let run = started(&state, 1, "one").await;
+    finish(&state, &run, "completed").await;
+    assert_eq!(deliver(&state.es, &run.id).await.unwrap(), 1);
+    let left = docs.lock().unwrap().iter().find(|((index, _), _)| index == UPDATES_INDEX).map(|(key, doc)| (key.clone(), doc.clone())).unwrap();
+    ask(&state, "one", Role::Admin, "DELETE", &format!("/s/{}", first["id"].as_str().unwrap()), Value::Null).await;
+    // The clean-up failed.
+    docs.lock().unwrap().insert(left.0, left.1);
+    let (_, second) = ask(&state, "one", Role::Admin, "POST", "/s", json!({"name": "Second"})).await;
+    assert_eq!(first["id"], second["id"]);
+    assert_eq!(ask(&state, "one", Role::Admin, "GET", "/s", Value::Null).await.1["unread"], 0);
+}
+
+#[tokio::test]
+async fn every_active_filter_is_compared_however_many_there_are() {
+    let (docs, state) = store().await;
+    for n in 0..READ_PAGE + 1 {
+        follow(&docs, &Subscription { id: format!("sub_{n:05}"), ..subscription("one", own_runs()) });
+    }
+    assert_eq!(active(&state.es).await.unwrap().len(), READ_PAGE + 1);
+}
+
+#[tokio::test]
+async fn a_mark_that_can_never_be_delivered_is_given_up_and_a_young_one_is_not() {
+    let (docs, state) = store().await;
+    let (old, young) = (run(1, "", "").id, run(2, "", "").id);
+    for (id, hours) in [(&old, GIVE_UP_HOURS + 1), (&young, 1)] {
+        let at = (Utc::now() - chrono::Duration::hours(hours)).to_rfc3339();
+        docs.lock().unwrap().insert((RUNS_INDEX.into(), id.to_string()), (json!({"id": id, "owner": "one", "children": "not a list", "updates_due": {"at": at, "outcome": true}}), 0));
+    }
+    sweep(&state).await;
+    assert!(due(&docs, &old).is_null());
+    assert!(!due(&docs, &young).is_null());
+    assert_eq!(docs.lock().unwrap()[&(RUNS_INDEX.to_string(), old)].0["owner"], "one", "the rest of the document stays");
 }

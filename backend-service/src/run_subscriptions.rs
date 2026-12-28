@@ -19,8 +19,8 @@
 //! counted: a run the caller may no longer open is gone from the rows and
 //! from the numbers.
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, OnceLock};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -43,8 +43,8 @@ pub const SUBSCRIPTIONS_INDEX: &str = "dashboard-run-subscriptions-v1";
 pub const UPDATES_INDEX: &str = "dashboard-run-updates-v1";
 
 const MAX_PER_ACCOUNT: usize = 20;
-/// Active subscriptions one finished run is compared with.
-const MAX_ACTIVE: usize = 2000;
+/// Subscriptions read at a time.
+const READ_PAGE: usize = 2000;
 const MAX_NAME_CHARS: usize = 80;
 /// The newest updates an inbox reads; older ones stay stored until they expire.
 const INBOX: usize = 1000;
@@ -54,6 +54,8 @@ const KEEP_DAYS: i64 = 90;
 /// A mark older than this was not handed over at once.
 const LATE_MINUTES: i64 = 5;
 const SWEEP: usize = 200;
+/// A mark that still cannot be delivered after this long never will be.
+const GIVE_UP_HOURS: i64 = 24;
 const CAS_RETRIES: usize = 5;
 /// How a run can have finished, with the word the filter shows.
 const OUTCOMES: &[(&str, &str)] = &[
@@ -215,6 +217,30 @@ struct Update {
     read_at: Option<String>,
 }
 
+/// Gives both stores the fields the owner is asked by, and fails when `owner`
+/// is there as anything but one whole word: a search would then match a part of
+/// an account's name. Asked once per cluster while this process runs.
+async fn ready(es: &Es) -> anyhow::Result<()> {
+    static READY: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+    if READY.lock().unwrap_or_else(PoisonError::into_inner).as_ref().is_some_and(|known| known.contains(es.base_url())) {
+        return Ok(());
+    }
+    let (word, date) = (json!({"type": "keyword"}), json!({"type": "date"}));
+    es.add_fields(SUBSCRIPTIONS_INDEX, &json!({"dynamic": false, "properties": {"id": word, "owner": word, "paused": {"type": "boolean"}, "created_at": date}})).await?;
+    es.add_fields(UPDATES_INDEX, &json!({"dynamic": false, "properties": {"id": word, "owner": word, "subscription_id": word, "run_id": word, "due_at": date, "delivered_at": date}})).await?;
+    READY.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_default().insert(es.base_url().to_string());
+    Ok(())
+}
+
+/// The ids an account's subscriptions can have, one for each it may keep:
+/// creating one takes its place, also against a request at the same moment.
+fn places(owner: &str) -> impl Iterator<Item = String> + '_ {
+    (0..MAX_PER_ACCOUNT).map(move |place| {
+        let key = Sha256::digest(format!("run subscription\n{place}\n{owner}").as_bytes());
+        format!("sub_{}", key[..16].iter().map(|b| format!("{b:02x}")).collect::<String>())
+    })
+}
+
 fn instant(text: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(text).ok().map(|at| at.with_timezone(&Utc))
 }
@@ -298,8 +324,19 @@ pub fn spawn(state: AppState) {
     });
 }
 
-fn active() -> Value {
-    json!({"size": MAX_ACTIVE, "track_total_hits": true, "query": {"bool": {"filter": [{"term": {"paused": false}}]}}, "sort": [{"created_at": {"order": "asc", "unmapped_type": "date"}}]})
+/// Every active subscription, however many there are.
+async fn active(es: &Es) -> anyhow::Result<Vec<Subscription>> {
+    let mut body = json!({"size": READ_PAGE, "query": {"bool": {"filter": [{"term": {"paused": false}}]}}, "sort": [{"created_at": "asc"}, {"id": "asc"}]});
+    let mut all = Vec::new();
+    loop {
+        let found = es.search_index(&[SUBSCRIPTIONS_INDEX], body.clone()).await?;
+        all.extend(sources(&found));
+        let hits = found["hits"]["hits"].as_array().map(Vec::as_slice).unwrap_or_default();
+        match hits.last() {
+            Some(last) if hits.len() == READ_PAGE => body["search_after"] = last["sort"].clone(),
+            _ => return Ok(all),
+        }
+    }
 }
 
 fn sources<T: serde::de::DeserializeOwned>(result: &Value) -> Vec<T> {
@@ -317,7 +354,7 @@ fn updates_for(run: &WorkbenchRun, subscriptions: &[Subscription], now: &str) ->
         .filter(|sub| sub.filter.fits(&sub.owner, run))
         .map(|sub| {
             let outcome = outcome_of(run);
-            let key = Sha256::digest(format!("{}\n{}\n{}\n{outcome}", sub.id, sub.revision, run.id).as_bytes());
+            let key = Sha256::digest(format!("{}\n{}\n{}\n{}\n{outcome}", sub.id, sub.created_at, sub.revision, run.id).as_bytes());
             Update {
                 id: key.iter().map(|b| format!("{b:02x}")).collect(),
                 owner: sub.owner.clone(),
@@ -336,16 +373,12 @@ fn updates_for(run: &WorkbenchRun, subscriptions: &[Subscription], now: &str) ->
 
 /// Writes the items of a marked run, then takes the mark away. Safe to repeat.
 async fn deliver(es: &Es, run_id: &str) -> anyhow::Result<usize> {
-    let Some(run) = workbench_es::view_run_in_scope(es, run_id, RunScope::AllAccounts).await? else { return Ok(0) };
+    let Some(run) = workbench_es::view_run_in_scope(es, run_id, RunScope::AllAccounts).await? else { anyhow::bail!("there is no such run") };
     if run.updates_due.is_none() {
         return Ok(0);
     }
-    let found = es.search_index(&[SUBSCRIPTIONS_INDEX], active()).await?;
-    let total = found["hits"]["total"]["value"].as_u64().unwrap_or(0);
-    if total > MAX_ACTIVE as u64 {
-        tracing::warn!(total, compared = MAX_ACTIVE, "run-subscriptions: more active subscriptions than one run is compared with");
-    }
-    let updates = updates_for(&run, &sources(&found), &Utc::now().to_rfc3339());
+    ready(es).await?;
+    let updates = updates_for(&run, &active(es).await?, &Utc::now().to_rfc3339());
     let written = futures::future::join_all(updates.iter().map(|update| async move {
         match es.index_doc_create(UPDATES_INDEX, &update.id, json!(update)).await {
             Ok(()) => Ok(1),
@@ -374,22 +407,46 @@ async fn deliver(es: &Es, run_id: &str) -> anyhow::Result<usize> {
 
 /// Delivers the marks that were not handed over (a process ended in between).
 pub(crate) async fn sweep(state: &AppState) {
-    let body = json!({"size": SWEEP, "_source": ["id"], "query": {"bool": {"filter": [
+    let body = json!({"size": SWEEP, "_source": ["id", "updates_due.at"], "query": {"bool": {"filter": [
         {"range": {"updates_due.at": {"lt": (Utc::now() - chrono::Duration::minutes(1)).to_rfc3339()}}}
     ]}}, "sort": [{"updates_due.at": {"order": "asc", "unmapped_type": "date"}}]});
     let found = match state.es.search_index(&[RUNS_INDEX], body).await {
         Ok(found) => found,
         Err(err) => return tracing::warn!(%err, "run-subscriptions: the sweep could not look"),
     };
-    let missed: Vec<String> = found["hits"]["hits"].as_array().into_iter().flatten().filter_map(|hit| hit["_source"]["id"].as_str().map(String::from)).collect();
+    let missed: Vec<(String, String)> = found["hits"]["hits"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|hit| Some((hit["_source"]["id"].as_str()?.to_string(), hit["_source"]["updates_due"]["at"].as_str().unwrap_or_default().to_string())))
+        .collect();
     if missed.is_empty() {
         return;
     }
     tracing::warn!(runs = missed.len(), "run-subscriptions: finished runs were not handed over; delivering them now");
-    for id in missed {
-        if let Some(Err(err)) = crate::isolate::item("run-subscriptions", &id, deliver(&state.es, &id)).await {
-            tracing::warn!(run_id = %id, %err, "run-subscriptions: not delivered");
+    let given_up = Utc::now() - chrono::Duration::hours(GIVE_UP_HOURS);
+    for (id, at) in missed {
+        let failed = match crate::isolate::item("run-subscriptions", &id, deliver(&state.es, &id)).await {
+            Some(Ok(_)) => continue,
+            Some(Err(err)) => err.to_string(),
+            None => "it panicked".to_string(),
+        };
+        if instant(&at).is_some_and(|at| at < given_up) {
+            give_up(state, &id, &at, &failed).await;
+        } else {
+            tracing::warn!(run_id = %id, err = %failed, "run-subscriptions: not delivered");
         }
+    }
+}
+
+/// Takes away a mark that could not be delivered for [`GIVE_UP_HOURS`], so that
+/// it is not first in every sweep and "Delayed" for good. The document is
+/// changed where it is: it may be one this program cannot read.
+async fn give_up(state: &AppState, id: &str, at: &str, failed: &str) {
+    let marked = json!({"bool": {"filter": [{"term": {"id": id}}, {"range": {"updates_due.at": {"lte": at}}}]}});
+    match state.es.update_by_query(&[RUNS_INDEX], marked, "ctx._source.remove('updates_due')", json!({}), Some(1)).await {
+        Ok(_) => tracing::error!(run_id = %id, err = %failed, "run-subscriptions: given up; who follows this run is not told of it"),
+        Err(err) => tracing::warn!(run_id = %id, %err, "run-subscriptions: a mark that cannot be delivered stays"),
     }
 }
 
@@ -408,9 +465,13 @@ pub(crate) async fn expire(state: &AppState) {
 // ---------------------------------------------------------------------------
 // The inbox, looked up in the caller's scope of the moment.
 
+/// The account's own. The search finds them, the comparison here decides.
 async fn subscriptions_of(es: &Es, owner: &str) -> anyhow::Result<Vec<Subscription>> {
-    let body = json!({"size": MAX_PER_ACCOUNT * 2, "query": {"bool": {"filter": [{"term": {"owner": owner}}]}}, "sort": [{"created_at": {"order": "asc", "unmapped_type": "date"}}]});
-    Ok(sources(&es.search_index(&[SUBSCRIPTIONS_INDEX], body).await?))
+    ready(es).await?;
+    let body = json!({"size": READ_PAGE, "query": {"bool": {"filter": [{"term": {"owner": owner}}]}}, "sort": [{"created_at": {"order": "asc", "unmapped_type": "date"}}]});
+    let mut own: Vec<Subscription> = sources(&es.search_index(&[SUBSCRIPTIONS_INDEX], body).await?);
+    own.retain(|sub| sub.owner == owner);
+    Ok(own)
 }
 
 struct Inbox {
@@ -426,8 +487,12 @@ async fn inbox(es: &Es, owner: &str, subscriptions: &[Subscription], scope: RunS
     }
     let body = json!({"size": INBOX, "query": {"bool": {"filter": [{"term": {"owner": owner}}, {"terms": {"subscription_id": known.keys().collect::<Vec<_>>()}}]}},
         "sort": [{"due_at": {"order": "desc", "unmapped_type": "date"}}, {"id": {"order": "asc", "unmapped_type": "keyword"}}]});
-    let updates: Vec<Update> = sources(&es.search_index(&[UPDATES_INDEX], body).await?);
+    let mut updates: Vec<Update> = sources(&es.search_index(&[UPDATES_INDEX], body).await?);
     let full = updates.len() == INBOX;
+    // An item from before the subscription was made is one of an earlier
+    // subscription that had its place.
+    let since: HashMap<&str, DateTime<Utc>> = subscriptions.iter().filter_map(|sub| Some((sub.id.as_str(), instant(&sub.created_at)?))).collect();
+    updates.retain(|update| update.owner == owner && since.get(update.subscription_id.as_str()).zip(instant(&update.due_at)).is_some_and(|(since, due)| due >= *since));
     let mut ids: Vec<&str> = updates.iter().map(|update| update.run_id.as_str()).collect();
     ids.sort_unstable();
     ids.dedup();
@@ -674,14 +739,9 @@ pub async fn create(State(state): State<AppState>, headers: HeaderMap, verified:
     if let Some(same) = mine.iter().find(|sub| sub.filter == filter) {
         return Err(refused(error(StatusCode::CONFLICT, format!("you already follow this as {}", same.name))));
     }
-    if mine.len() >= MAX_PER_ACCOUNT {
-        return Err(refused(error(StatusCode::BAD_REQUEST, format!("an account follows at most {MAX_PER_ACCOUNT} filters; remove one first"))));
-    }
-    let mut random = [0u8; 16];
-    aws_lc_rs::rand::fill(&mut random).map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "no random bytes"))?;
     let now = Utc::now().to_rfc3339();
-    let sub = Subscription {
-        id: format!("sub_{}", random.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+    let mut sub = Subscription {
+        id: String::new(),
         owner: caller.actor.clone(),
         name,
         revision: 1,
@@ -691,10 +751,19 @@ pub async fn create(State(state): State<AppState>, headers: HeaderMap, verified:
         created_at: now.clone(),
         updated_at: now,
     };
-    let saved = state.es.index_doc_listed(SUBSCRIPTIONS_INDEX, &sub.id, json!(sub)).await;
-    caller.audit(&state, "create", vec![sub.id.clone(), sub.filter.words()], if saved.is_ok() { "success" } else { "error" });
-    saved.map_err(storage)?;
-    Ok(Json(json!({"id": sub.id, "revision": sub.revision})))
+    for place in places(&caller.actor).filter(|place| mine.iter().all(|sub| sub.id != *place)) {
+        sub.id = place;
+        let saved = match state.es.index_doc_create(SUBSCRIPTIONS_INDEX, &sub.id, json!(sub)).await {
+            Ok(()) => Ok(()),
+            // Taken at the same moment: the next place.
+            Err(WriteError::Conflict) => continue,
+            Err(WriteError::Other(err)) => Err(err),
+        };
+        caller.audit(&state, "create", vec![sub.id.clone(), sub.filter.words()], if saved.is_ok() { "success" } else { "error" });
+        saved.map_err(storage)?;
+        return Ok(Json(json!({"id": sub.id, "revision": sub.revision})));
+    }
+    Err(refused(error(StatusCode::BAD_REQUEST, format!("an account follows at most {MAX_PER_ACCOUNT} filters; remove one first"))))
 }
 
 /// What a change makes of a subscription. A new filter is a new revision; a
@@ -740,11 +809,26 @@ pub async fn update(
     Json(body): Json<SubscriptionBody>,
 ) -> Result<Json<Value>, Failure> {
     let caller = Caller::of(&headers, &verified)?;
-    let (name, filter) = (clean_name(&body.name)?, caller.may(body.filter)?);
-    let (sub, seq_no, term) = own(&state.es, &caller.actor, &id).await?;
+    let refused = |failure: Failure| {
+        let result = match failure.0 {
+            StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => "denied",
+            StatusCode::BAD_REQUEST => "invalid",
+            _ => "error",
+        };
+        caller.audit(&state, "update", Vec::new(), result);
+        failure
+    };
+    let name = clean_name(&body.name).map_err(refused)?;
+    let filter = caller.may(body.filter).map_err(refused)?;
+    let (sub, seq_no, term) = own(&state.es, &caller.actor, &id).await.map_err(refused)?;
+    let paused = match (sub.paused, body.paused) {
+        (false, true) => Some("paused".to_string()),
+        (true, false) => Some("resumed".to_string()),
+        _ => None,
+    };
     let sub = changed(sub, name, filter, body.paused, &Utc::now().to_rfc3339());
     let saved = state.es.index_doc_cas_listed(SUBSCRIPTIONS_INDEX, &id, json!(sub), seq_no, term).await;
-    caller.audit(&state, "update", vec![id.clone(), sub.filter.words()], if saved.is_ok() { "success" } else { "error" });
+    caller.audit(&state, "update", [id.clone(), sub.filter.words()].into_iter().chain(paused).collect(), if saved.is_ok() { "success" } else { "error" });
     match saved {
         Ok(()) => Ok(Json(json!({"id": id, "revision": sub.revision}))),
         Err(WriteError::Conflict) => Err(error(StatusCode::CONFLICT, "this was changed at the same moment; load it again")),
@@ -758,6 +842,7 @@ async fn own(es: &Es, actor: &str, id: &str) -> Result<(Subscription, i64, i64),
     if !valid_id(id) {
         return Err(missing());
     }
+    ready(es).await.map_err(storage)?;
     let (doc, seq_no, term) = es.get_doc_meta(SUBSCRIPTIONS_INDEX, id).await.map_err(storage)?.ok_or_else(missing)?;
     let sub: Subscription = serde_json::from_value(doc).map_err(|err| storage(err.into()))?;
     (sub.owner == actor).then_some((sub, seq_no, term)).ok_or_else(missing)
@@ -782,12 +867,13 @@ async fn own(es: &Es, actor: &str, id: &str) -> Result<(Subscription, i64, i64),
 pub async fn delete(State(state): State<AppState>, headers: HeaderMap, verified: Option<Extension<VerifiedActor>>, Path(id): Path<String>) -> Result<Json<Value>, Failure> {
     let caller = Caller::of(&headers, &verified)?;
     let (sub, ..) = own(&state.es, &caller.actor, &id).await?;
+    let now = Utc::now().to_rfc3339();
     let deleted = state.es.delete_doc_listed(SUBSCRIPTIONS_INDEX, &id).await;
     caller.audit(&state, "delete", vec![id.clone(), sub.filter.words()], if deleted.is_ok() { "success" } else { "error" });
     deleted.map_err(storage)?;
     // Without their subscription they are in no inbox; what stays expires.
     if state.es.indices_exist(&[UPDATES_INDEX]).await.is_ok_and(|exists| exists) {
-        if let Err(err) = state.es.delete_by_query(UPDATES_INDEX, json!({"term": {"subscription_id": id}})).await {
+        if let Err(err) = state.es.delete_by_query(UPDATES_INDEX, json!({"bool": {"filter": [{"term": {"subscription_id": id}}, {"range": {"due_at": {"lte": now}}}]}})).await {
             tracing::warn!(%err, "run-subscriptions: the updates of a deleted subscription stay until they expire");
         }
     }
@@ -902,6 +988,7 @@ pub async fn mark_read(State(state): State<AppState>, headers: HeaderMap, verifi
     if body.ids.is_empty() || body.ids.len() > MAX_READ {
         return Err(error(StatusCode::BAD_REQUEST, format!("name 1 to {MAX_READ} updates")));
     }
+    ready(&state.es).await.map_err(storage)?;
     let now = Utc::now().to_rfc3339();
     let mut marked = 0;
     for id in body.ids.iter().filter(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())) {
