@@ -28,7 +28,7 @@
 # - `security_opt` is not part of a stack spec; the homeserver runs
 #   daemon-wide no-new-privileges (#3760).
 x-backend-common: &backend-common
-  image: ghcr.io/xore-inc/honeypot-backend-service@sha256:9196a77ab6126f59120cfd39f1afd290bdb546766ad5d5da61a3ef08353329cf
+  image: ghcr.io/xore-inc/honeypot-backend-service@sha256:e8a1bc165eb998603180dcfcc82b04f84d5f3664d51f7f1b88f5d46f9accbe90
   cap_drop: [ALL]
 
 x-deploy-common: &deploy-common
@@ -109,6 +109,7 @@ services:
       REPORT_SIGMA_MODEL: apiary/agentic-27b-v2:iq4_xs
       REPORT_SIGMA_ESTIMATED_VRAM_MIB: "15800"
       HONEYPOT_SELF_IPS_FILE: /run/secrets/self_ips
+      HONEYPOT_SELF_DOMAINS_FILE: /run/secrets/self_domains
       HONEYPOT_FLEET_SERVICE_PORTS: ""
       SERVICE_TOKEN_FILE: /run/secrets/service_token
       ACTOR_ASSERTION_MODE: enforce
@@ -146,6 +147,7 @@ services:
     secrets:
       - {<<: *secret, source: api_es_password, target: es_password}
       - {<<: *secret, source: self_ips, target: self_ips}
+      - {<<: *secret, source: self_domains, target: self_domains}
       - {<<: *secret, source: service_token, target: service_token}
       - {<<: *secret, source: actor_assertion_public_key, target: actor_assertion_public_key}
       - {<<: *secret, source: dev_service_token, target: dev_service_token}
@@ -199,6 +201,7 @@ services:
       HONEYPOT_TUNNEL_PEER_IP: 10.8.0.1
       HONEYPOT_TUNNEL_SENSOR_IP: 10.8.0.2
       HONEYPOT_SELF_IPS_FILE: /run/secrets/self_ips
+      HONEYPOT_SELF_DOMAINS_FILE: /run/secrets/self_domains
       HONEYPOT_FLEET_SERVICE_PORTS: ""
       SERVICE_TOKEN_FILE: /run/secrets/service_token
       ACTOR_ASSERTION_MODE: enforce
@@ -237,6 +240,7 @@ services:
     secrets:
       - {<<: *secret, source: mounted_es_password, target: es_password}
       - {<<: *secret, source: self_ips, target: self_ips}
+      - {<<: *secret, source: self_domains, target: self_domains}
       - {<<: *secret, source: service_token, target: service_token}
       - {<<: *secret, source: actor_assertion_public_key, target: actor_assertion_public_key}
       - {<<: *secret, source: dev_service_token, target: dev_service_token}
@@ -298,6 +302,9 @@ secrets:
   self_ips:
     external: true
     name: backend-api_self_ips_v1
+  self_domains:
+    external: true
+    name: backend-api_self_domains_v1
   service_token:
     # v2 (#4963): rotated after v1 was exposed in a world-readable temp file.
     # Revoked, not phased: no SERVICE_TOKEN_PREVIOUS, and v1 is removed.
