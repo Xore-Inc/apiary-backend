@@ -30,12 +30,13 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::alert_findings as findings;
+use crate::alert_windows::{self, Window};
 use crate::audit::AuditEvent;
 use crate::es::WriteError;
 use crate::finding::{AlertKind, Finding};
 use crate::AppState;
 
-const ALERT_INDEX: &str = "dashboard-alert-state-v1";
+pub(crate) const ALERT_INDEX: &str = "dashboard-alert-state-v1";
 const INTERVAL: Duration = Duration::from_secs(60);
 /// A sensor without an event for this long is reported.
 const STALE_MINUTES: i64 = 60;
@@ -464,12 +465,25 @@ pub fn spawn_enabled(state: AppState) {
     }
 }
 
+/// A message waiting to go out, with what a maintenance window decides by.
+struct Pending {
+    text: String,
+    key: String,
+    kind: AlertKind,
+    sensors: Vec<String>,
+    severity: String,
+    /// `LastNotified` as it was, for a message that does not go out.
+    last_sent: Value,
+}
+
 struct Notifier {
     state: AppState,
     cooldown: Duration,
     webhook: String,
     client: reqwest::Client,
-    messages: Vec<String>,
+    messages: Vec<Pending>,
+    /// The maintenance windows as this pass read them (APIARY#4707).
+    windows: Vec<Window>,
     /// #1750's ingestion check aggregates a week of documents per index, so
     /// it runs on INGEST_CHECK_EVERY rather than on every 60s pass.
     last_ingest_check: Option<std::time::Instant>,
@@ -545,7 +559,7 @@ impl Notifier {
             let last_notified = record["LastNotified"]
                 .as_str()
                 .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok());
-            let notify = !mark_only && notify_due(last_notified, acknowledged, chrono::Utc::now(), self.cooldown);
+            let due = !mark_only && notify_due(last_notified, acknowledged, chrono::Utc::now(), self.cooldown);
             // A look-up made for this version of the source stays: this pass
             // did not repeat it.
             let waits = self.again.get(key).is_some_and(|(version, at)| *version == finding.looked_up_for && *at > std::time::Instant::now());
@@ -567,8 +581,26 @@ impl Notifier {
             }
             record["LastSeen"] = json!(now);
             record["Count"] = json!(record["Count"].as_u64().unwrap_or(0) + 1);
-            if notify || (mark_only && last_notified.is_none()) {
+            // APIARY#4707: a held alert is not sent, so when it was last sent
+            // and whether it is acknowledged stay as they are.
+            let severity = if shown.severity.is_empty() { shown.kind.spec().severity } else { shown.severity.as_str() };
+            let holder = if due { alert_windows::holder(&self.windows, chrono::Utc::now(), shown.kind, &shown.refs.sensors, severity) } else { None };
+            // Held before, and its window's summary is still to come. Only by a
+            // window that is for such an alert: any other mark is taken off.
+            let marked = record["HeldBy"].as_str().and_then(|id| self.windows.iter().find(|window| window.id == id));
+            let is_for = |window: &Window| window.covers(shown.kind, &shown.refs.sensors, severity);
+            let held = marked.is_some_and(|window| is_for(window) && window.keeps_back(chrono::Utc::now()));
+            let mistaken = marked.is_some_and(|window| !is_for(window));
+            let last_sent = record["LastNotified"].clone();
+            let notify = due && holder.is_none() && (!held || severity == "critical");
+            if notify || (mark_only && last_notified.is_none() && !held) {
                 record["LastNotified"] = json!(now);
+            }
+            if let Some(window) = holder {
+                record["HeldBy"] = json!(window.id);
+                record["HeldAt"] = json!(now);
+            } else if (notify || mistaken) && !record["HeldBy"].is_null() {
+                record["HeldBy"] = Value::Null;
             }
             let result = if existed {
                 self.state
@@ -584,7 +616,14 @@ impl Notifier {
             match result {
                 Ok(()) => {
                     if notify {
-                        self.messages.push(shown.message());
+                        self.messages.push(Pending {
+                            text: shown.message(),
+                            key: key.to_string(),
+                            kind: shown.kind,
+                            sensors: shown.refs.sensors.clone(),
+                            severity: severity.to_string(),
+                            last_sent,
+                        });
                     }
                     if self.fields_ready && !stays && !finding.looked_up && !finding.looked_up_for.is_empty() {
                         self.to_look_up.push(finding);
@@ -1352,8 +1391,64 @@ impl Notifier {
         }
     }
 
+    /// Sends one text to the webhook and records how it went. `None`: a
+    /// maintenance window began before it could be sent.
+    async fn send(&self, text: &str, held: impl Fn() -> bool) -> Option<crate::webhook_delivery::Attempt> {
+        let body = json!({"content": text, "text": text});
+        let attempt = crate::webhook_delivery::deliver_unless(&self.client, &self.webhook, &body, held).await?;
+        if attempt.ok {
+            tracing::info!(
+                latency_ms = attempt.latency_ms,
+                tries = attempt.tries,
+                http_code = attempt.http_code.unwrap_or(0),
+                "alert webhook delivered"
+            );
+        } else {
+            tracing::warn!(
+                latency_ms = attempt.latency_ms,
+                tries = attempt.tries,
+                error = %attempt.error.clone().unwrap_or_default(),
+                "alert webhook delivery failed"
+            );
+        }
+        let target = crate::webhook_delivery::origin_of(&self.webhook);
+        crate::webhook_delivery::record(&self.state.es, crate::webhook_delivery::ALERT_ID, &target, &attempt).await;
+        Some(attempt)
+    }
+
+    /// The new alerts of this pass, then the summaries of windows that are
+    /// over.
+    async fn flush(&mut self) {
+        for message in std::mem::take(&mut self.messages) {
+            if self.webhook.is_empty() {
+                continue;
+            }
+            // Asked again before every try: a window may begin in between.
+            let holder = || alert_windows::holder(&self.windows, chrono::Utc::now(), message.kind, &message.sensors, &message.severity);
+            if self.send(&message.text, || holder().is_some()).await.is_none() {
+                if let Some(window) = holder() {
+                    if let Err(error) = alert_windows::hold(&self.state.es, &message.key, &window.id, Some(&message.last_sent)).await {
+                        tracing::warn!(%error, key = message.key, "a held alert could not be marked");
+                    }
+                }
+            }
+        }
+        for summary in alert_windows::release(&self.state.es, &self.windows, chrono::Utc::now(), INGEST_CHECK_EVERY).await {
+            let outcome = if self.webhook.is_empty() {
+                "no-webhook"
+            } else {
+                match self.send(&summary.text, || false).await {
+                    Some(attempt) if attempt.ok => "sent",
+                    _ => "failed",
+                }
+            };
+            alert_windows::settle(&self.state.es, &summary.window, outcome, chrono::Utc::now()).await;
+        }
+    }
+
     async fn pass(&mut self, mark_only: bool) {
         self.messages.clear();
+
         self.to_look_up.clear();
         self.again.retain(|_, (_, at)| *at > std::time::Instant::now());
         if !self.fields_ready {
@@ -1362,6 +1457,15 @@ impl Notifier {
                 Err(error) => tracing::warn!(%error, "the alert store cannot hold references yet; alerts are written without them"),
             }
         }
+        // Without its windows, and without the fields a held alert is marked
+        // in, the notifier sends everything.
+        self.windows = match self.fields_ready {
+            false => Vec::new(),
+            true => alert_windows::all(&self.state.es).await.unwrap_or_else(|error| {
+                tracing::warn!(%error, "maintenance windows could not be read; nothing is held");
+                Vec::new()
+            }),
+        };
 
         // #2181: every check runs behind its own panic boundary. The checks
         // share only this struct (messages vec, ES client config), never an
@@ -1413,35 +1517,8 @@ impl Notifier {
         // message now gets a bounded retry (webhook_delivery decides what
         // is worth repeating) and its outcome recorded, which is what
         // Settings and the diagnostics page surface.
-        if !mark_only && !self.webhook.is_empty() {
-            let target = crate::webhook_delivery::origin_of(&self.webhook);
-            for message in self.messages.clone() {
-                let body = json!({"content": message, "text": message});
-                let attempt =
-                    crate::webhook_delivery::deliver(&self.client, &self.webhook, &body).await;
-                if attempt.ok {
-                    tracing::info!(
-                        latency_ms = attempt.latency_ms,
-                        tries = attempt.tries,
-                        http_code = attempt.http_code.unwrap_or(0),
-                        "alert webhook delivered"
-                    );
-                } else {
-                    tracing::warn!(
-                        latency_ms = attempt.latency_ms,
-                        tries = attempt.tries,
-                        error = %attempt.error.clone().unwrap_or_default(),
-                        "alert webhook delivery failed"
-                    );
-                }
-                crate::webhook_delivery::record(
-                    &self.state.es,
-                    crate::webhook_delivery::ALERT_ID,
-                    &target,
-                    &attempt,
-                )
-                .await;
-            }
+        if !mark_only {
+            self.flush().await;
         }
         crate::isolate::item("alert-notifier", "look-ups", self.look_ups()).await;
     }
@@ -1730,6 +1807,7 @@ async fn alert_notifier_loop(state: AppState) {
             .build()
             .expect("reqwest client"),
         messages: Vec::new(),
+        windows: Vec::new(),
         last_ingest_check: None,
         fields_ready: false,
         to_look_up: Vec::new(),
@@ -1750,22 +1828,32 @@ async fn alert_notifier_loop(state: AppState) {
     }
 }
 
-/// Runs the notifier's checks against a test's Elasticsearch.
 #[cfg(test)]
-pub(crate) async fn notifier_passes(state: &AppState, passes: usize) {
-    let mut notifier = Notifier {
+fn test_notifier(state: &AppState, webhook: &str) -> Notifier {
+    Notifier {
         state: state.clone(),
         cooldown: Duration::from_secs(60),
-        webhook: String::new(),
+        webhook: webhook.to_string(),
         client: reqwest::Client::new(),
         messages: Vec::new(),
+        windows: Vec::new(),
         last_ingest_check: Some(std::time::Instant::now()),
         fields_ready: false,
         to_look_up: Vec::new(),
         slow: Default::default(),
         again: Default::default(),
         look_up_limit: Duration::from_millis(500),
-    };
+    }
+}
+
+#[cfg(test)]
+#[path = "worker_window_tests.rs"]
+mod window_tests;
+
+/// Runs the notifier's checks against a test's Elasticsearch.
+#[cfg(test)]
+pub(crate) async fn notifier_passes(state: &AppState, passes: usize) {
+    let mut notifier = test_notifier(state, "");
     for _ in 0..passes {
         notifier.pass(false).await;
     }

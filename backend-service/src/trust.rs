@@ -888,6 +888,8 @@ const ADMIN_READ_ROUTES: &[&str] = &[
     "/api/v1/services/{name}/logs",
     // Who gets the alert mail, and the alert silences (APIARY#4477).
     "/api/v1/alert-delivery",
+    // APIARY#4707: maintenance windows name their owners and reasons.
+    "/api/v1/alert-windows",
     // Every job of the shared GPU queue with its result (summaries of
     // payloads, answers from the notes). The workbench table reads `/page`,
     // which carries no result.

@@ -25,8 +25,10 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::alert_windows::{self, Window};
 use crate::audit::AuditEvent;
 use crate::es::{Es, WriteError};
+use crate::finding::{AlertKind, Kind};
 use crate::trust::{ActorBinding, ActorField};
 use crate::AppState;
 
@@ -37,6 +39,8 @@ const DELIVERY_ID: &str = "alertmanager";
 /// The creator of the silence that stands for "sending is suppressed".
 const MUTE_BY: &str = "apiary-backend";
 const MUTE_HOURS: i64 = 48;
+/// The creator of the silence that stands for one maintenance window.
+const WINDOW_BY: &str = "apiary-backend-window";
 const ALERT_NAME: &str = "IngestStalled";
 const SEND_EVERY: Duration = Duration::from_secs(60);
 /// How long a firing alert stays open in Alertmanager without a refresh.
@@ -286,8 +290,8 @@ fn client() -> reqwest::Client {
 }
 
 /// Why nothing of an alert goes out now. Decided when sending (and shown), never
-/// when observing, so the record is complete whatever this says. APIARY#4707
-/// adds its maintenance windows here.
+/// when observing, so the record is complete whatever this says. A maintenance
+/// window is Alertmanager's own silence ([`window_silences`]).
 fn suppression(settings: &Settings) -> Option<&'static str> {
     if !settings.enabled {
         Some("Sending is switched off.")
@@ -337,10 +341,56 @@ async fn mute(client: &reqwest::Client, url: &str, now: DateTime<Utc>) -> anyhow
     Ok(())
 }
 
+/// Whether a maintenance window is for the alerts sent from here. They name no
+/// sensor and are never critical.
+fn holds_feeds(window: &Window) -> bool {
+    window.covers(AlertKind::IngestLag, &[], AlertKind::IngestLag.severity())
+}
+
+/// One silence in Alertmanager for each window still to come or running, and
+/// none for a window that was cancelled (APIARY#4707). Each ends by itself
+/// with its window. The admin's reason stays here.
+async fn window_silences(client: &reqwest::Client, url: &str, windows: &[Window], now: DateTime<Utc>) -> anyhow::Result<()> {
+    let silences: Vec<Value> = client.get(format!("{url}/api/v2/silences")).send().await?.error_for_status()?.json().await?;
+    let mine: Vec<&Value> = silences.iter().filter(|s| s["createdBy"] == WINDOW_BY && s["status"]["state"] != "expired").collect();
+    let wanted: Vec<&Window> = windows.iter().filter(|window| !window.over(now) && holds_feeds(window)).collect();
+    for window in &wanted {
+        if mine.iter().any(|silence| silence["comment"] == window.id.as_str()) {
+            continue;
+        }
+        let silence = json!({
+            "matchers": [{"name": "alertname", "value": ALERT_NAME, "isRegex": false, "isEqual": true}],
+            "startsAt": stamp(window.starts_at.max(now)),
+            "endsAt": stamp(window.ends_at),
+            "createdBy": WINDOW_BY,
+            "comment": window.id,
+        });
+        client.post(format!("{url}/api/v2/silences")).json(&silence).send().await?.error_for_status()?;
+    }
+    for silence in mine {
+        if !wanted.iter().any(|window| silence["comment"] == window.id.as_str()) {
+            if let Some(id) = silence["id"].as_str().and_then(silence_id) {
+                client.delete(format!("{url}/api/v2/silence/{id}")).send().await?.error_for_status()?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Posts the recorded state once, unless sending is suppressed.
 async fn send(es: &Es, client: &reqwest::Client, url: &str) -> anyhow::Result<()> {
     let (settings, _) = settings(es).await?;
     let now = Utc::now();
+    // Before anything is posted, so a window's alerts are quiet from the start.
+    // Windows that cannot be read or silenced do not stop the sending.
+    match alert_windows::all(es).await {
+        Ok(windows) => {
+            if let Err(error) = window_silences(client, url, &windows, now).await {
+                tracing::warn!(%error, "maintenance windows could not be applied in Alertmanager");
+            }
+        }
+        Err(error) => tracing::warn!(%error, "maintenance windows could not be read"),
+    }
     if suppression(&settings).is_some() {
         return mute(client, url, now).await;
     }
@@ -448,7 +498,7 @@ async fn service(url: Option<&str>) -> (Value, Vec<Value>) {
         .and_then(|body| serde_json::from_str::<Vec<Value>>(&body).ok())
         .unwrap_or_default()
         .iter()
-        .filter(|silence| silence["status"]["state"] != "expired" && silence["createdBy"] != MUTE_BY)
+        .filter(|silence| silence["status"]["state"] != "expired" && silence["createdBy"] != MUTE_BY && silence["createdBy"] != WINDOW_BY)
         .map(|silence| {
             let feed = silence["matchers"]
                 .as_array()
@@ -491,6 +541,8 @@ pub async fn overview(State(state): State<AppState>, binding: ActorBinding) -> R
         };
         silence["feed_name"] = json!(name);
     }
+    let now = Utc::now();
+    let held = alert_windows::all(&state.es).await.unwrap_or_default().iter().any(|window| window.open_at(now) && holds_feeds(window));
     let alerts: Vec<Value> = records
         .iter()
         .map(|record| {
@@ -499,7 +551,7 @@ pub async fn overview(State(state): State<AppState>, binding: ActorBinding) -> R
             row["label"] = json!(label);
             row["tone"] = json!(tone);
             row["why"] = json!(why);
-            row["suppressed"] = json!(suppression(&settings));
+            row["suppressed"] = json!(suppression(&settings).or(held.then_some("A maintenance window holds it.")));
             row
         })
         .collect();

@@ -33,6 +33,7 @@ use serde::Serialize;
 use std::sync::Arc;
 
 pub mod aggregates;
+pub mod alert_windows;
 pub mod alertmanager;
 pub mod alert_detail;
 pub mod alert_findings;
@@ -1205,6 +1206,10 @@ pub fn api_router() -> ContractRouter {
         .routes(utoipa_axum::routes!(alertmanager::put_recipient))
         .routes(utoipa_axum::routes!(alertmanager::add_silence))
         .routes(utoipa_axum::routes!(alertmanager::end_silence))
+        // APIARY#4707: maintenance windows for alert sending.
+        .routes(utoipa_axum::routes!(alert_windows::list))
+        .routes(utoipa_axum::routes!(alert_windows::create, alert_windows::cancel))
+        .routes(utoipa_axum::routes!(alert_windows::preview))
         .routes(utoipa_axum::routes!(event_page::get))
         // #2047: materialized cross-sensor correlations — the event page's
         // same-flow summary and the re-used-wordlist edges.
