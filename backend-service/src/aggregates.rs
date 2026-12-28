@@ -521,7 +521,7 @@ mod tests {
         assert_eq!(listing, sources_body_for(25, None));
         assert_eq!(listing["query"]["bool"]["filter"].as_array().unwrap().len(), 1);
         assert!(listing["aggs"]["ips"]["aggs"].get("org").is_none());
-        assert!(!listing.to_string().contains("\"terms\":{\"source.ip\":["));
+        assert!(!listing["query"].to_string().contains("source.ip"), "no address is asked for by name");
     }
 
     #[test]
