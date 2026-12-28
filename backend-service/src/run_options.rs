@@ -9,6 +9,9 @@
 //!
 //! Privacy and retention are run-level (`RunPrivacy`), not per analyzer.
 
+use std::sync::LazyLock;
+
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -61,6 +64,13 @@ const MIN_SECONDS: u32 = 30;
 pub struct RunOptions {
     pub duration_seconds: u32,
     pub start_location: String,
+    /// APIARY#4673: a folder below the start location, "" for none. Left out
+    /// when empty, so a run or preset without it is stored as before.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub start_subfolder: String,
+    /// APIARY#4673: the folder the sample is started in, "" for the one it lies in.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub working_directory: String,
     pub change_extension: bool,
     pub hide_source: bool,
     pub command_line: String,
@@ -203,6 +213,10 @@ pub struct RouteSpec {
     pub duration_min_seconds: u32,
     pub capabilities: Vec<Capability>,
     pub start_locations: Vec<Choice>,
+    /// APIARY#4673: the start locations a subfolder can go below, and the
+    /// working directories ("" is the folder the sample lies in).
+    pub subfolder_locations: Vec<&'static str>,
+    pub working_directories: Vec<Choice>,
     pub interactivity: Vec<Choice>,
     pub locales: Vec<Choice>,
     pub command_line_pe_only: bool,
@@ -274,6 +288,8 @@ pub fn linux_guest_refusal(image: &str, options: &RunOptions, url_run: bool) -> 
                 Some("URL runs are not wired on the Android guest yet; submit an APK".into())
             } else if options.live_video {
                 Some("live video is not wired on the Android guest yet (the emulator runs headless)".into())
+            } else if !options.start_subfolder.is_empty() || !options.working_directory.is_empty() {
+                Some("the Android guest runs the app itself: it takes no subfolder or working directory".into())
             } else if options.elevate {
                 Some("the Android guest installs the APK as an ordinary app; elevate does not apply".into())
             } else if options.interactivity == "live" {
@@ -367,6 +383,64 @@ fn default_set() -> Vec<Choice> {
 const LINUX_IMAGE_LABEL: &str = "Ubuntu LTS desktop (XFCE, LibreOffice, Firefox, Chrome)";
 const NO_BROWSER_CAPE: &str = "CAPE's URL tasks are not wired to the run dialog; URL runs use the Windows sandbox or the Browser-only check.";
 const URL_ONLY: &str = "The Browser-only check opens a link only; use Deep analysis for this option.";
+const NO_LAYOUT_CAPE: &str = "CAPE places and starts the sample itself; it takes no folder of ours.";
+/// APIARY#4673: the guest user's own folders, by start location id.
+const LINUX_USER_FOLDERS: &[&str] = &["home", "desktop", "downloads", "appdata", "temp"];
+const WINDOWS_USER_FOLDERS: &[&str] = &["user_home", "desktop", "downloads", "appdata", "temp"];
+pub const SUBFOLDER_MAX_PARTS: usize = 4;
+pub const SUBFOLDER_MAX_LENGTH: usize = 100;
+
+fn working_directory_choices(folders: &[&'static str]) -> Vec<Choice> {
+    let label = |id: &str| match id {
+        "home" | "user_home" => "User home",
+        "desktop" => "Desktop",
+        "downloads" => "Downloads",
+        "appdata" => "AppData",
+        _ => "Temp",
+    };
+    std::iter::once(choice("", "Where the sample lies", true, ""))
+        .chain(folders.iter().map(|id| choice(id, label(id), true, "")))
+        .collect()
+}
+
+/// The subfolder with "/" between its parts, or why it is refused. Nothing is
+/// cleaned up: the value is a folder name as typed or it is not taken. The
+/// sandbox host checks the same (run_layout.py, run_layout_vectors.json).
+pub fn subfolder(text: &str) -> Result<String, String> {
+    if text.chars().count() > SUBFOLDER_MAX_LENGTH {
+        return Err(format!("the subfolder is longer than {SUBFOLDER_MAX_LENGTH} characters"));
+    }
+    // The host's rule (run_layout.py): letters, combining marks and numbers.
+    static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[\p{L}\p{M}\p{N} \-_.()]+$").expect("a valid pattern"));
+    let parts: Vec<&str> = text.split(['/', '\\']).collect();
+    if parts.len() > SUBFOLDER_MAX_PARTS {
+        return Err(format!("the subfolder has more than {SUBFOLDER_MAX_PARTS} parts"));
+    }
+    for part in &parts {
+        if part.is_empty() {
+            return Err("the subfolder is relative: no empty part, no leading or trailing separator".into());
+        }
+        if matches!(*part, "." | "..") {
+            return Err("the subfolder may not contain . or ..".into());
+        }
+        if !NAME.is_match(part) {
+            return Err("a folder name holds letters, digits, spaces and - _ . ( ) only".into());
+        }
+        if part.starts_with([' ', '-']) || part.ends_with([' ', '.']) {
+            return Err("a folder name may not start with a space or - or end with a space or a dot".into());
+        }
+        if is_device_name(part.split('.').next().unwrap_or_default().trim_end()) {
+            return Err(format!("{part} is a device name"));
+        }
+    }
+    Ok(parts.join("/"))
+}
+
+fn is_device_name(stem: &str) -> bool {
+    let stem = stem.to_uppercase();
+    let numbered = |device: &str| stem.strip_prefix(device).is_some_and(|rest| rest.chars().count() == 1 && "0123456789¹²³".contains(rest));
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") || numbered("COM") || numbered("LPT")
+}
 
 /// The spec for a route, or `None` when the route takes no run options (the
 /// deterministic, Ghidra and Rev·Deck analyzers never detonate).
@@ -381,6 +455,8 @@ pub fn route_spec(route: &str) -> Option<RouteSpec> {
             capabilities: vec![
                 cap("duration", true, ""),
                 cap("start_location", true, ""),
+                cap("start_subfolder", true, ""),
+                cap("working_directory", true, ""),
                 cap("change_extension", true, ""),
                 cap("hide_source", true, ""),
                 cap("command_line", true, ""),
@@ -403,6 +479,8 @@ pub fn route_spec(route: &str) -> Option<RouteSpec> {
                 choice("system", "Windows dir equivalent (/usr/local/bin, needs elevate)", true, ""),
                 choice("root", "Root drive (/)", true, ""),
             ],
+            subfolder_locations: LINUX_USER_FOLDERS.to_vec(),
+            working_directories: working_directory_choices(LINUX_USER_FOLDERS),
             interactivity: vec![
                 // #4182: on the desktop image a document or URL run gets the simulated
                 // user by default (someone has to enable the macros, open the download);
@@ -433,6 +511,8 @@ pub fn route_spec(route: &str) -> Option<RouteSpec> {
             capabilities: vec![
                 cap("duration", true, ""),
                 cap("start_location", true, ""),
+                cap("start_subfolder", false, NO_LAYOUT_CAPE),
+                cap("working_directory", false, NO_LAYOUT_CAPE),
                 cap("change_extension", true, ""),
                 cap("hide_source", true, ""),
                 cap("command_line", true, ""),
@@ -456,6 +536,8 @@ pub fn route_spec(route: &str) -> Option<RouteSpec> {
                 choice("windows", "Windows dir", false, "CAPE's exe package only supports AppData (option appdata)."),
                 choice("root", "Root drive", false, "CAPE's exe package only supports AppData (option appdata)."),
             ],
+            subfolder_locations: Vec::new(),
+            working_directories: Vec::new(),
             interactivity: vec![
                 choice("automated", "Automated interaction (CAPE human module)", true, ""),
                 choice("off", "No interaction (nohuman)", true, ""),
@@ -479,6 +561,8 @@ pub fn route_spec(route: &str) -> Option<RouteSpec> {
             capabilities: vec![
                 cap("duration", true, ""),
                 cap("start_location", true, ""),
+                cap("start_subfolder", true, ""),
+                cap("working_directory", true, ""),
                 cap("change_extension", true, ""),
                 cap("hide_source", true, ""),
                 cap("command_line", true, ""),
@@ -501,6 +585,8 @@ pub fn route_spec(route: &str) -> Option<RouteSpec> {
                 choice("windows", "Windows dir (C:\\Windows, needs elevate)", true, ""),
                 choice("root", "Root drive (C:\\, needs elevate)", true, ""),
             ],
+            subfolder_locations: WINDOWS_USER_FOLDERS.to_vec(),
+            working_directories: working_directory_choices(WINDOWS_USER_FOLDERS),
             interactivity: vec![
                 choice("automated", "Automated interaction (mouse, keyboard, dialog clicks)", true, ""),
                 choice("off", "No interaction", true, ""),
@@ -525,6 +611,8 @@ pub fn route_spec(route: &str) -> Option<RouteSpec> {
             capabilities: vec![
                 cap("duration", true, ""),
                 cap("start_location", false, URL_ONLY),
+                cap("start_subfolder", false, URL_ONLY),
+                cap("working_directory", false, URL_ONLY),
                 cap("change_extension", false, URL_ONLY),
                 cap("hide_source", false, URL_ONLY),
                 cap("command_line", false, URL_ONLY),
@@ -539,6 +627,8 @@ pub fn route_spec(route: &str) -> Option<RouteSpec> {
                 cap("live_video", true, ""),
             ],
             start_locations: vec![choice("downloads", "Downloads (where the browser saves files)", true, "")],
+            subfolder_locations: Vec::new(),
+            working_directories: Vec::new(),
             interactivity: vec![
                 choice("off", "No interaction (the page is loaded and watched)", true, ""),
                 choice("live", LIVE_CONTROL_LABEL, true, ""),
@@ -565,10 +655,12 @@ pub fn route_spec(route: &str) -> Option<RouteSpec> {
                 "auto_confirm_uac", "elevate", "software_set", "locale", "interactivity", "live_video",
             ]
             .into_iter()
-            .chain(["url_target", "tools_upload"])
+            .chain(["url_target", "tools_upload", "start_subfolder", "working_directory"])
             .map(|option| cap(option, false, "This route is not wired to run options yet (phase 1 covers the Linux sandbox and CAPE)."))
             .collect(),
             start_locations: vec![choice("default", "Route default", false, "Not wired yet.")],
+            subfolder_locations: Vec::new(),
+            working_directories: Vec::new(),
             interactivity: vec![choice("default", "Route default", false, "Not wired yet.")],
             locales: vec![choice("default", "Route default", false, "Not wired yet.")],
             command_line_pe_only: false,
@@ -646,6 +738,91 @@ pub fn guest_image_status(
     }
 }
 
+/// APIARY#4673: whether the installed sandbox scripts know a subfolder and a
+/// working directory. An older install would drop both without a word, so no
+/// report is a refusal.
+pub fn run_layout_status(
+    route: &str,
+    report: Option<&crate::analyzer_readiness::ReadinessReport>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(), String> {
+    let Some(report) = report else {
+        return Err("readiness probe has not reported on this host".into());
+    };
+    if !crate::analyzer_readiness::is_fresh(report, now) {
+        return Err("readiness probe is stale".into());
+    }
+    match report.run_layout.get(host_route(route)) {
+        None => Err("the host does not report that its sandbox scripts take these".into()),
+        Some(probe) if probe.ready => Ok(()),
+        Some(probe) if probe.reason.trim().is_empty() => Err("not ready".into()),
+        Some(probe) => Err(probe.reason.clone()),
+    }
+}
+
+/// Refuses a run with a subfolder or working directory the host cannot honour.
+/// Called at run creation, after `normalize`, with the live probe report.
+pub fn check_run_layout_live(
+    route: &str,
+    options: &RunOptions,
+    report: Option<&crate::analyzer_readiness::ReadinessReport>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(), String> {
+    if options.start_subfolder.is_empty() && options.working_directory.is_empty() {
+        return Ok(());
+    }
+    run_layout_status(route, report, now).map_err(|reason| format!("a subfolder or working directory is not available on {route}: {reason}"))
+}
+
+/// APIARY#4673: the folder a file run would put the sample in and the one it
+/// would start it in, checked like the run itself.
+pub fn placement(
+    route: &str,
+    guest_image: &str,
+    start_location: &str,
+    start_subfolder: &str,
+    working_directory: &str,
+) -> Result<(String, String), String> {
+    if !matches!(route, LINUX_ROUTE | WINDOWS_ROUTE) {
+        return Err(format!("{route} takes no subfolder or working directory"));
+    }
+    let raw = RunOptions {
+        guest_image: guest_image.into(),
+        start_location: start_location.into(),
+        start_subfolder: start_subfolder.into(),
+        working_directory: working_directory.into(),
+        // The preview also covers the locations that need it; the Android
+        // guest has no such choice.
+        elevate: guest_image != "android14",
+        ..Default::default()
+    };
+    let options = normalize(route, true, raw)?;
+    let windows = route == WINDOWS_ROUTE;
+    let folder = |id: &str| match (windows, id) {
+        (false, "home") => "~",
+        (false, "desktop") => "~/Desktop",
+        (false, "downloads") => "~/Downloads",
+        (false, "appdata") => "~/.config",
+        (false, "temp") => "/tmp",
+        (false, "system") => "/usr/local/bin",
+        (false, _) => "/",
+        (true, "user_home") => "%USERPROFILE%",
+        (true, "desktop") => "%USERPROFILE%\\Desktop",
+        (true, "downloads") => "%USERPROFILE%\\Downloads",
+        (true, "appdata") => "%APPDATA%",
+        (true, "temp") => "%TEMP%",
+        (true, "windows") => "%WINDIR%",
+        (true, _) => "%SystemDrive%\\",
+    };
+    let mut sample = folder(&options.start_location).to_string();
+    if !options.start_subfolder.is_empty() {
+        let separator = if windows { "\\" } else { "/" };
+        sample = format!("{sample}{separator}{}", options.start_subfolder.replace('/', separator));
+    }
+    let working = if options.working_directory.is_empty() { sample.clone() } else { folder(&options.working_directory).to_string() };
+    Ok((sample, working))
+}
+
 /// `spec_json` with each network mode's and guest image's live status filled in.
 pub fn spec_json_live(
     route: &str,
@@ -671,6 +848,14 @@ pub fn spec_json_live(
         if let Err(reason) = guest_image_status(route, entry.id, report, now) {
             entry.supported = false;
             entry.reason = reason;
+        }
+    }
+    if let Err(reason) = run_layout_status(route, report, now) {
+        for entry in &mut spec.capabilities {
+            if entry.supported && matches!(entry.option, "start_subfolder" | "working_directory") {
+                entry.supported = false;
+                entry.reason = reason.clone();
+            }
         }
     }
     apply_inventory(&mut spec, report, now);
@@ -947,6 +1132,7 @@ pub fn normalize_target(route: &str, pe_executable: bool, url_run: bool, raw: Ru
     }
     options.command_line = options.command_line.trim().to_string();
     options.start_location = options.start_location.trim().to_string();
+    options.working_directory = options.working_directory.trim().to_string();
     options.interactivity = options.interactivity.trim().to_string();
     options.locale = options.locale.trim().to_string();
     options.software_set = options.software_set.trim().to_string();
@@ -1003,6 +1189,24 @@ pub fn normalize_target(route: &str, pe_executable: bool, url_run: bool, raw: Ru
             Some(c) if c.supported => {}
             Some(c) => return Err(format!("start location {} is not available on {route}: {}", c.label, c.reason)),
             None => return Err(format!("unknown start location {}", options.start_location)),
+        }
+    }
+    // APIARY#4673: a subfolder and a working directory, file runs only.
+    if !options.start_subfolder.is_empty() {
+        if url_run || !supported("start_subfolder") {
+            return Err(refuse("start_subfolder", "not available"));
+        }
+        options.start_subfolder = subfolder(&options.start_subfolder)?;
+        if !spec.subfolder_locations.contains(&options.start_location.as_str()) {
+            return Err(format!("a subfolder goes below the user's own folders, not below {}", options.start_location));
+        }
+    }
+    if !options.working_directory.is_empty() {
+        if url_run || !supported("working_directory") {
+            return Err(refuse("working_directory", "not available"));
+        }
+        if !spec.working_directories.iter().any(|c| c.id == options.working_directory) {
+            return Err(format!("unknown working directory {}", options.working_directory));
         }
     }
     // CAPE's exe package reads the appdata option; its DLL package does not, so
@@ -1214,6 +1418,9 @@ pub fn marker_body(route: &str, hash: &str, options: &RunOptions, run: &MarkerRu
         "sha256": hash,
         "options": options,
         "run_id": run.run_id,
+        // APIARY#4697: which attempt of the run this request is; the host
+        // repeats it in the result and the clean-up receipt.
+        "attempt": run.attempt,
         "recording_expires_at": run.recording_expires_at,
         "target": target,
         // #4223: operator tools placed into the guest before the run starts.
@@ -1237,11 +1444,13 @@ pub struct MarkerRun {
     /// Whose run it is, for the account's share of a queue. Not written to
     /// the marker.
     pub owner: String,
+    /// 1 for the first request of an analyzer in the run, one more per retry.
+    pub attempt: i64,
 }
 
 impl MarkerRun {
     pub fn new(run_id: &str, run_expires_at: &str, now: chrono::DateTime<chrono::Utc>) -> Self {
-        Self { run_id: run_id.to_string(), recording_expires_at: recording_expires_at(now, run_expires_at), url: None, tools: Vec::new(), owner: String::new() }
+        Self { run_id: run_id.to_string(), recording_expires_at: recording_expires_at(now, run_expires_at), url: None, tools: Vec::new(), owner: String::new(), attempt: 1 }
     }
 }
 
@@ -1406,6 +1615,7 @@ mod tests {
             network_modes: by_route,
             guest_images: Default::default(),
             image_inventory: Default::default(),
+            run_layout: Default::default(),
         }
     }
 
@@ -1469,7 +1679,7 @@ mod tests {
         let supported: Vec<&str> = spec.capabilities.iter().filter(|c| c.supported).map(|c| c.option).collect();
         assert_eq!(
             supported,
-            ["duration", "start_location", "change_extension", "hide_source", "command_line", "browser", "url_target", "tools_upload", "auto_confirm_uac", "elevate", "interactivity", "live_video"]
+            ["duration", "start_location", "start_subfolder", "working_directory", "change_extension", "hide_source", "command_line", "browser", "url_target", "tools_upload", "auto_confirm_uac", "elevate", "interactivity", "live_video"]
         );
         for refused in ["software_set", "locale"] {
             let c = capability(&spec, refused).unwrap();
@@ -1865,6 +2075,82 @@ mod tests {
         assert_eq!(body["target"]["mode"], "download");
         assert_eq!(body["tools"][0]["name"], "procmon.exe");
         let file: Value = serde_json::from_str(&marker_body(LINUX_ROUTE, "abc", &RunOptions::default(), &MarkerRun::default())).unwrap();
+        let first: Value = serde_json::from_str(&marker_body(LINUX_ROUTE, "abc", &RunOptions::default(), &MarkerRun::new("run_a", "", chrono::Utc::now()))).unwrap();
+        assert_eq!(first["attempt"], 1);
         assert_eq!(file["target"]["kind"], "file");
+    }
+
+    /// The examples the sandbox host checks too (run_layout_vectors.json).
+    #[test]
+    fn a_subfolder_is_taken_as_typed_or_refused() {
+        let vectors: serde_json::Value = serde_json::from_str(include_str!("run_layout_vectors.json")).unwrap();
+        for text in vectors["accept"].as_array().unwrap() {
+            let text = text.as_str().unwrap();
+            assert_eq!(subfolder(text).as_deref(), Ok(text.replace('\\', "/").as_str()), "{text:?}");
+        }
+        for text in vectors["refuse"].as_array().unwrap() {
+            assert!(subfolder(text.as_str().unwrap()).is_err(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_subfolder_and_working_directory_apply_to_the_users_folders_on_two_routes() {
+        let layout = |folder: &str, work: &str| RunOptions { start_subfolder: folder.into(), working_directory: work.into(), ..Default::default() };
+        let out = normalize(WINDOWS_ROUTE, false, RunOptions { start_location: "appdata".into(), ..layout("Vendor\\App 1", "temp") }).unwrap();
+        assert_eq!((out.start_subfolder.as_str(), out.working_directory.as_str()), ("Vendor/App 1", "temp"));
+        assert!(normalize(LINUX_ROUTE, false, layout("app", "desktop")).is_ok());
+        assert!(normalize(LINUX_ROUTE, false, layout("../x", "")).is_err());
+        assert!(normalize(LINUX_ROUTE, false, layout(" app", "")).is_err(), "nothing is trimmed away");
+        assert!(normalize(LINUX_ROUTE, false, layout("", "/etc")).is_err());
+        assert!(normalize(LINUX_ROUTE, false, layout("", "system")).is_err());
+        assert!(normalize(LINUX_ROUTE, false, RunOptions { start_location: "system".into(), elevate: true, ..layout("app", "") }).is_err());
+        assert!(normalize(CAPE_ROUTE, true, layout("app", "")).is_err());
+        assert!(normalize(CAPE_ROUTE, true, layout("", "temp")).is_err());
+        assert!(normalize(BROWSER_ROUTE, false, layout("app", "")).is_err());
+        assert!(normalize_target(WINDOWS_ROUTE, false, true, layout("app", "")).is_err());
+        assert!(normalize_target(LINUX_ROUTE, false, true, layout("", "temp")).is_err());
+        assert!(normalize(LINUX_ROUTE, false, RunOptions { guest_image: "android14".into(), ..layout("app", "") }).is_err());
+    }
+
+    /// A run without them is written as before; with them it is another run.
+    #[test]
+    fn the_layout_is_part_of_a_run_only_when_asked_for() {
+        let plain = normalize(LINUX_ROUTE, false, RunOptions::default()).unwrap();
+        let text = serde_json::to_string(&plain).unwrap();
+        assert!(!text.contains("start_subfolder") && !text.contains("working_directory"), "{text}");
+        let elsewhere = RunOptions { working_directory: "temp".into(), ..plain.clone() };
+        let selection = |run: &RunOptions| vec![crate::workbench_domain::WorkbenchSelection { analyzer_id: LINUX_ROUTE.into(), run: run.clone(), options: Default::default() }];
+        let key = |run: &RunOptions| crate::workbench_domain::idempotency_key("h", "r", 1, "o", &selection(run), &Default::default());
+        assert_ne!(key(&plain), key(&elsewhere));
+        let kept: RunOptions = serde_json::from_str(&serde_json::to_string(&elsewhere).unwrap()).unwrap();
+        assert_eq!(kept, elsewhere);
+    }
+
+    #[test]
+    fn the_layout_needs_a_host_that_says_its_scripts_take_it() {
+        let options = RunOptions { start_subfolder: "app".into(), ..Default::default() };
+        let mut report = report_with_images(&[("win11", true, "")]);
+        assert!(check_run_layout_live(LINUX_ROUTE, &RunOptions::default(), None, at(30)).is_ok());
+        assert!(check_run_layout_live(WINDOWS_ROUTE, &options, None, at(30)).is_err());
+        assert!(check_run_layout_live(WINDOWS_ROUTE, &options, Some(&report), at(30)).unwrap_err().contains("does not report"));
+        let offered = |report: &crate::analyzer_readiness::ReadinessReport| {
+            spec_json_live(WINDOWS_ROUTE, Some(report), at(30))["capabilities"].as_array().unwrap().iter().filter(|c| c["option"] == "start_subfolder" || c["option"] == "working_directory").all(|c| c["supported"] == true)
+        };
+        assert!(!offered(&report));
+        report.run_layout.insert(WINDOWS_ROUTE.to_string(), crate::analyzer_readiness::RouteProbe { ready: true, reason: String::new() });
+        assert!(check_run_layout_live(WINDOWS_ROUTE, &options, Some(&report), at(30)).is_ok());
+        assert!(offered(&report));
+    }
+
+    #[test]
+    fn the_placement_preview_uses_the_guests_notation() {
+        let pair = |a: &str, b: &str| Ok((a.to_string(), b.to_string()));
+        assert_eq!(placement(WINDOWS_ROUTE, "", "appdata", "Vendor/App", "temp"), pair("%APPDATA%\\Vendor\\App", "%TEMP%"));
+        assert_eq!(placement(LINUX_ROUTE, "debian-arm64", "", "app\\bin", ""), pair("~/app/bin", "~/app/bin"));
+        assert!(placement(LINUX_ROUTE, "", "home", "..", "").is_err());
+        assert!(placement(CAPE_ROUTE, "", "appdata", "", "").is_err());
+        let android = placement(LINUX_ROUTE, "android14", "", "app", "").unwrap_err();
+        assert!(!android.contains("elevate"), "{android}");
+        assert!(placement(LINUX_ROUTE, "no-such-guest", "", "app", "").is_err());
     }
 }

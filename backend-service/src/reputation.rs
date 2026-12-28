@@ -38,11 +38,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
-use axum::{extract::{Query, State}, http::StatusCode, Json};
+use axum::{extract::{Query, State}, http::StatusCode, Extension, Json};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::relevance::{self, Dates};
+use crate::trust::VerifiedActor;
 use crate::AppState;
 
 pub const REPUTATION_INDEX: &str = "apiary-knowledge-reputation-v1";
@@ -85,6 +87,12 @@ pub struct RepSource {
     pub ports: Vec<u64>,
     pub cves: Vec<String>,
     pub details: Value,
+    /// References of the source's other rows about the same indicator.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub other_references: Vec<String>,
+    /// For the relevance assessment only (APIARY#4706).
+    #[serde(skip)]
+    pub dates: Dates,
 }
 
 #[derive(Serialize, Debug, Clone, PartialEq)]
@@ -114,9 +122,16 @@ pub enum Kind {
     Ip,
     Sha256,
     Domain,
+    /// A captured URL, matched exactly: only the downloaded lists know URLs.
+    Url,
+    /// A network, by its AS number: only the downloaded lists know networks.
+    Asn,
 }
 
-fn rank(verdict: &str) -> u8 {
+/// The longest URL asked about; a longer one is no list entry.
+const URL_MAX: usize = 2048;
+
+pub(crate) fn rank(verdict: &str) -> u8 {
     match verdict {
         "malicious" => 3,
         "suspicious" => 2,
@@ -169,17 +184,27 @@ pub fn bodies(kind: Kind, values: &[String]) -> (Value, Value) {
         Kind::Ip => "network",
         Kind::Sha256 => "sha256",
         Kind::Domain => "domain",
+        Kind::Url | Kind::Asn => "value",
     };
+    let mut query = json!({"terms": {field: values}});
+    if let Some(row_type) = match kind {
+        Kind::Url => Some("url"),
+        Kind::Asn => Some("asn"),
+        _ => None,
+    } {
+        // `value` also holds the addresses and names of other rows.
+        query = json!({"bool": {"filter": [{"term": {"type": row_type}}, query]}});
+    }
     let ioc = json!({
         "size": HIT_CAP,
-        "query": {"terms": {field: values}},
+        "query": query,
         "_source": ["source", "type", "value", "network", "verdict", "threat", "malware", "tags", "confidence", "reference", "ioc_version", "first_seen", "last_seen",
-                    "pulse_id", "pulse_name", "pulse_url", "pulse_author"],
+                    "pulse_id", "pulse_name", "pulse_url", "pulse_author", "maintained", "sha256", "domain", "ended_at"],
     });
     (rep, ioc)
 }
 
-fn hits(result: &Value) -> Vec<Value> {
+pub(crate) fn hits(result: &Value) -> Vec<Value> {
     result["hits"]["hits"].as_array().cloned().unwrap_or_default().into_iter().map(|h| h["_source"].clone()).collect()
 }
 
@@ -207,6 +232,7 @@ fn feed_entry(doc: &Value) -> RepSource {
         malware: strings(&doc["malware"]),
         tags: strings(&doc["tags"]),
         pulses,
+        dates: relevance::feed_dates(doc),
         ..RepSource::default()
     }
 }
@@ -243,14 +269,28 @@ fn lookup_entry(doc: &Value) -> RepSource {
         ports: doc["ports"].as_array().map(|p| p.iter().filter_map(Value::as_u64).collect()).unwrap_or_default(),
         cves: strings(&doc["cves"]),
         details: doc["details"].clone(),
+        other_references: vec![],
+        dates: relevance::lookup_dates(doc),
     }
 }
 
 /// Folds a second row of the same source into the first (a MISP feed lists an
-/// indicator once per event: the events become the entry's pulses).
-fn merge(into: &mut RepSource, other: RepSource) {
-    if rank(&other.verdict) > rank(&into.verdict) {
-        into.verdict = other.verdict;
+/// indicator once per event: the events become the entry's pulses). The entry
+/// is the row with the worse verdict, then the higher score, then the later
+/// version and reference, whichever came first: its verdict, score, summary,
+/// version and reference belong together (#131).
+fn merge(into: &mut RepSource, mut other: RepSource) {
+    let weight = |row: &RepSource| (rank(&row.verdict), row.score.unwrap_or(-1.0));
+    let words = |row: &RepSource| (row.version.clone(), row.reference.clone(), row.summary.clone());
+    let (mine, theirs) = (weight(into), weight(&other));
+    if theirs.partial_cmp(&mine).unwrap_or(std::cmp::Ordering::Equal).then_with(|| words(&other).cmp(&words(into))).is_gt() {
+        std::mem::swap(into, &mut other);
+    }
+    // A row that does not warn says nothing about when a warning was last true.
+    if (rank(&other.verdict) >= 2) == (rank(&into.verdict) >= 2) {
+        into.dates.seen = into.dates.seen.max(other.dates.seen);
+        into.dates.published = into.dates.published.max(other.dates.published);
+        into.dates.maintained |= other.dates.maintained;
     }
     for pulse in other.pulses {
         if !into.pulses.iter().any(|p| p.id == pulse.id) {
@@ -267,9 +307,16 @@ fn merge(into: &mut RepSource, other: RepSource) {
             into.tags.push(t);
         }
     }
-    if into.reference.is_empty() {
-        into.reference = other.reference;
+    for reference in std::iter::once(other.reference).chain(other.other_references) {
+        if !reference.is_empty() && reference != into.reference && !into.other_references.contains(&reference) {
+            into.other_references.push(reference);
+        }
     }
+    // The order of the rows is the store's, not part of the answer.
+    into.pulses.sort_by(|a, b| a.id.cmp(&b.id));
+    into.malware.sort();
+    into.tags.sort();
+    into.other_references.sort();
 }
 
 /// Per indicator: every source's entry and the worst verdict. Indicators with
@@ -309,6 +356,13 @@ pub fn assemble(kind: Kind, values: &[String], rep_rows: &[Value], ioc_rows: &[V
                     add(&key, feed_entry(row));
                 }
             }
+            // A path's case is part of the address.
+            Kind::Url | Kind::Asn => {
+                let key = text(&row["value"]);
+                if values.contains(&key) {
+                    add(&key, feed_entry(row));
+                }
+            }
         }
     }
     per.into_iter()
@@ -335,7 +389,7 @@ pub fn badge(rep: &Rep) -> Option<Badge> {
 /// Reputation of `values` (already validated): two searches, one assembly.
 /// Best effort: an unreadable index answers as "nothing known".
 pub async fn lookup(state: &AppState, kind: Kind, values: &[String]) -> BTreeMap<String, Rep> {
-    read(state, kind, values).await.0
+    read(state, kind, values).await.rows
 }
 
 /// Whether a search answered in full: only then does a missing row mean that there is none.
@@ -343,14 +397,23 @@ fn complete(result: &Value) -> bool {
     result["timed_out"] == false && result["_shards"]["failed"] == 0
 }
 
-/// `lookup`, and whether the lookup rows were read in full.
-async fn read(state: &AppState, kind: Kind, values: &[String]) -> (BTreeMap<String, Rep>, bool) {
+struct Read {
+    rows: BTreeMap<String, Rep>,
+    /// The lookup rows were read in full.
+    answered: bool,
+    /// The lookup rows and the lists were.
+    whole: bool,
+}
+
+/// `lookup`, and what of it was read in full.
+async fn read(state: &AppState, kind: Kind, values: &[String]) -> Read {
     if values.is_empty() {
-        return (BTreeMap::new(), true);
+        return Read { rows: BTreeMap::new(), answered: true, whole: true };
     }
     let (rep_body, ioc_body) = bodies(kind, values);
     let (rep, ioc) = futures::join!(state.es.search_index(&[REPUTATION_INDEX], rep_body), state.es.search_index(&[IOC_INDEX], ioc_body));
     let answered = rep.as_ref().is_ok_and(complete);
+    let whole = answered && ioc.as_ref().is_ok_and(complete);
     let rep_rows = rep.map(|r| hits(&r)).unwrap_or_else(|error| {
         tracing::debug!(%error, "reputation rows unreadable");
         vec![]
@@ -359,7 +422,7 @@ async fn read(state: &AppState, kind: Kind, values: &[String]) -> (BTreeMap<Stri
         tracing::debug!(%error, "indicator catalog unreadable");
         vec![]
     });
-    (assemble(kind, values, &rep_rows, &ioc_rows), answered)
+    Read { rows: assemble(kind, values, &rep_rows, &ioc_rows), answered, whole }
 }
 
 /// The lookup services that handle `kind`, from their freshness rows. A
@@ -369,12 +432,18 @@ pub fn providers(kind: Kind, meta_rows: &[Value]) -> BTreeSet<String> {
         Kind::Ip => "ip",
         Kind::Sha256 => "sha256",
         Kind::Domain => "domain",
+        Kind::Url => "url",
+        Kind::Asn => "asn",
     };
     meta_rows
         .iter()
         .filter(|row| row["status"] != "disabled" && strings(&row["types"]).iter().any(|t| t == name))
         .map(|row| text(&row["source"]))
         .collect()
+}
+
+fn nothing_known() -> Rep {
+    Rep { level: "unknown".into(), flagged: 0, outdated: false, sources: vec![], not_looked_up: vec![] }
 }
 
 /// Names, per value, the services that have no answer for it, and gives a value
@@ -388,7 +457,7 @@ pub fn mark_not_looked_up(kind: Kind, values: &[String], providers: &BTreeSet<St
         if kind == Kind::Ip && !value.parse::<IpAddr>().is_ok_and(|ip| crate::correlator::is_routable(&ip)) {
             continue;
         }
-        let rep = rows.entry(value.clone()).or_insert_with(|| Rep { level: "unknown".into(), flagged: 0, outdated: false, sources: vec![], not_looked_up: vec![] });
+        let rep = rows.entry(value.clone()).or_insert_with(nothing_known);
         rep.not_looked_up = providers.iter().filter(|p| !rep.sources.iter().any(|s| s.kind == "lookup" && s.source == **p)).cloned().collect();
     }
 }
@@ -405,6 +474,14 @@ fn dedupe(values: impl Iterator<Item = String>) -> Vec<String> {
 /// IPv4/IPv6 addresses in canonical spelling, a SHA-256 in lower case, a domain
 /// in lower case; anything else is a 400.
 pub fn parse_list(kind: Kind, raw: &str) -> Result<Vec<String>, String> {
+    // A URL may hold a comma, so it is one value, never a list.
+    if kind == Kind::Url {
+        return match raw.len() {
+            0 => Ok(vec![]),
+            1..=URL_MAX => Ok(vec![raw.to_string()]),
+            _ => Err("url: too long".into()),
+        };
+    }
     let entries: Vec<&str> = raw.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
     if entries.len() > MAX_VALUES {
         return Err(format!("at most {MAX_VALUES} values per kind"));
@@ -412,6 +489,8 @@ pub fn parse_list(kind: Kind, raw: &str) -> Result<Vec<String>, String> {
     let mut out = Vec::with_capacity(entries.len());
     for entry in entries {
         let value = match kind {
+            Kind::Url => return Err("url: not a list".into()),
+            Kind::Asn => entry.parse::<u32>().map(|n| n.to_string()).map_err(|_| "asns: not an AS number".to_string())?,
             Kind::Ip => entry.parse::<IpAddr>().map(|ip| ip.to_string()).map_err(|_| "ips: not an IP address".to_string())?,
             Kind::Sha256 => {
                 let v = entry.to_lowercase();
@@ -432,33 +511,61 @@ pub struct ReputationQuery {
     pub ips: Option<String>,
     pub hashes: Option<String>,
     pub domains: Option<String>,
+    pub url: Option<String>,
+    pub asns: Option<String>,
+    pub tz: Option<String>,
 }
 
-#[utoipa::path(get, path = "/api/v1/reputation", summary = "Reputation of IP addresses, payload SHA-256 hashes and domains: every upstream feed and lookup service that knows them (#4339).",
+#[utoipa::path(get, path = "/api/v1/reputation", summary = "Reputation of IP addresses, payload SHA-256 hashes, domains, captured URLs and networks: every upstream feed and lookup service that knows them (#4339).",
     params(
         ("ips" = inline(Option<String>), Query, description = "Comma-separated IP addresses, at most 100."),
         ("hashes" = inline(Option<String>), Query, description = "Comma-separated SHA-256 hashes, at most 100."),
-        ("domains" = inline(Option<String>), Query, description = "Comma-separated domain names, at most 100.")
+        ("domains" = inline(Option<String>), Query, description = "Comma-separated domain names, at most 100."),
+        ("url" = inline(Option<String>), Query, description = "One captured URL, matched exactly against the downloaded URL lists."),
+        ("asns" = inline(Option<String>), Query, description = "Comma-separated AS numbers (digits only), at most 100."),
+        ("tz" = inline(Option<String>), Query, description = "The browser's time zone, for the times in the texts; a zone set in the preferences wins.")
     ),
     responses(
-        (status = 200, description = "{checked_at, rows: {<indicator>: {level (malicious|suspicious|benign|unknown), flagged, outdated, not_looked_up: [lookup service], sources: [{source, kind (feed|lookup), verdict, score, summary, version, looked_up_at, state (found|no_result|outdated), expires_at, reference, malware, tags, pulses: [{id, name, url}], ports, cves, details}]}}}. An indicator no feed lists and no service was asked about has no sources; it is absent when no lookup service handles it (a private address, or the source list unreadable).", body = inline(serde_json::Value), content_type = "application/json"),
-        (status = 400, description = "A value is not an address, hash or domain, or a list is too long.", body = String),
+        (status = 200, description = "{checked_at, rows: {<indicator>: {level (malicious|suspicious|benign|unknown), flagged, sources: [{source, kind (feed|lookup), verdict, score, summary, version, looked_up_at, reference, malware, tags, pulses: [{id, name, url}], ports, cves, details, other_references?}], relevance: null or {state (active|review_due|expired|unknown), label, reasons: [{code, text}], seen_at, seen_by, next_review_at, next_review, policy, window_days, evidence: [{source, seen_at, published_at, looked_up_at, recheck_at, withdrawn_at, text}]}}}}. The verdicts are the sources' own; relevance says whether a warning still matters now and is null when no source warns or warned (APIARY#4706). An indicator no source knows is absent.", body = inline(serde_json::Value), content_type = "application/json"),
+        (status = 400, description = "A value is not an address, hash, domain or AS number, or a list or the URL is too long.", body = String),
     ), security(("serviceToken" = [])))]
-pub async fn reputation(State(state): State<AppState>, Query(query): Query<ReputationQuery>) -> Result<Json<Value>, (StatusCode, String)> {
-    let meta = state.es.search_index(&[META_INDEX], json!({"size": 100, "_source": ["source", "types", "status"]})).await;
+pub async fn reputation(State(state): State<AppState>, verified: Option<Extension<VerifiedActor>>, Query(query): Query<ReputationQuery>) -> Result<Json<Value>, (StatusCode, String)> {
+    let subject = verified.as_ref().map(|Extension(actor)| actor.subject.as_str());
+    let (meta, config, clock) = futures::join!(
+        state.es.search_index(&[META_INDEX], json!({"size": 100, "_source": ["source", "types", "status"]})),
+        crate::config::load_config(&state),
+        crate::preferences::time_display(&state, subject, query.tz.as_deref())
+    );
+    let config = config.unwrap_or_else(|error| {
+        tracing::warn!(%error, "reputation: dashboard configuration unreadable, using the default review windows");
+        None
+    });
+    let policy = relevance::Policy::from_config(&config.unwrap_or(Value::Null));
+    let now = Utc::now();
     let meta_rows = meta.map(|r| hits(&r)).unwrap_or_else(|error| {
         tracing::debug!(%error, "source freshness rows unreadable");
         vec![]
     });
     let mut rows = serde_json::Map::new();
-    for (kind, raw) in [(Kind::Ip, &query.ips), (Kind::Sha256, &query.hashes), (Kind::Domain, &query.domains)] {
+    for (kind, raw) in [(Kind::Ip, &query.ips), (Kind::Sha256, &query.hashes), (Kind::Domain, &query.domains), (Kind::Url, &query.url), (Kind::Asn, &query.asns)] {
         let values = parse_list(kind, raw.as_deref().unwrap_or("")).map_err(|message| (StatusCode::BAD_REQUEST, message))?;
-        let (mut found, answered) = read(&state, kind, &values).await;
+        if values.is_empty() {
+            continue;
+        }
+        let Read { rows: mut found, answered, whole } = read(&state, kind, &values).await;
+        let beside = relevance::beside(&state, kind, &values, whole).await;
+        // A withdrawn indicator may have no row left.
+        for value in relevance::withdrawn(kind, &values, &beside) {
+            found.entry(value).or_insert_with(nothing_known);
+        }
         if answered {
             mark_not_looked_up(kind, &values, &providers(kind, &meta_rows), &mut found);
         }
         for (value, rep) in found {
-            rows.insert(value, serde_json::to_value(rep).unwrap_or(Value::Null));
+            let relevance = relevance::assess(kind, &value, &rep, &beside, &policy, now, &clock);
+            let mut row = serde_json::to_value(rep).unwrap_or(Value::Null);
+            row["relevance"] = json!(relevance);
+            rows.insert(value, row);
         }
     }
     Ok(Json(json!({"checked_at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true), "rows": rows})))
@@ -528,6 +635,24 @@ mod tests {
     }
 
     #[test]
+    fn two_rows_of_one_source_give_the_same_entry_in_both_orders() {
+        let row = |network: &str, verdict: &str, score: f64, version: &str, seen: &str| {
+            json!({"source": "firehol-level1", "network": network, "verdict": verdict, "confidence": score, "threat": verdict, "ioc_version": version,
+                   "reference": format!("https://list.example/{version}"), "last_seen": seen, "tags": [version]})
+        };
+        let weak = row("5.6.7.0/24", "suspicious", 90.0, "v1", "2026-12-01");
+        let strong = row("5.6.7.8/32", "malicious", 40.0, "v2", "2026-11-01");
+        let entry = |rows: &[Value]| assemble(Kind::Ip, &["5.6.7.8".to_string()], &[], rows).remove("5.6.7.8").unwrap();
+        let (one, two) = (entry(&[weak.clone(), strong.clone()]), entry(&[strong, weak]));
+        assert_eq!(one, two);
+        assert_eq!((one.sources.len(), one.flagged), (1, 1), "one source, counted once");
+        let kept = &one.sources[0];
+        assert_eq!((kept.verdict.as_str(), kept.score, kept.version.as_str(), kept.reference.as_str()), ("malicious", Some(40.0), "v2", "https://list.example/v2"));
+        assert_eq!(kept.summary, "malicious, last seen 2026-11-01");
+        assert_eq!(kept.other_references, vec!["https://list.example/v1"]);
+    }
+
+    #[test]
     fn unknown_only_answers_have_no_badge() {
         let rep = vec![json!({"source": "greynoise", "indicator": "5.6.7.8", "verdict": "unknown", "summary": "not observed"})];
         let out = assemble(Kind::Ip, &["5.6.7.8".to_string()], &rep, &[]);
@@ -553,6 +678,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_captured_download_address_is_looked_up_in_the_url_lists() {
+        let url = "http://192.0.2.9/Bin/x.sh?a=1,2";
+        let docs = vec![
+            (IOC_INDEX, "1", json!({"source": "urlhaus", "type": "url", "value": url, "domain": "192.0.2.9", "verdict": "malicious", "threat": "malware_download", "ioc_version": "v1"})),
+            // Another path on the same server is not this address.
+            (IOC_INDEX, "2", json!({"source": "openphish", "type": "url", "value": "http://192.0.2.9/bin/x.sh?a=1,2", "domain": "192.0.2.9", "verdict": "malicious"})),
+        ];
+        let state = crate::caller_limits_router_tests::state(&crate::test_store::serve(docs).await);
+        let query = axum::extract::Query::try_from_uri(&format!("/api/v1/reputation?url={}", crate::services_control::urlencode(url)).parse().unwrap()).unwrap();
+        let Json(out) = reputation(State(state), None, query).await.unwrap();
+        let row = &out["rows"][url];
+        assert_eq!(row["level"], "malicious", "{out}");
+        let sources: Vec<&str> = row["sources"].as_array().unwrap().iter().map(|s| s["source"].as_str().unwrap()).collect();
+        assert_eq!(sources, vec!["urlhaus"]);
+    }
+
+    #[tokio::test]
+    async fn a_listed_network_is_answered_by_its_number() {
+        let docs = vec![
+            (IOC_INDEX, "1", json!({"source": "spamhaus-asndrop", "type": "asn", "value": "64500", "verdict": "malicious", "threat": "network on Spamhaus ASN-DROP: EXAMPLE"})),
+            // The same text in a row of another kind is not this network.
+            (IOC_INDEX, "2", json!({"source": "other", "type": "domain", "value": "64501", "verdict": "malicious"})),
+        ];
+        let state = crate::caller_limits_router_tests::state(&crate::test_store::serve(docs).await);
+        let query = ReputationQuery { asns: Some("64500,64501".into()), ..Default::default() };
+        let Json(out) = reputation(State(state), None, Query(query)).await.unwrap();
+        assert_eq!(out["rows"]["64500"]["level"], "malicious", "{out}");
+        assert_eq!(out["rows"]["64500"]["sources"][0]["source"], "spamhaus-asndrop");
+        assert!(out["rows"].get("64501").is_none(), "{out}");
+        assert!(parse_list(Kind::Asn, "AS64500").is_err());
+    }
+
+    #[tokio::test]
     async fn no_result_outdated_and_not_looked_up_are_three_states() {
         let answered = |source: &str, found: bool, expires: &str| {
             json!({"source": source, "indicator": "5.6.7.8", "found": found, "verdict": "unknown", "summary": "s", "looked_up_at": "1999-12-30T00:00:00Z", "expires_at": expires})
@@ -567,7 +725,7 @@ mod tests {
         ];
         let state = crate::caller_limits_router_tests::state(&crate::test_store::serve(docs).await);
         let query = ReputationQuery { ips: Some("5.6.7.8,9.9.9.9".into()), ..Default::default() };
-        let Json(out) = reputation(State(state), Query(query)).await.unwrap();
+        let Json(out) = reputation(State(state), None, Query(query)).await.unwrap();
         let row = &out["rows"]["5.6.7.8"];
         let states: Vec<(&str, &str)> = row["sources"].as_array().unwrap().iter().map(|s| (s["source"].as_str().unwrap(), s["state"].as_str().unwrap_or(""))).collect();
         assert_eq!(states, vec![("abuseipdb", "outdated"), ("otx", "no_result")]);

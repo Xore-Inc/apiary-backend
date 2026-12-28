@@ -139,8 +139,8 @@ fn map_answer(map: Option<Map>, time: &TimeDisplay) -> Value {
         json!({
             "eligible_events": c.eligible_events,
             "placed_events": c.placed_events,
-            "country_only_events": c.country_events - c.placed_events,
-            "unknown_events": c.eligible_events - c.country_events,
+            "country_only_events": c.country_events.saturating_sub(c.placed_events),
+            "unknown_events": c.eligible_events.saturating_sub(c.country_events),
             "omitted_events": c.placed_events.saturating_sub(shown_events),
             "places": c.places,
             "omitted_places": c.places.saturating_sub(shown),
@@ -152,8 +152,8 @@ fn map_answer(map: Option<Map>, time: &TimeDisplay) -> Value {
                 "{} of {} events have a known city. {} are known by country only, {} have no known location.",
                 display::count(c.placed_events),
                 display::count(c.eligible_events),
-                display::count(c.country_events - c.placed_events),
-                display::count(c.eligible_events - c.country_events),
+                display::count(c.country_events.saturating_sub(c.placed_events)),
+                display::count(c.eligible_events.saturating_sub(c.country_events)),
             );
             if c.places > shown {
                 text.push_str(&format!(

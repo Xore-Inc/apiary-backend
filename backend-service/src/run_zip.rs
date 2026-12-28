@@ -351,7 +351,7 @@ fn problem(status: StatusCode, message: impl Into<String>) -> Response {
 }
 
 /// The export directory a sandbox job's files are in, by its route.
-fn job_root(job: &str) -> Root {
+pub(crate) fn job_root(job: &str) -> Root {
     if job.starts_with("windows-ghosts-") {
         Root::GhostsSandboxResults
     } else if job.starts_with("windows-") {
@@ -397,22 +397,29 @@ pub async fn export(
     verified: Option<axum::Extension<crate::trust::VerifiedActor>>,
     Path((kind, id, name)): Path<(String, String, String)>,
 ) -> Response {
-    if !crate::run_report_llm::valid_key(&kind, &id) {
-        return problem(StatusCode::NOT_FOUND, "no such run");
+    match read_record(state, headers, verified, &kind, &id).await {
+        Ok(record) => export_response(&kind, &id, &name, &record),
+        Err((status, message)) => problem(status, message),
     }
-    let record = if kind == "cape" {
-        match cape_record(&state, &id).await {
-            Ok(doc) => doc,
-            Err((status, message)) => return problem(status, message),
-        }
+}
+
+/// A run's record for one of its exports, read as the report reads it, so a
+/// run of another owner stays unreadable.
+pub(crate) async fn read_record(
+    state: AppState,
+    headers: HeaderMap,
+    verified: Option<axum::Extension<crate::trust::VerifiedActor>>,
+    kind: &str,
+    id: &str,
+) -> Result<Value, (StatusCode, String)> {
+    if !crate::run_report_llm::valid_key(kind, id) {
+        return Err((StatusCode::NOT_FOUND, "no such run".into()));
+    }
+    if kind == "cape" {
+        cape_record(&state, id).await
     } else {
-        // The report's own read, so a run of another owner stays unreadable.
-        match crate::detail::sandbox_run(State(state), headers, verified, Path(id.clone())).await {
-            Ok(axum::Json(doc)) => doc,
-            Err((status, message)) => return problem(status, message),
-        }
-    };
-    export_response(&kind, &id, &name, &record)
+        crate::detail::sandbox_run(State(state), headers, verified, Path(id.to_owned())).await.map(|axum::Json(doc)| doc)
+    }
 }
 
 /// The named export of a record, as an attachment.

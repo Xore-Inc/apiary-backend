@@ -472,6 +472,11 @@ fn dom_shot(kind: &str) -> bool {
     seq.len() == 3 && seq.chars().all(|c| c.is_ascii_digit()) && (1..=8).contains(&target.len()) && target.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
+/// A kind that names one kept screen picture.
+pub(crate) fn screen_frame(kind: &str) -> bool {
+    shot_index(kind).is_some() || dom_shot(kind)
+}
+
 /// The content type and disposition a served artifact gets, by its file name.
 fn artifact_media(name: &str) -> (&'static str, bool) {
     if name.ends_with(".pcap") {
@@ -596,7 +601,7 @@ pub(crate) async fn run_file(
         ("X-Actor-Username" = inline(String), Header, description = "Operator identity the BFF forwards."),
     ),
     responses(
-        (status = 200, description = "The file.", body = Vec<u8>, content_type = "application/octet-stream"),
+        (status = 200, description = "The file. The recorded feed and the screen frames come with `X-Artifact-Revision`, the SHA-256 a note on them names (APIARY#4666).", body = Vec<u8>, content_type = "application/octet-stream"),
         (status = 206, description = "The requested range of the file.", body = Vec<u8>, content_type = "application/octet-stream"),
         (status = 401, description = "No actor identity.", body = inline(serde_json::Value), content_type = "application/json"),
         (status = 403, description = "A viewer: no raw capture downloads.", body = inline(serde_json::Value), content_type = "application/json"),
@@ -621,6 +626,11 @@ pub async fn artifact(
         .map_err(|err| error(StatusCode::BAD_GATEWAY, err.to_string()))?
         .ok_or_else(|| error(StatusCode::NOT_FOUND, "workbench record not found"))?;
     let (path, name) = run_file(&run, &analyzer_id, &kind).await?;
+    // What a note on this file is bound to (APIARY#4666), of the copy served.
+    let revision = match crate::run_notes::takes_notes(&kind) {
+        true => crate::run_notes::revision_of(path.clone()).await.ok(),
+        false => None,
+    };
     // The caller's Range (the web-page analysis reads one body out of the bodies file).
     let mut inner = axum::http::Request::new(Body::empty());
     if let Some(range) = headers.get(header::RANGE) {
@@ -636,6 +646,9 @@ pub async fn artifact(
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(media));
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    if let Some(value) = revision.and_then(|revision| HeaderValue::from_str(&revision).ok()) {
+        h.insert("x-artifact-revision", value);
+    }
     let disposition = if attachment { "attachment" } else { "inline" };
     if let Ok(value) = HeaderValue::from_str(&format!("{disposition}; filename=\"{name}\"")) {
         h.insert(header::CONTENT_DISPOSITION, value);

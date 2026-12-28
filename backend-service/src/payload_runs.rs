@@ -60,7 +60,7 @@ fn guest_label(options: &RunOptions) -> Option<String> {
 }
 
 /// An analyzer's name in the drop-down: with its guest image when one was chosen.
-fn child_name(child: &WorkbenchChild) -> String {
+pub(crate) fn child_name(child: &WorkbenchChild) -> String {
     match child.run_options.as_ref().and_then(guest_label) {
         Some(guest) => format!("{} ({guest})", child.display_name),
         None => child.display_name.clone(),
@@ -72,7 +72,7 @@ fn state_label(state: &str) -> String {
     if is_terminal_state(state) { state.replace('_', " ") } else { format!("in progress ({})", state.replace('_', " ")) }
 }
 
-fn network_label(options: &RunOptions) -> String {
+pub(crate) fn network_label(options: &RunOptions) -> String {
     let id = if options.network_mode.is_empty() { "isolated" } else { options.network_mode.as_str() };
     let mut text = crate::run_options::NETWORK_MODES
         .iter()
