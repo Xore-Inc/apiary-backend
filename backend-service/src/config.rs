@@ -81,15 +81,15 @@ pub async fn get_config(
         .await
         .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?
         .unwrap_or_else(|| json!({"revision": 0, "payload": {}}));
-    if actor.is_some_and(|Extension(actor)| actor.role == Role::Viewer) {
+    if !actor.is_some_and(|Extension(actor)| actor.role == Role::Admin) {
         without_administration(&mut doc);
     }
     Ok(Json(doc))
 }
 
 /// Keeps the sections every page renders with. All others are the
-/// administration page's, so a section added later is not sent to a viewer
-/// until it is named here.
+/// administration page's and only a verified administrator gets them, so a
+/// section added later is not sent to anyone else until it is named here.
 fn without_administration(doc: &mut Value) {
     if let Some(payload) = doc["payload"].as_object_mut() {
         payload.retain(|section, _| matches!(section.as_str(), "presentation" | "behavior"));

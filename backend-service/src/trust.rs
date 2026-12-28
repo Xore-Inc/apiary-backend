@@ -886,6 +886,12 @@ const ADMIN_READ_ROUTES: &[&str] = &[
     "/api/v1/settings/storage",
     "/api/v1/users",
     "/api/v1/audit",
+    // Where the alerts are delivered to, and the saved run settings.
+    "/api/v1/webhook-delivery",
+    "/api/v1/workbench/automation-profiles",
+    // Failed sign-ins to our own identity provider: account names and the
+    // addresses operators come from.
+    "/api/v1/auth-events/page",
     "/api/v1/services",
     "/api/v1/services/{name}/logs",
     // Who gets the alert mail, and the alert silences (APIARY#4477).
@@ -913,7 +919,7 @@ const ADMIN_READ_ROUTES: &[&str] = &[
 /// administrator may read (#3976): dead letters, problem reports, the
 /// minted canarytokens and the run documents (APIARY#4399: anyone else
 /// reads runs through the run routes, which check whose they are).
-const ADMIN_READ_STORES: &[&str] = &["dead-letters", "problem-reports", "canarytokens", "workbench-runs"];
+const ADMIN_READ_STORES: &[&str] = &["dead-letters", "problem-reports", "canarytokens", "workbench-runs", "auth-events"];
 
 /// Whether a read is admin-only (#3976). `matched` is the route template,
 /// `path` the request path, read only for the store name, which axum hands
