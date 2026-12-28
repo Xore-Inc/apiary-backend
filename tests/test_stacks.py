@@ -19,7 +19,7 @@ SERVICES = [(s, n, svc) for s, doc in STACKS.items() for n, svc in doc["services
 LIVE = [row for row in SERVICES if row[0] != "host-gateway"]
 
 # Their values are Swarm secrets, so a plain setting with that name is a leak.
-SECRET = re.compile(r"(PASSWORD|TOKEN|SECRET|_KEY|SELF_IPS|PREVIOUS|UNAUTH)(_UNTIL)?$")
+SECRET = re.compile(r"(PASSWORD|TOKEN|SECRET|_KEY|SELF_IPS|SELF_DOMAINS|PREVIOUS|UNAUTH)(_UNTIL)?$")
 
 
 @pytest.mark.parametrize(("stack", "name", "svc"), SERVICES)
@@ -56,6 +56,13 @@ def test_elasticsearch_is_reached_over_tls_with_a_secret():
             assert env["ELASTICSEARCH_URL"] == "https://elasticsearch:9200", name
             assert env["ELASTICSEARCH_PASSWORD_FILE"] == "/run/secrets/es_password", name
             assert env["HONEYPOT_SELF_IPS_FILE"] == "/run/secrets/self_ips", name
+
+
+def test_the_api_knows_our_domain_names_from_a_secret():
+    for name in ("api", "mounted"):
+        svc = API["services"][name]
+        assert svc["environment"]["HONEYPOT_SELF_DOMAINS_FILE"] == "/run/secrets/self_domains"
+        assert "self_domains" in [secret["source"] for secret in svc["secrets"]]
 
 
 def test_the_dashboard_finds_the_backend_under_its_names():
