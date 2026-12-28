@@ -373,7 +373,12 @@ fn line_transport(persona: &str, e: &Value) -> Transport {
                 Transport::Tcp
             }
         }
-        _ => Transport::Unknown,
+        _ => e
+            .get("port")
+            .and_then(Value::as_i64)
+            .and_then(|logged| crate::sensor_catalog::dialled(persona, logged))
+            .map(|(proto, _)| Transport::parse(&proto))
+            .unwrap_or_default(),
     }
 }
 
@@ -419,7 +424,8 @@ fn want_port(persona: &str, e: &Value) -> i64 {
             let logged = number("dst_port");
             crate::topology::portbridge_host_port(p, logged).unwrap_or(0)
         }
-        _ => 0,
+        // An add-on that needs no line here: its manifest has the ports.
+        p => crate::sensor_catalog::dialled(p, number("port")).map_or(0, |(_, host)| host),
     }
 }
 
