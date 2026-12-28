@@ -105,9 +105,9 @@ const EXPOSURE: &[SensorExposure] = &[
         stack: "honeypot-cowrie",
         containers: &["hp-cowrie"],
         ingress: &[PORTBRIDGE],
-        // Cowrie listens on 2222/2223 in-container; the home binds are
-        // 19022/19023 so the low ports stay free for the host sshd story.
-        ports: &[tcp(22, 19022), tcp(23, 19023)],
+        // Listeners of their own for the relay, which take the visitor's
+        // address from the PROXY header.
+        ports: &[tcpx(22, 19122), tcpx(23, 19123)],
         hostnames: &[],
     },
     SensorExposure {
@@ -268,6 +268,22 @@ const EXPOSURE: &[SensorExposure] = &[
         hostnames: &[],
     },
     SensorExposure {
+        sensor: "ipp-printer",
+        stack: "sensor-ipp-printer",
+        containers: &["ipp-printer"],
+        ingress: &[PORTBRIDGE],
+        ports: &[tcpx(631, 19631)],
+        hostnames: &[],
+    },
+    SensorExposure {
+        sensor: "coap",
+        stack: "sensor-coap",
+        containers: &["coap"],
+        ingress: &[PORTBRIDGE],
+        ports: &[udp(5683, 19683)],
+        hostnames: &[],
+    },
+    SensorExposure {
         sensor: "citrix-honeypot",
         stack: "honeypot-citrix-honeypot",
         containers: &["hp-citrix-honeypot"],
@@ -407,6 +423,8 @@ const SENSOR_RAW_INDEX: &[(&str, &str)] = &[
     ("dnp3", "honeypot-v2-*"),
     ("dicompot", "honeypot-v2-*"),
     ("dns-honeypot", "honeypot-v2-*"),
+    ("ipp-printer", "honeypot-v2-*"),
+    ("coap", "honeypot-v2-*"),
     ("citrix-honeypot", "honeypot-v2-*"),
     ("cisco-asa-honeypot", "honeypot-v2-*"),
     ("sonicwall-sma-honeypot", "honeypot-v2-*"),
