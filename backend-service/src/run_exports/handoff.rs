@@ -18,6 +18,7 @@
 //! of the two lists is not set, that kind of indicator is left out altogether.
 
 use std::io::Write;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use axum::{
     extract::{Path, Query, State},
@@ -39,7 +40,11 @@ const INTEGRITY: &str = "Each SHA-256 shows that a file is unchanged. It does no
 
 const PLATFORMS: [&str; 4] = ["windows", "linux", "android", "macos"];
 /// Endings of names that only mean something inside one network.
-const INTERNAL: [&str; 7] = [".local", ".lan", ".internal", ".localdomain", ".home.arpa", ".intranet", ".corp"];
+const INTERNAL: [&str; 11] = [
+    ".local", ".lan", ".internal", ".localdomain", ".home.arpa", ".intranet", ".corp", ".home", ".box", ".localnet", ".private",
+];
+/// Names that write an address the other way round. They name nobody's server.
+const REVERSE: [&str; 2] = [".in-addr.arpa", ".ip6.arpa"];
 
 /// ATT&CK's own id form: `T1547` or `T1547.001`.
 fn technique(id: &str) -> bool {
@@ -73,8 +78,12 @@ impl Own {
         let addresses_listed = crate::dashboard::self_addresses()
             .iter()
             .any(|entry| entry.split('/').next().and_then(|address| address.parse().ok()).is_some_and(super::public));
-        // A list that cannot be read is a list that is not set.
-        Own { domains: names(&raw.ok().flatten().unwrap_or_default()), addresses_listed }
+        // A list that cannot be read, or not completely, is a list that is not set.
+        let domains = names(&raw.ok().flatten().unwrap_or_default()).unwrap_or_else(|unusable| {
+            tracing::warn!(unusable, "HONEYPOT_SELF_DOMAINS has entries that are no domain names: no domain name is passed on");
+            Vec::new()
+        });
+        Own { domains, addresses_listed }
     }
 
     fn name(&self, domain: &str) -> bool {
@@ -82,12 +91,55 @@ impl Own {
     }
 }
 
-/// Domain names separated by commas or whitespace.
-fn names(raw: &str) -> Vec<String> {
-    raw.split(|c: char| c == ',' || c.is_whitespace())
-        .map(|name| name.trim_start_matches("*.").trim_matches('.').to_ascii_lowercase())
-        .filter(|name| name.contains('.'))
-        .collect()
+/// Domain names separated by commas or whitespace, or how many entries are none:
+/// one that is misspelled would match nothing and let the name through.
+fn names(raw: &str) -> Result<Vec<String>, usize> {
+    let label = |label: &str| !label.is_empty() && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    let is_name = |name: &String| {
+        let labels: Vec<&str> = name.split('.').collect();
+        labels.len() > 1 && labels.iter().all(|l| label(l)) && labels.last().is_some_and(|l| l.bytes().any(|b| b.is_ascii_alphabetic()))
+    };
+    let (good, bad): (Vec<String>, Vec<String>) = raw
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| entry.trim_start_matches("*.").trim_matches('.').to_ascii_lowercase())
+        .partition(is_name);
+    if bad.is_empty() { Ok(good) } else { Err(bad.len()) }
+}
+
+/// The IPv4 addresses an IPv6 address carries (NAT64, 6to4, Teredo).
+fn carried(address: Ipv6Addr) -> Vec<Ipv4Addr> {
+    let s = address.segments();
+    let pair = |a: u16, b: u16| Ipv4Addr::from((u32::from(a) << 16) | u32::from(b));
+    match s {
+        [0x64, 0xff9b, ..] | [0, 0, 0, 0, 0, 0, _, _] => vec![pair(s[6], s[7])],
+        [0x2002, a, b, ..] => vec![pair(a, b)],
+        [0x2001, 0, a, b, ..] => vec![pair(a, b), pair(!s[6], !s[7])],
+        _ => Vec::new(),
+    }
+}
+
+/// The addresses a name writes out, as providers name their lines: four numbers
+/// in either order, eight hex digits, or an IPv6 address with dashes.
+fn written_in(name: &str) -> Vec<IpAddr> {
+    let mut found = Vec::new();
+    let parts: Vec<&str> = name.split(['.', '-', '_']).collect();
+    for four in parts.windows(4) {
+        let numbers: Vec<u8> = four.iter().filter_map(|part| part.trim_start_matches(|c: char| c.is_ascii_alphabetic()).parse().ok()).collect();
+        if let [a, b, c, d] = numbers[..] {
+            found.extend([Ipv4Addr::new(a, b, c, d), Ipv4Addr::new(d, c, b, a)].map(IpAddr::V4));
+        }
+    }
+    let hex = parts.iter().filter(|part| part.len() == 8).filter_map(|part| u32::from_str_radix(part, 16).ok());
+    found.extend(hex.map(|number| IpAddr::V4(number.into())));
+    found.extend(name.split('.').filter_map(|label| label.replace('-', ":").parse::<Ipv6Addr>().ok()).map(IpAddr::V6));
+    found
+}
+
+/// Whether an address is ours, also as the IPv4 address inside an IPv6 one.
+fn our_address(address: IpAddr) -> bool {
+    let inside = match address { IpAddr::V6(v6) => carried(v6), IpAddr::V4(_) => Vec::new() };
+    std::iter::once(address).chain(inside.into_iter().map(IpAddr::V4)).any(|ip| crate::dashboard::is_self_address(&ip.to_string()))
 }
 
 /// What happens to an indicator: its category, and why it is left out.
@@ -97,10 +149,15 @@ fn indicator(ioc: &Ioc, own: &Own) -> (&'static str, Option<(&'static str, &'sta
     match ioc.kind {
         IocKind::Sha256 | IocKind::Sha1 | IocKind::Md5 => ("indicator-hashes", None),
         IocKind::Ipv4 | IocKind::Ipv6 if !own.addresses_listed => ("indicator-addresses", left("review", "own-addresses-not-configured")),
-        IocKind::Ipv4 | IocKind::Ipv6 if crate::dashboard::is_self_address(&ioc.value) => ("indicator-addresses", left("omitted", "own-address")),
+        IocKind::Ipv4 | IocKind::Ipv6 if ioc.value.parse().map_or(true, our_address) => ("indicator-addresses", left("omitted", "own-address")),
         IocKind::Ipv4 | IocKind::Ipv6 => ("indicator-addresses", None),
         IocKind::Domain if own.domains.is_empty() => ("indicator-domains", left("review", "own-names-not-configured")),
         IocKind::Domain if own.name(&ioc.value) => ("indicator-domains", left("omitted", "own-name")),
+        IocKind::Domain if REVERSE.iter().any(|end| ioc.value.ends_with(end)) => ("indicator-domains", left("omitted", "reverse-name-of-an-address")),
+        IocKind::Domain if written_in(&ioc.value).into_iter().any(our_address) => ("indicator-domains", left("omitted", "own-address")),
+        IocKind::Domain if !own.addresses_listed && !written_in(&ioc.value).is_empty() => {
+            ("indicator-domains", left("review", "own-addresses-not-configured"))
+        }
         IocKind::Domain if INTERNAL.iter().any(|end| ioc.value.ends_with(end)) => ("indicator-domains", left("review", "may-be-an-internal-name")),
         IocKind::Domain => ("indicator-domains", None),
         IocKind::Url => ("indicator-urls", Some(("omitted", "may-carry-credentials"))),
