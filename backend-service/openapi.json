@@ -15091,6 +15091,24 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "One captured URL, matched exactly against the downloaded URL lists.",
+            "in": "query",
+            "name": "url",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Comma-separated AS numbers (digits only), at most 100.",
+            "in": "query",
+            "name": "asns",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -15100,7 +15118,7 @@
                 "schema": {}
               }
             },
-            "description": "{checked_at, rows: {<indicator>: {level (malicious|suspicious|benign|unknown), flagged, outdated, not_looked_up: [lookup service], sources: [{source, kind (feed|lookup), verdict, score, summary, version, looked_up_at, state (found|no_result|outdated), expires_at, reference, malware, tags, pulses: [{id, name, url}], ports, cves, details}]}}}. An indicator no feed lists and no service was asked about has no sources; it is absent when no lookup service handles it (a private address, or the source list unreadable)."
+            "description": "{checked_at, rows: {<indicator>: {level (malicious|suspicious|benign|unknown), flagged, sources: [{source, kind (feed|lookup), verdict, score, summary, version, looked_up_at, reference, malware, tags, pulses: [{id, name, url}], ports, cves, details}]}}}. An indicator no source knows is absent."
           },
           "400": {
             "content": {
@@ -15110,7 +15128,7 @@
                 }
               }
             },
-            "description": "A value is not an address, hash or domain, or a list is too long."
+            "description": "A value is not an address, hash, domain or AS number, or a list or the URL is too long."
           },
           "401": {
             "content": {
@@ -15132,7 +15150,7 @@
             "serviceToken": []
           }
         ],
-        "summary": "Reputation of IP addresses, payload SHA-256 hashes and domains: every upstream feed and lookup service that knows them (#4339).",
+        "summary": "Reputation of IP addresses, payload SHA-256 hashes, domains, captured URLs and networks: every upstream feed and lookup service that knows them (#4339).",
         "tags": [
           "other"
         ]
