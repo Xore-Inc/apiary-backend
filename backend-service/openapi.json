@@ -12011,6 +12011,15 @@
             }
           },
           {
+            "description": "Names this submission (8 to 128 letters, digits, '.', '_', '-'): a retry with the same key and content gets the same receipt (APIARY#4698).",
+            "in": "query",
+            "name": "idempotency_key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "description": "Operator identity the BFF forwards.",
             "in": "header",
             "name": "X-Actor-Username",
@@ -12058,6 +12067,14 @@
             },
             "description": "Not a verified administrator."
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "The idempotency_key was used for other content."
+          },
           "413": {
             "content": {
               "application/json": {
@@ -12080,7 +12097,7 @@
                 "schema": {}
               }
             },
-            "description": "The upload directory is not configured."
+            "description": "The upload directory is not configured, or the upload could not be recorded."
           }
         },
         "security": [
@@ -12093,6 +12110,53 @@
           }
         ],
         "summary": "Upload a new sample or email (.eml/.msg) as an analysis target (#4222). Administrators only; the body is the file, streamed to disk under its SHA-256. An email's attachments become their own payloads and its links URL targets.",
+        "tags": [
+          "stores"
+        ]
+      }
+    },
+    "/api/v1/payloads/upload/reconciliation": {
+      "get": {
+        "operationId": "get_api_v1_payloads_upload_reconciliation",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "The report."
+          },
+          "401": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "The receipts could not be read."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "Where upload receipts and stored files disagree, by count and age (APIARY#4698). Read only; administrators. `available` is false on a service that does not mount the upload directories.",
         "tags": [
           "stores"
         ]
@@ -18818,6 +18882,566 @@
         ]
       }
     },
+    "/api/v1/workbench/archive-selections": {
+      "get": {
+        "operationId": "get_api_v1_workbench_archive_selections",
+        "parameters": [
+          {
+            "description": "Operator identity the BFF forwards.",
+            "in": "header",
+            "name": "X-Actor-Username",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "`{selections}`."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Not an administrator."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Elasticsearch refused or failed."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "The caller's archive selections, newest first (#4675).",
+        "tags": [
+          "reports"
+        ]
+      },
+      "post": {
+        "operationId": "post_api_v1_workbench_archive_selections",
+        "parameters": [
+          {
+            "description": "Operator identity the BFF forwards.",
+            "in": "header",
+            "name": "X-Actor-Username",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {}
+            }
+          },
+          "description": "`{sha256}` of the archive.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "The selection and its listing."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Not a SHA-256."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Not a verified administrator."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "No such stored file."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "The stored file does not match its hash."
+          },
+          "415": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The body is not `application/json`."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Not an archive that can be listed."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Upload rate limit reached."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Elasticsearch refused or failed."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "List a captured ZIP and wait for a choice of its members (#4675). Nothing is queued.",
+        "tags": [
+          "reports"
+        ]
+      }
+    },
+    "/api/v1/workbench/archive-selections/{id}": {
+      "get": {
+        "operationId": "get_api_v1_workbench_archive_selections__id_",
+        "parameters": [
+          {
+            "description": "The selection.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only members whose shown name holds this text.",
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Operator identity the BFF forwards.",
+            "in": "header",
+            "name": "X-Actor-Username",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "The selection and its listing."
+          },
+          "400": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Unreadable query."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Not an administrator."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "No such selection of this account."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Elasticsearch refused or failed."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "One archive selection with its members, read from the stored archive (#4675).",
+        "tags": [
+          "reports"
+        ]
+      }
+    },
+    "/api/v1/workbench/archive-selections/{id}/approve": {
+      "post": {
+        "operationId": "post_api_v1_workbench_archive_selections__id__approve",
+        "parameters": [
+          {
+            "description": "The selection.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Operator identity the BFF forwards.",
+            "in": "header",
+            "name": "X-Actor-Username",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {}
+            }
+          },
+          "description": "`{revision, members: [{member, analyzers: [{analyzer_id, ...}]}], privacy?}`, as a run takes them.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "`{selection, reused, shares}`."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "A choice that cannot be queued."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Not a verified administrator."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "No such selection, or the archive is gone."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "The listing changed, the selection was already decided, or nothing could be started."
+          },
+          "410": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "The selection expired."
+          },
+          "415": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The body is not `application/json`."
+          },
+          "422": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The body or the archive is not readable."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Upload rate limit reached."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "A member could not be stored."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Elasticsearch refused or failed."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "The upload cannot be recorded; nothing was stored."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "Queue runs over the chosen members, once (#4675).",
+        "tags": [
+          "reports"
+        ]
+      }
+    },
+    "/api/v1/workbench/archive-selections/{id}/decline": {
+      "post": {
+        "operationId": "post_api_v1_workbench_archive_selections__id__decline",
+        "parameters": [
+          {
+            "description": "The selection.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Operator identity the BFF forwards.",
+            "in": "header",
+            "name": "X-Actor-Username",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "`{id, state}`."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Not a verified administrator."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "No such selection of this account."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Already started."
+          },
+          "410": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "The selection expired."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Elasticsearch refused or failed."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "Close an archive selection without any run (#4675).",
+        "tags": [
+          "reports"
+        ]
+      }
+    },
     "/api/v1/workbench/automation-profiles": {
       "get": {
         "operationId": "get_api_v1_workbench_automation_profiles",
@@ -24925,6 +25549,15 @@
             }
           },
           {
+            "description": "Names this submission; see the sample upload (APIARY#4698).",
+            "in": "query",
+            "name": "idempotency_key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "description": "Operator identity the BFF forwards.",
             "in": "header",
             "name": "X-Actor-Username",
@@ -24969,6 +25602,14 @@
             },
             "description": "Not a verified administrator."
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "The idempotency_key was used for other content."
+          },
           "413": {
             "content": {
               "application/json": {
@@ -24991,7 +25632,7 @@
                 "schema": {}
               }
             },
-            "description": "The tools directory is not configured."
+            "description": "The tools directory is not configured, or the upload could not be recorded."
           }
         },
         "security": [

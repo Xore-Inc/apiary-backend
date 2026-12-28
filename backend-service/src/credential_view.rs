@@ -30,9 +30,11 @@
 //! ([`strip_canary_ids`]).
 //!
 //! What stays: usernames (`username`, `canonical_user`, username indicators,
-//! the account half of a pair). What is not covered: a password typed as a
-//! shell command inside a session transcript or recording, which is the
-//! attacker's command line, not a captured credential.
+//! the account half of a pair), and what an attacker typed: a command, an
+//! address, a request line. Of those only the password in an address goes, or
+//! one handed over as `-u name:password` or `password=` ([`typed_password`],
+//! Xore, 2026-12-28), also in a recording (`replay`). A password typed as a
+//! plain word (`passwd` asks, `echo hunter2`) cannot be told from any other.
 
 use std::future::Future;
 
@@ -45,8 +47,9 @@ use axum::{
 };
 use futures::StreamExt;
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 
-use crate::{canary_values, trust::percent_decode, AppState};
+use crate::{canary_values, trust::percent_decode, typed_password, AppState};
 use crate::secrets_boundary::REDACT_MARKER;
 
 tokio::task_local! {
@@ -304,8 +307,56 @@ pub fn strip_secrets(value: &mut Value) {
             if let Some(clean) = redact_login_message(text) {
                 *text = clean;
             }
+            if let Some(clean) = typed_password::without(text) {
+                *text = clean;
+            }
         }
         _ => {}
+    }
+}
+
+/// Fields that hold a packet or a request as base64.
+fn is_coded_name(key: &str) -> bool {
+    matches!(key, "payload" | "packet" | "http_request_body" | "http_response_body" | "content" | "data" | "body") || key.ends_with("_b64")
+}
+
+/// Where a digest stands beside the text it was made of, a password in that
+/// text could be tried against it.
+fn strip_digests(map: &mut Map<String, Value>) {
+    let digests: Vec<String> = map
+        .values()
+        .filter_map(Value::as_str)
+        .filter(|text| typed_password::without(text).is_some())
+        .map(|text| Sha256::digest(text.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect())
+        .collect();
+    if digests.is_empty() {
+        return;
+    }
+    for value in map.values_mut() {
+        if value.as_str().is_some_and(|text| digests.iter().any(|digest| text.eq_ignore_ascii_case(digest))) {
+            *value = Value::String(REDACT_MARKER.to_string());
+        }
+    }
+}
+
+/// A name in an answer can be what somebody typed: counts by address.
+fn strip_names(map: &mut Map<String, Value>) {
+    if !map.keys().any(|key| typed_password::without(key).is_some()) {
+        return;
+    }
+    for (key, value) in std::mem::take(map) {
+        let key = typed_password::without(&key).unwrap_or(key);
+        match map.get_mut(&key) {
+            // Two that differ in the password only are one to a viewer.
+            Some(known) => {
+                if let (Some(one), Some(two)) = (known.as_u64(), value.as_u64()) {
+                    *known = Value::from(one.saturating_add(two));
+                }
+            }
+            None => {
+                map.insert(key, value);
+            }
+        }
     }
 }
 
@@ -335,12 +386,21 @@ fn strip_object(map: &mut Map<String, Value>) {
         }
         true
     });
+    strip_digests(map);
     for (key, value) in map.iter_mut() {
         if PAIR_LIST_KEYS.contains(&key.to_ascii_lowercase().as_str()) {
             redact_pair_list(value);
         }
+        if let Value::String(text) = value {
+            if is_coded_name(key) {
+                if let Some(clean) = typed_password::without_in_base64(text) {
+                    *text = clean;
+                }
+            }
+        }
         strip_secrets(value);
     }
+    strip_names(map);
 }
 
 /// An indicator object for a secret kind (`{kind: "credential", value:
@@ -458,7 +518,7 @@ pub async fn redact_response(response: Response) -> Response {
         return Response::from_parts(parts, Body::from(UPSTREAM_ERROR));
     }
     let json = content_type.starts_with("application/json");
-    if !json && (canary.is_none() || sent_as_it_is(&content_type)) {
+    if !json && (sent_as_it_is(&content_type) || (canary.is_none() && !is_read_as_text(&content_type))) {
         return response;
     }
     if !json && !is_read_as_text(&content_type) {
@@ -470,7 +530,7 @@ pub async fn redact_response(response: Response) -> Response {
         tracing::warn!("credential view: response too large to redact; refused to a viewer");
         return (axum::http::StatusCode::BAD_GATEWAY, "response too large to redact for this role").into_response();
     };
-    let read = canary_values::aside(canary.clone().as_ref(), bytes.len(), move || redact_bytes(bytes, json, canary.as_ref())).await;
+    let read = canary_values::aside(canary.clone().as_ref(), bytes.len(), move || redact_bytes(bytes, json, &content_type, canary.as_ref())).await;
     let Ok(body) = read else {
         tracing::error!("credential view: an answer could not be redacted; refused to a viewer");
         return (axum::http::StatusCode::BAD_GATEWAY, UPSTREAM_ERROR).into_response();
@@ -482,11 +542,24 @@ pub async fn redact_response(response: Response) -> Response {
     Response::from_parts(parts, Body::from(body))
 }
 
-fn redact_bytes(bytes: Bytes, json: bool, canary: Option<&canary_values::Request>) -> Bytes {
+/// A download of text: tables, line-wise JSON, reports.
+fn without_typed_passwords(bytes: Bytes, content_type: &str) -> Bytes {
+    let essence = content_type.split(';').next().unwrap_or("").trim();
+    let markup = essence.ends_with("html") || essence.ends_with("xml") || essence == "text/css" || essence == "text/javascript";
+    if !(markup || essence.starts_with("text/") || essence.contains("json")) {
+        return bytes;
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else { return bytes };
+    let clean = if markup { typed_password::without_in_markup(text) } else { typed_password::without(text) };
+    clean.map_or(bytes, Bytes::from)
+}
+
+fn redact_bytes(bytes: Bytes, json: bool, content_type: &str, canary: Option<&canary_values::Request>) -> Bytes {
     let parsed = if json { serde_json::from_slice::<Value>(&bytes).ok() } else { None };
     let Some(mut value) = parsed else {
         // A download, or labelled JSON but not JSON (an error text): nothing
-        // structured to strip, and a plain string cannot carry a password field.
+        // structured to strip, but text can hold an address somebody typed.
+        let bytes = without_typed_passwords(bytes, content_type);
         let Some(own) = canary else { return bytes };
         let mut bytes = bytes.to_vec();
         own.hidden.blank_bytes(&mut bytes, &own.asked);
@@ -844,5 +917,54 @@ mod tests {
         assert!(scope(true, async { accounts_only() }).await);
         assert!(!scope(false, async { accounts_only() }).await);
         assert!(!accounts_only());
+    }
+
+    /// A made-up address with a password, joined here so that no scanner reads
+    /// the test data as a real login.
+    fn typed_address() -> String {
+        format!("http://{}@h1.example/x", ["amber", SECRET].join(":"))
+    }
+
+    #[test]
+    fn a_viewer_reads_a_command_without_the_password_in_its_address() {
+        let address = typed_address();
+        let shown = "http://amber:[redacted]@h1.example/x";
+        let digest: String = Sha256::digest(address.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect();
+        let payload = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode(format!("GET /?u={address} HTTP/1.1"))
+        };
+        let mut answer = json!({
+            "events": [{"command": format!("cd /tmp; wget {address}"), "record": {"honeypot": {"input": format!("wget {address}")}, "event": {"sensor": "cowrie"}, "@timestamp": "x"}}],
+            "facets": {address.as_str(): 2, format!("{address}?"): 1, "http://192.0.2.2/": 3},
+            "seen": {"url": address, "sha256": digest, "hash": "00"}, "eve": {"payload": payload},
+        });
+        strip_secrets(&mut answer);
+        assert!(!answer.to_string().contains(SECRET) && !answer.to_string().contains(&digest), "{answer}");
+        assert_eq!(answer["events"][0]["command"], format!("cd /tmp; wget {shown}"));
+        assert_eq!(answer["events"][0]["record"]["honeypot"]["input"], format!("wget {shown}"));
+        assert_eq!(answer["facets"], json!({shown: 2, format!("{shown}?"): 1, "http://192.0.2.2/": 3}));
+        assert_eq!(answer["seen"], json!({"url": shown, "sha256": REDACT_MARKER, "hash": "00"}));
+        assert_ne!(answer["eve"]["payload"], payload);
+        let once = answer.clone();
+        strip_secrets(&mut answer);
+        assert_eq!(answer, once, "a second pass changes nothing");
+        // Two addresses that differ in the password only are one to a viewer.
+        let mut counts = json!({address.as_str(): 2, address.replace(SECRET, "other"): 5});
+        strip_secrets(&mut counts);
+        assert_eq!(counts, json!({shown: 7}));
+    }
+
+    #[tokio::test]
+    async fn a_download_of_text_loses_typed_passwords_too() {
+        for kind in ["text/csv; charset=utf-8", "application/x-ndjson", "text/markdown", "text/html"] {
+            let response = ([(header::CONTENT_TYPE, kind)], format!("a,b\n1,\"wget {}\"\n", typed_address())).into_response();
+            let response = redact_response(response).await;
+            assert_eq!(response.headers()[header::CONTENT_TYPE], kind);
+            let length: usize = response.headers()[header::CONTENT_LENGTH].to_str().unwrap().parse().unwrap();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            assert_eq!(bytes.len(), length);
+            assert_eq!(String::from_utf8(bytes.to_vec()).unwrap(), "a,b\n1,\"wget http://amber:[redacted]@h1.example/x\"\n", "{kind}");
+        }
     }
 }

@@ -834,6 +834,9 @@ const ADMIN_READ_ROUTES: &[&str] = &[
     // username/password pairs on the overview (#4036).
     "/api/v1/sandbox/vnc",
     "/api/v1/overview/credential-pairs",
+    // What was uploaded for the sandbox, counted against its receipts
+    // (APIARY#4698); uploading is an administrator's.
+    "/api/v1/payloads/upload/reconciliation",
     // Credentials and bait: HoneyFS implants with their bait passwords, and
     // the credential pairs reused across addresses.
     "/api/v1/credentials",
@@ -843,6 +846,9 @@ const ADMIN_READ_ROUTES: &[&str] = &[
     "/api/v1/mail/{session_id}",
     "/api/v1/artifacts/{kind}/{key}",
     "/api/v1/artifacts/{kind}/{key}/{filename}",
+    // The members of a captured archive (APIARY#4675).
+    "/api/v1/workbench/archive-selections",
+    "/api/v1/workbench/archive-selections/{id}",
     // A sandbox run's guest output, written files and downloads (#4182).
     "/api/v1/workbench/runs/{id}/records/{analyzer_id}",
     // Two runs of one sample side by side (APIARY#4674).

@@ -129,8 +129,11 @@ fn compare(then: &Snapshot, now: &Snapshot, at: DateTime<Utc>) -> Vec<Value> {
 /// The answer for a report's stored text (empty: nothing was kept).
 fn answer(kept: &str, now: Option<Snapshot>, at: DateTime<Utc>) -> Value {
     let unavailable = |reason: &str| json!({"state": "unavailable", "reason": reason, "captured_at": null, "rows": []});
-    let Ok(then) = serde_json::from_str::<Snapshot>(kept) else {
+    if kept.is_empty() {
         return unavailable("This report kept no reputation evidence.");
+    }
+    let Ok(then) = serde_json::from_str::<Snapshot>(kept) else {
+        return unavailable("The evidence this report kept cannot be read.");
     };
     if !then.readable {
         return unavailable("The reputation sources could not be read when this report was made.");

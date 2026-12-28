@@ -106,14 +106,16 @@ fn storage(err: impl std::fmt::Display) -> Failure {
     error(StatusCode::BAD_GATEWAY, "the notes could not be read or written")
 }
 
+/// A character that is not seen, or that changes the order of the others.
+pub(crate) fn unseen(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+}
+
 /// The text as it is stored: trimmed, 1 to [`MAX_CHARS`] characters, lines
 /// allowed, no other invisible or reordering characters.
 fn clean(raw: &str) -> Result<String, Failure> {
     let text = raw.replace("\r\n", "\n").trim().to_string();
-    let hidden = |c: char| {
-        (c.is_control() && c != '\n' && c != '\t')
-            || matches!(c, '\u{00ad}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
-    };
+    let hidden = |c: char| unseen(c) && c != '\n' && c != '\t';
     if text.is_empty() || text.chars().count() > MAX_CHARS || text.chars().any(hidden) {
         return Err(error(StatusCode::BAD_REQUEST, format!("a note has 1 to {MAX_CHARS} visible characters")));
     }
@@ -166,7 +168,9 @@ const MAX_DIGESTS: usize = 256;
 /// stays as it is.
 pub(crate) async fn revision_of(path: PathBuf) -> Result<String, String> {
     tokio::task::spawn_blocking(move || {
-        let meta = std::fs::metadata(&path).map_err(|err| err.to_string())?;
+        use std::io::Read as _;
+        let mut file = crate::host_fs::local::open_plain(&path).map_err(|err| err.to_string())?;
+        let meta = file.metadata().map_err(|err| err.to_string())?;
         let stamp = (meta.len(), meta.modified().map_err(|err| err.to_string())?);
         if stamp.0 > FEED_CAP {
             return Err("the recorded file is over the read limit".to_string());
@@ -177,7 +181,9 @@ pub(crate) async fn revision_of(path: PathBuf) -> Result<String, String> {
                 return Ok(held.clone());
             }
         }
-        let held = digest(&std::fs::read(&path).map_err(|err| err.to_string())?);
+        let mut bytes = Vec::with_capacity(stamp.0 as usize);
+        std::io::Read::take(&mut file, FEED_CAP).read_to_end(&mut bytes).map_err(|err| err.to_string())?;
+        let held = digest(&bytes);
         let mut cache = cache();
         if cache.len() >= MAX_DIGESTS {
             cache.clear();
@@ -223,7 +229,7 @@ async fn feed_of(run: &WorkbenchRun, analyzer_id: &str) -> Result<Option<Feed>, 
     tokio::task::spawn_blocking(move || {
         use std::io::Read;
         let mut bytes = Vec::new();
-        std::fs::File::open(path)?.take(FEED_CAP + 1).read_to_end(&mut bytes)?;
+        crate::host_fs::local::open_plain(&path)?.take(FEED_CAP + 1).read_to_end(&mut bytes)?;
         if bytes.len() as u64 > FEED_CAP {
             return Err(std::io::Error::other("the recording is over the read limit"));
         }
