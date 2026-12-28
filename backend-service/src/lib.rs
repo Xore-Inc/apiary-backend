@@ -108,6 +108,7 @@ pub mod live;
 pub mod loop_health;
 pub mod llm_search;
 pub mod mail;
+pub mod mail_inventory;
 pub mod ml_health;
 pub mod ocsf;
 mod own_addresses;
