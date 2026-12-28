@@ -898,6 +898,10 @@ pub(crate) fn refuse_unready(registry: &[workbench_domain::WorkbenchAnalyzer], s
 }
 
 /// Refuses unless the store and the account have room for `runs` more runs.
+/// Held from counting an account's runs until the new ones are stored, so two
+/// submits at once do not both take the last place. One process takes submits.
+pub(crate) static ADMISSION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub(crate) async fn admit(state: &AppState, owner: &str, runs: usize) -> Result<(), CreateRunError> {
     let count = crate::workbench_es::count_runs(&state.es)
         .await
@@ -1057,6 +1061,7 @@ pub async fn create_run(
             }
         }
     }
+    let _admission = ADMISSION.lock().await;
     admit(state, &owner, 1).await?;
     let classification = prepared.classification.clone();
     let registry = workbench_domain::registry(&classification);
@@ -1455,6 +1460,8 @@ fn reconcile_observations(mut run: WorkbenchRun, sandbox_results: &[Value], stat
             // on. On these routes the marker carries this run's options and a
             // second run of the target is refused while it waits, so it is this
             // child's own; a worker that claimed it meanwhile has renamed it.
+            // The sweep's process may not write there: withdraw_loop, in the
+            // service that may, then removes it (apiary-backend#166).
             if is_serial_sandbox_route(&child.analyzer_id) {
                 if let Some(root) = marker_root(&child.analyzer_id).filter(|root| host().configured(*root)) {
                     let _ = host().remove(root, &format!("{}.request", run.payload_sha256));
@@ -1962,6 +1969,78 @@ fn marker_run_of(run: &WorkbenchRun) -> crate::run_options::MarkerRun {
     marker_run
 }
 
+/// How often the requests of ended runs are looked for.
+const WITHDRAW_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+/// A request younger than this is left alone: a retry writes its request a
+/// moment before the run is stored as waiting again.
+const WITHDRAW_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Removes requests whose run has ended without them (apiary-backend#166): a
+/// host that was down would otherwise run them when it comes back. It has to
+/// run in the service that may write to the request folders; the worker, whose
+/// sweep ends such runs, has them read-only.
+pub async fn withdraw_loop(state: AppState) {
+    let mut ticker = tokio::time::interval(WITHDRAW_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticker.tick().await;
+        crate::isolate::cycle("workbench-withdraw", withdraw_once(&state)).await;
+    }
+}
+
+async fn withdraw_once(state: &AppState) {
+    for root in sandbox_request_roots() {
+        let entries = match host().list(root, &ListFilter::files_with_suffix(".request")) {
+            Ok(entries) => entries,
+            Err(error) => {
+                tracing::warn!(spool = root.env(), %error, "workbench-withdraw: request folder not readable");
+                continue;
+            }
+        };
+        for entry in entries.iter().filter(|entry| entry.age().is_some_and(|age| age >= WITHDRAW_MIN_AGE)) {
+            let Some(marker) = host().read_json(root, &entry.name, MAX_MARKER_READ_BYTES) else { continue };
+            let Some(run_id) = named_run_id(&marker) else { continue };
+            // Unknown and unreadable runs keep their request.
+            let run = match crate::workbench_es::view_run_in_scope(&state.es, run_id, crate::workbench_es::RunScope::AllAccounts).await {
+                Ok(Some(run)) => run,
+                Ok(None) => continue,
+                Err(error) => {
+                    tracing::warn!(run = %run_id, %error, "workbench-withdraw: run not readable");
+                    continue;
+                }
+            };
+            if !request_is_left_over(&marker, &entry.name, &run) {
+                continue;
+            }
+            let result = match host().remove(root, &entry.name) {
+                Ok(()) => "success".to_string(),
+                // The host took it up in the meantime.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => error.to_string(),
+            };
+            tracing::info!(account = %run.owner, action = "workbench_request.withdraw", target = %run.id, spool = root.env(), %result, "request of an ended run");
+        }
+    }
+}
+
+/// Whether a request of this run for its target still stands in a request folder.
+pub(crate) fn request_waits(run: &WorkbenchRun) -> bool {
+    let name = format!("{}.request", run.payload_sha256);
+    sandbox_request_roots().into_iter().any(|root| {
+        host().read_json(root, &name, MAX_MARKER_READ_BYTES).is_some_and(|marker| named_run_id(&marker) == Some(run.id.as_str()))
+    })
+}
+
+/// Whether a waiting request belongs to an analyzer of `run` that has ended.
+fn request_is_left_over(marker: &Value, name: &str, run: &WorkbenchRun) -> bool {
+    named_run_id(marker) == Some(run.id.as_str())
+        && name.strip_suffix(".request") == Some(run.payload_sha256.as_str())
+        && run
+            .children
+            .iter()
+            .any(|child| marker["route"] == child.analyzer_id.as_str() && workbench_domain::is_terminal_state(&child.state))
+}
+
 /// How many runs one pass will reconcile.
 ///
 /// Bounded because "every non-terminal run" is unbounded over time, and an
@@ -2344,6 +2423,71 @@ mod tests {
         // A retry of the same run: the earlier attempt's failed marker predates it.
         assert_eq!(windows_host_failure(&marker, written, "run_a", "windows-sandbox", "2026-12-18T14:30:00Z"), None);
         assert_eq!(windows_host_failure(&marker, None, "run_a", "windows-sandbox", created), None);
+    }
+
+    #[test]
+    fn a_left_over_request_is_removed_and_a_fresh_or_waiting_one_stays() {
+        const ENDED: &str = "run_1111111111111111111111111111111111111111111111111111111111111111";
+        const WAITING: &str = "run_2222222222222222222222222222222222222222222222222222222222222222";
+        let _guard = PAYLOAD_DIRS_LOCK.lock().unwrap();
+        let dir = spool("withdraw");
+        let write = |hash: &str, run: &str, minutes: u64| {
+            let path = dir.join(format!("{hash}.request"));
+            std::fs::write(&path, json!({"run_id": run, "route": "windows-sandbox"}).to_string()).unwrap();
+            let written = std::time::SystemTime::now() - std::time::Duration::from_secs(minutes * 60);
+            std::fs::File::options().write(true).open(&path).unwrap().set_modified(written).unwrap();
+            path
+        };
+        let run = |id: &str, hash: &str, state: &str| {
+            let child = WorkbenchChild { analyzer_id: "windows-sandbox".into(), state: state.into(), ..Default::default() };
+            serde_json::to_value(WorkbenchRun { id: id.into(), owner: "alice".into(), payload_sha256: hash.into(), children: vec![child], ..Default::default() }).unwrap()
+        };
+        let (a, b, c) = ("a".repeat(64), "b".repeat(64), "c".repeat(64));
+        let left_over = write(&a, ENDED, 30);
+        let waiting = write(&b, WAITING, 30);
+        let unknown = write(&c, "run_3333333333333333333333333333333333333333333333333333333333333333", 30);
+        // SAFETY: serialized by PAYLOAD_DIRS_LOCK above.
+        unsafe { std::env::set_var("WINDOWS_SANDBOX_REQUEST_DIR", &dir) };
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (removed, fresh_stays) = runtime.block_on(async {
+            let index = crate::workbench_es::RUNS_INDEX;
+            let store = crate::test_store::serve(vec![(index, ENDED, run(ENDED, &a, "timed_out")), (index, WAITING, run(WAITING, &b, "queued"))]).await;
+            let state = crate::caller_limits_router_tests::state(&store);
+            withdraw_once(&state).await;
+            let removed = !left_over.exists();
+            // A retry has just written this one; its run is not stored yet.
+            let fresh = write(&a, ENDED, 0);
+            withdraw_once(&state).await;
+            (removed, fresh.exists())
+        });
+        unsafe { std::env::remove_var("WINDOWS_SANDBOX_REQUEST_DIR") };
+        let kept = waiting.exists() && unknown.exists();
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(removed && fresh_stays && kept, "{removed} {fresh_stays} {kept}");
+    }
+
+    #[test]
+    fn only_the_request_of_an_ended_run_is_left_over() {
+        let sha = "a".repeat(64);
+        let name = format!("{sha}.request");
+        let marker = json!({"run_id": "run_a", "route": "windows-sandbox"});
+        let run = |id: &str, state: &str| WorkbenchRun {
+            id: id.into(),
+            payload_sha256: sha.clone(),
+            children: vec![
+                WorkbenchChild { analyzer_id: "windows-sandbox".into(), state: state.into(), ..Default::default() },
+                WorkbenchChild { analyzer_id: "deterministic".into(), state: "completed".into(), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        assert!(request_is_left_over(&marker, &name, &run("run_a", "timed_out")));
+        for waiting in ["queued", "claimed", "running", "unknown"] {
+            assert!(!request_is_left_over(&marker, &name, &run("run_a", waiting)), "{waiting}");
+        }
+        assert!(!request_is_left_over(&marker, &name, &run("run_b", "timed_out")), "another run's");
+        assert!(!request_is_left_over(&marker, "other.request", &run("run_a", "timed_out")));
+        assert!(!request_is_left_over(&json!({"run_id": "run_a", "route": "linux-sandbox"}), &name, &run("run_a", "timed_out")));
+        assert!(!request_is_left_over(&json!(null), &name, &run("run_a", "timed_out")), "an empty marker names no run");
     }
 
     #[test]

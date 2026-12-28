@@ -440,6 +440,11 @@ pub fn spawn_enabled(state: AppState) {
                 tokio::spawn(async move { crate::run_groups::group_loop(state).await });
                 tracing::info!("worker loop enabled: workbench-comparisons");
             }
+            "workbench-withdraw" => {
+                let state = state.clone();
+                tokio::spawn(async move { crate::workbench_orchestrator::withdraw_loop(state).await });
+                tracing::info!("worker loop enabled: workbench-withdraw");
+            }
             "workbench-reconcile" => {
                 let state = state.clone();
                 tokio::spawn(async move {

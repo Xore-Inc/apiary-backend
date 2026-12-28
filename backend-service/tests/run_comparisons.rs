@@ -500,3 +500,73 @@ async fn what_cannot_be_compared_is_refused_and_nothing_starts() {
     }
     assert!(bench.waiting().is_none() && bench.runs_stored().await == 0);
 }
+
+/// Two submits at once by an account with room for one: one is taken.
+#[tokio::test(flavor = "multi_thread")]
+async fn room_for_two_runs_is_given_once() {
+    let bench = Bench::new("room").await;
+    let owner = bench.submit("operation-for-room").await["owner"].as_str().unwrap().to_string();
+    let stored = bench.runs_stored().await;
+    for n in stored..98 {
+        let run = json!({"id": format!("run_{n:064}"), "owner": owner, "state": "completed", "payload_sha256": "0", "expires_at": "2099-01-01T00:00:00Z"});
+        bench.state.es.index_doc_create(RUNS, &format!("run_{n:064}"), run).await.unwrap();
+    }
+    let (one, two) = tokio::join!(bench.post(ROUTE, bench.body("operation-at-once-1")), bench.post(ROUTE, bench.body("operation-at-once-2")));
+    let mut answers = [one.0, two.0];
+    answers.sort();
+    assert_eq!(answers, [StatusCode::OK, StatusCode::BAD_REQUEST], "{one:?} {two:?}");
+    assert_eq!(bench.runs_stored().await, 100);
+}
+
+/// A first run that ended without its host leaves its request there for a
+/// while; the second waits for that place.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_second_run_waits_until_the_first_ones_request_is_gone() {
+    let bench = Bench::new("left-over").await;
+    let group = bench.submit("operation-left-over").await;
+    let first = run_of(&group, 0);
+    let (doc, _, _) = bench.state.es.get_doc_meta(RUNS, &first).await.unwrap().unwrap();
+    assert_eq!(doc["attempt_log"].as_array().map(Vec::len), Some(1), "the start is on record: {doc}");
+    let mut children = doc["children"].clone();
+    children[0]["state"] = json!("timed_out");
+    bench.state.es.update_doc(RUNS, &first, json!({"state": "timed_out", "children": children})).await.unwrap();
+    bench.advance().await;
+    let shown = bench.group(group["id"].as_str().unwrap()).await;
+    assert_eq!(states(&shown), ["timed_out", "waiting"]);
+    assert_eq!(bench.take_up(), first);
+    bench.advance().await;
+    assert_eq!(bench.waiting().expect("the second run's request")["run_id"], run_of(&group, 1).as_str());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_is_not_started_for_an_account_that_lost_the_role() {
+    let bench = Bench::new("demoted").await;
+    let group = bench.submit("operation-demoted").await;
+    let users = json!({"revision": 1, "payload": {"users": [
+        {"subject": "s", "last_username": group["owner"], "role_snapshot": "viewer", "last_seen_at": "2026-01-02T00:00:00Z"},
+        {"subject": "r", "last_username": group["owner"], "role_snapshot": "admin", "last_seen_at": "2026-01-01T00:00:00Z"},
+    ]}});
+    bench.state.es.index_doc_create("dashboard-users-v1", "users", users).await.unwrap();
+    let first = bench.take_up();
+    bench.finish(&first, "completed");
+    bench.advance().await;
+    assert!(bench.waiting().is_none());
+    let shown = bench.group(group["id"].as_str().unwrap()).await;
+    assert_eq!(states(&shown)[1], "failed", "{shown}");
+    assert!(shown.to_string().contains("no longer an administrator"), "{shown}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_during_a_start_says_so() {
+    let bench = Bench::new("mid-start").await;
+    let group = bench.submit("operation-mid-start").await;
+    let second = run_of(&group, 1);
+    let (doc, _, _) = bench.state.es.get_doc_meta(RUNS, &second).await.unwrap().unwrap();
+    let mut place = doc["comparison"].clone();
+    place["stage"] = json!("starting");
+    place["stage_at"] = json!(chrono::Utc::now().to_rfc3339());
+    bench.state.es.update_doc(RUNS, &second, json!({"comparison": place})).await.unwrap();
+    let (status, answer) = bench.post(&format!("{ROUTE}/{}/cancel", group["id"].as_str().unwrap()), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!((&answer["outcome"][1]["cancelled"], answer["outcome"][1]["text"].as_str().unwrap().contains("cancel again in a moment")), (&json!(false), true), "{answer}");
+}

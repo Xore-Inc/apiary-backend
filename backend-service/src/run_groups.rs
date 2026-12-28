@@ -539,6 +539,7 @@ pub async fn create(
         return answer_existing(&state, group, &fingerprint).await;
     }
     let slots = caller_limits::take_all(Kind::Run, &actor, MEMBERS.len()).map_err(Refusal::Limited)?;
+    let admission = orchestrator::ADMISSION.lock().await;
     let group = match plan(&state, &body, &actor, id, name, fingerprint.clone()).await {
         Ok(group) => group,
         Err(refusal) => {
@@ -564,7 +565,9 @@ pub async fn create(
     fields.extend(group.members.iter().map(|m| m.run_id.clone()));
     audit(&state, verified.as_ref().map(|Extension(v)| v), &actor, "workbench_comparison.create", fields, "success");
     // From here on the group is durable: what fails now is finished by the loop.
-    let group = match complete(&state, group.clone()).await {
+    let completed = complete(&state, group.clone()).await;
+    drop(admission);
+    let group = match completed {
         Ok(done) => {
             if let Err(err) = start(&state, &done, &done.members[0].run_id).await {
                 tracing::warn!(group = %done.id, error = %err, "comparison: the first run is started by the loop");
@@ -747,6 +750,9 @@ async fn cancel_member(state: &AppState, run_id: &str, actor: &str) -> anyhow::R
     if open.is_empty() {
         return Ok((false, "had already ended".into()));
     }
+    if run.is_starting() {
+        return Ok((false, "goes on: it is being started; cancel again in a moment".into()));
+    }
     let (mut cancelled, mut kept) = (0, Vec::new());
     for child in open {
         match orchestrator::child_action(state, run_id, &child.analyzer_id, "cancel", actor).await {
@@ -845,13 +851,20 @@ async fn start(state: &AppState, group: &Group, run_id: &str) -> anyhow::Result<
         // Looked up on the host now: the stored state may lag behind it.
         match orchestrator::get_run(state, &after, &group.owner).await {
             Ok(first) if !first.children.iter().all(|c| domain::is_terminal_state(&c.state)) => return Ok(false),
+            // Ended without its host: a second request for the same target
+            // would be refused until the first is taken back.
+            Ok(first) if orchestrator::request_waits(&first) => return Ok(false),
             // A run that has left the store has ended too.
             Ok(_) | Err(UpdateRunError::NotFound) => {}
             Err(UpdateRunError::Mutate(message)) => anyhow::bail!(message),
             Err(UpdateRunError::Storage(err)) => return Err(err),
         }
     }
-    let ready = ready_to_start(&run);
+    // The account may have lost the role since it submitted this.
+    let ready = match crate::preferences::last_role(state, &group.owner).await? {
+        Some(role) if role != "admin" => Err("the account that asked for it is no longer an administrator".to_string()),
+        _ => ready_to_start(&run),
+    };
     let image = image_now(&run.recipe_snapshot);
     let mut mine = false;
     let taken = workbench_es::update_run(&state.es, run_id, &group.owner, |run| {
@@ -896,8 +909,12 @@ async fn start(state: &AppState, group: &Group, run_id: &str) -> anyhow::Result<
     };
     orchestrator::dispatch(state, &mut run, &classification, &domain::registry(&classification)).await;
     audit(state, None, &group.owner, "workbench_comparison.start_run", fields, "success");
-    let children = run.children;
-    settle(state, run_id, &group.owner, |stored| stored.children.clone_from(&children)).await?;
+    settle(state, run_id, &group.owner, |stored| {
+        stored.children.clone_from(&run.children);
+        stored.attempt_log.clone_from(&run.attempt_log);
+        stored.cleanup_pending = run.cleanup_pending;
+    })
+    .await?;
     Ok(true)
 }
 

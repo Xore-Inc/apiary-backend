@@ -845,6 +845,8 @@ const ADMIN_READ_ROUTES: &[&str] = &[
     "/api/v1/artifacts/{kind}/{key}/{filename}",
     // A sandbox run's guest output, written files and downloads (#4182).
     "/api/v1/workbench/runs/{id}/records/{analyzer_id}",
+    // Two runs of one sample side by side (APIARY#4674).
+    "/api/v1/workbench/comparisons/{id}",
     // Which runs produced a file and what they produced, with paths in the
     // guest (APIARY#4663).
     "/api/v1/payloads/{hash}/derivations",
