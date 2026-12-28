@@ -63,6 +63,7 @@ pub mod criticality_rules;
 pub mod dashboard;
 pub mod error_scrub;
 pub mod decode_correlate;
+pub mod derivations;
 pub mod detail;
 pub mod entity_details;
 pub mod es;
@@ -78,6 +79,7 @@ pub mod display;
 pub mod display_regions;
 pub mod events;
 pub mod facets;
+pub mod file_disposition;
 pub mod finding;
 pub mod fleet;
 pub mod exports;
@@ -143,12 +145,14 @@ pub mod run_share_access;
 pub mod run_share_token;
 pub mod run_shares;
 pub mod run_tags;
+pub mod run_notes;
 pub mod preferences;
 pub mod problem_reports;
 pub mod record_fields;
 pub mod replay;
 pub mod report_pdf;
 pub mod readings;
+pub mod report_evidence;
 pub mod reports;
 pub mod reports_api;
 pub mod reports_data;
@@ -173,11 +177,13 @@ pub mod services_control;
 pub mod session;
 pub mod session_class;
 pub mod session_scope;
+pub mod session_transfers;
 pub mod overview_page;
 pub mod page_compose;
 pub mod source_group;
 pub mod payloads_page;
 pub mod shell_summary;
+pub mod sources_geography;
 pub mod sources_list;
 pub mod store_window;
 pub mod stores;
@@ -193,6 +199,8 @@ mod viewer_search;
 mod error_scrub_router_tests;
 #[cfg(test)]
 mod caller_limits_router_tests;
+#[cfg(test)]
+mod run_share_projection_tests;
 #[cfg(test)]
 mod test_store;
 #[cfg(test)]
@@ -1156,6 +1164,8 @@ pub fn api_router() -> ContractRouter {
         .routes(utoipa_axum::routes!(aggregates::sources))
         // #578: the attack sources list, filtered, totalled and paged here.
         .routes(utoipa_axum::routes!(sources_list::page))
+        // APIARY#4684: the map and the country totals, once for every page of it.
+        .routes(utoipa_axum::routes!(sources_geography::geography))
         .routes(utoipa_axum::routes!(aggregates::filter_values))
         .routes(utoipa_axum::routes!(investigate::ip))
         .routes(utoipa_axum::routes!(investigate::cidr))
@@ -1192,6 +1202,7 @@ pub fn api_router() -> ContractRouter {
         .routes(utoipa_axum::routes!(sensors::events))
         .routes(utoipa_axum::routes!(sensors::overview))
         .routes(utoipa_axum::routes!(session::detail))
+        .routes(utoipa_axum::routes!(session_transfers::transfers))
         .routes(utoipa_axum::routes!(search::search))
         .routes(utoipa_axum::routes!(topology::topology))
         .routes(utoipa_axum::routes!(health::storage))
@@ -1237,6 +1248,7 @@ pub fn api_router() -> ContractRouter {
         .routes(utoipa_axum::routes!(detail::ml_anomaly_stats))
         .routes(utoipa_axum::routes!(detail::ml_anomaly_disposition))
         .routes(utoipa_axum::routes!(reports::pdf))
+        .routes(utoipa_axum::routes!(report_evidence::evidence))
         // #1612 phase 4: Reports studio — template/element catalog,
         // definitions CRUD, and on-demand generate. See reports_store.rs's
         // module doc comment for the sandbox/payload/ghidra scope decision.
@@ -1349,6 +1361,7 @@ pub fn api_router() -> ContractRouter {
         .routes(utoipa_axum::routes!(payload_signers::by_signer))
         // apiary-dashboard#596/#580: the payload's run view, its runs and the selected one.
         .routes(utoipa_axum::routes!(payload_runs::runs))
+        .routes(utoipa_axum::routes!(derivations::derivations))
         // apiary-dashboard#579: the payload analysis page's sub-pages, one read each.
         .routes(utoipa_axum::routes!(payload_analysis::summary))
         .routes(utoipa_axum::routes!(payload_analysis::indicators))
@@ -1440,6 +1453,8 @@ pub fn api_router() -> ContractRouter {
         .routes(utoipa_axum::routes!(run_records::records))
         .routes(utoipa_axum::routes!(run_tags::list, run_tags::create))
         .routes(utoipa_axum::routes!(run_tags::delete))
+        .routes(utoipa_axum::routes!(run_notes::list, run_notes::create))
+        .routes(utoipa_axum::routes!(run_notes::edit, run_notes::delete))
         // apiary-dashboard#612: the sandbox run viewer's shell and Results menu.
         .routes(utoipa_axum::routes!(run_viewer::viewer))
         .routes(utoipa_axum::routes!(run_viewer::results))

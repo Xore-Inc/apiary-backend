@@ -192,12 +192,14 @@ pub fn scrub_event(sensor: &str, doc: &Value) -> Option<Value> {
         // #3976: a viewer gets no sensor's passwords, only the account.
         let mut out = doc.clone();
         crate::credential_view::strip_secrets(&mut out);
+        crate::credential_view::hide_record_values(&mut out);
         return Some(out);
     }
     let mut out = doc.clone();
     scrub_in_place(&mut out);
     if viewer {
         crate::credential_view::strip_secrets(&mut out);
+        crate::credential_view::hide_record_values(&mut out);
     }
     Some(out)
 }

@@ -14,6 +14,8 @@ const INDEX: &str = "geo-rollup-v1";
 const ID: &str = "current";
 const LIMIT: usize = 500;
 const MAX_AGE: Duration = Duration::minutes(15);
+/// An older map says nothing about today any more.
+const OLDEST: Duration = Duration::hours(24);
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct City {
@@ -35,15 +37,55 @@ impl City {
     }
 }
 
+/// How much of the window the map can show (apiary-dashboard#717). Each part
+/// contains the next: events with a source address, those whose country is
+/// known, those whose city is known.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub(crate) struct Coverage {
+    pub eligible_events: u64,
+    pub country_events: u64,
+    pub placed_events: u64,
+    /// Different cities, of which the map keeps the busiest [`LIMIT`].
+    pub places: u64,
+}
+
+impl Coverage {
+    /// None unless the counts fit together: a wrong number is worse than none.
+    fn from_search(result: &Value) -> Option<Self> {
+        let points = &result["aggregations"]["points"];
+        let sources = &result["aggregations"]["sources"];
+        let countries = &points["by_country"];
+        let shown = points["by_place"]["buckets"].as_array()?.len() as u64;
+        let mut places = 0;
+        for country in countries["buckets"].as_array()? {
+            places += country["cities"]["value"].as_u64()?;
+        }
+        let coverage = Self {
+            eligible_events: sources["doc_count"].as_u64()?,
+            country_events: sources["with_country"]["doc_count"].as_u64()?,
+            placed_events: points["doc_count"].as_u64()?,
+            // Counted per country, and approximate where a country has thousands.
+            places: places.max(shown),
+        };
+        (countries["sum_other_doc_count"] == 0
+            && coverage.eligible_events >= coverage.country_events
+            && coverage.country_events >= coverage.placed_events)
+            .then_some(coverage)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
-struct Snapshot {
-    generation: i64,
-    window_start: DateTime<Utc>,
-    window_end: DateTime<Utc>,
+pub(crate) struct Snapshot {
+    pub generation: i64,
+    pub window_start: DateTime<Utc>,
+    pub window_end: DateTime<Utc>,
     completed_at: DateTime<Utc>,
     row_count: usize,
     source_status: String,
-    rows: Vec<City>,
+    pub rows: Vec<City>,
+    /// Absent from a snapshot of a worker that did not count it.
+    #[serde(default)]
+    pub coverage: Option<Coverage>,
 }
 
 impl Snapshot {
@@ -57,10 +99,12 @@ impl Snapshot {
             row_count: rows.len(),
             source_status: "complete".into(),
             rows,
+            coverage: Coverage::from_search(result),
         })
     }
 
-    fn age(&self, now: DateTime<Utc>) -> Result<i64> {
+    /// The snapshot's age, if it is whole and no older than `oldest`.
+    fn age_within(&self, now: DateTime<Utc>, oldest: Duration) -> Result<i64> {
         let age = now - self.window_end;
         ensure!(
             self.source_status == "complete"
@@ -74,10 +118,18 @@ impl Snapshot {
                 && self.window_end - self.window_start == Duration::hours(24)
                 && self.completed_at >= self.window_end
                 && self.completed_at <= now + Duration::seconds(30)
-                && age <= MAX_AGE,
+                && age <= oldest,
             "invalid or expired geo window"
         );
         Ok(age.num_seconds().max(0))
+    }
+
+    fn age(&self, now: DateTime<Utc>) -> Result<i64> {
+        self.age_within(now, MAX_AGE)
+    }
+
+    pub(crate) fn is_current(&self) -> bool {
+        self.age(Utc::now()).is_ok()
     }
 }
 
@@ -131,6 +183,17 @@ pub(crate) async fn read(es: &Es) -> Result<Option<(Vec<City>, i64)>> {
     Ok(Some((snapshot.rows, age)))
 }
 
+/// The last whole snapshot, also when the worker has stopped renewing it:
+/// for a reader that says how old it is.
+pub(crate) async fn last(es: &Es) -> Result<Option<Snapshot>> {
+    let Some(doc) = es.get_doc(INDEX, ID).await? else {
+        return Ok(None);
+    };
+    let snapshot: Snapshot = serde_json::from_value(doc)?;
+    snapshot.age_within(Utc::now(), OLDEST)?;
+    Ok(Some(snapshot))
+}
+
 async fn publish(es: &Es, snapshot: &Snapshot) -> Result<()> {
     for _ in 0..3 {
         let current = es.get_doc_meta(INDEX, ID).await?;
@@ -176,13 +239,24 @@ pub(crate) fn points_aggregation() -> Value {
 
 async fn materialize(es: &Es) -> Result<()> {
     let end = Utc::now();
+    let mut points = points_aggregation();
+    points["aggs"]["by_country"] = json!({
+        "terms": {"field": "source.geo.country_iso_code", "size": crate::aggregates::COUNTRY_CAP},
+        "aggs": {"cities": {"cardinality": {"field": "source.geo.city_name"}}}
+    });
     let body = json!({
         "size": 0,
         "query": {"bool": {
             "filter": [{"range": {"@timestamp": {"gte": end - Duration::hours(24), "lt": end}}}],
             "must_not": super::clean_exclusions()
         }},
-        "aggs": {"points": points_aggregation()}
+        "aggs": {
+            "points": points,
+            "sources": {
+                "filter": {"exists": {"field": "source.ip"}},
+                "aggs": {"with_country": {"filter": {"exists": {"field": "source.geo.country_iso_code"}}}}
+            }
+        }
     });
     let result = es.complete_aggregation(body).await?;
     publish(es, &Snapshot::from_search(end, &result)?).await
@@ -251,6 +325,31 @@ mod tests {
         assert!(snapshot.age(end + MAX_AGE + Duration::seconds(1)).is_err());
         snapshot.rows.pop();
         assert!(snapshot.age(end).is_err());
+    }
+
+    /// apiary-dashboard#717: one place more than the map holds, an event
+    /// known by country only and one without a location.
+    #[test]
+    fn a_snapshot_counts_what_the_map_cannot_show() {
+        let mut answer = search(500);
+        answer["aggregations"]["points"]["doc_count"] = json!(501);
+        answer["aggregations"]["points"]["by_country"] = json!({"sum_other_doc_count": 0, "buckets": [
+            {"key": "DE", "doc_count": 500, "cities": {"value": 500}}, {"key": "NL", "doc_count": 1, "cities": {"value": 1}}
+        ]});
+        answer["aggregations"]["sources"] = json!({"doc_count": 503, "with_country": {"doc_count": 502}});
+        let coverage = |answer: &Value| Snapshot::from_search(Utc::now(), answer).unwrap().coverage;
+        assert_eq!(
+            coverage(&answer),
+            Some(Coverage { eligible_events: 503, country_events: 502, placed_events: 501, places: 501 })
+        );
+        // Counts that contradict each other are not shown at all.
+        answer["aggregations"]["sources"]["doc_count"] = json!(3);
+        assert_eq!(coverage(&answer), None);
+        // A snapshot of the worker before this one has none, and still reads.
+        let mut old = serde_json::to_value(Snapshot::from_search(Utc::now(), &search(2)).unwrap()).unwrap();
+        old.as_object_mut().unwrap().remove("coverage");
+        let old: Snapshot = serde_json::from_value(old).unwrap();
+        assert!(old.is_current() && old.coverage.is_none());
     }
 
     #[derive(Default)]

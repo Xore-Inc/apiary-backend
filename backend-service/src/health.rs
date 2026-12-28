@@ -143,6 +143,9 @@ pub struct SourceHealth {
     /// #4126 follow-up: per sensor, the last 24 h of payloads seen vs captured,
     /// truncated, and seen-not-captured (the gap that alerts).
     pub payload_capture: Vec<crate::payload_seen::PayloadCaptureHealth>,
+    /// #4670: what became of every file the proxy sensor saw in the last 24 h.
+    /// Null when it could not be read.
+    pub file_dispositions: Option<crate::file_disposition::DispositionReport>,
     /// #3573: events in the last 24h that carry no source address because the
     /// fleet itself produced them (our VPS and homeserver, health checks,
     /// operator UIs, link-local and loopback). Not attacker traffic, so not in
@@ -806,12 +809,14 @@ pub(crate) async fn read_source_health(state: &AppState) -> Result<SourceHealth,
     let workbench = workbench_health(&state).await;
     let gpu_queue = gpu_queue_health(&state).await;
     let payload_capture = crate::payload_seen::capture_health(&state).await;
+    let file_dispositions = crate::file_disposition::read(&state).await;
     let feeds = crate::feeds::load(&state).await;
     Ok(SourceHealth {
         feeds,
         cluster_status,
         capture: None,
         payload_capture,
+        file_dispositions,
         total_documents,
         sensors,
         yara,
