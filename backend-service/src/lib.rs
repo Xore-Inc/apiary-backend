@@ -47,6 +47,7 @@ pub mod caller_limits;
 pub mod audit;
 pub mod canary_lifecycle;
 pub mod canary_values;
+pub mod capture_health;
 pub mod canarytokens;
 pub mod capture_coverage;
 pub mod charts;
