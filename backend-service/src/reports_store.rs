@@ -871,14 +871,22 @@ async fn prune_generated(state: &AppState) {
     }
 }
 
+/// The generated reports a viewer may open; a list shows a viewer no others.
+/// One stored before the mark existed is an administrator's.
+pub(crate) fn for_viewers() -> serde_json::Value {
+    json!({"term": {"viewer_readable": true}})
+}
+
 /// Every generated report's metadata (never the PDF bytes), oldest first —
-/// mirrors listGenerated's own ordering.
+/// mirrors listGenerated's own ordering. In a viewer's request only the ones
+/// [`for_viewers`].
 pub async fn list_generated(state: &AppState) -> anyhow::Result<Vec<GeneratedReportMeta>> {
+    let query = if crate::credential_view::accounts_only() { for_viewers() } else { json!({"match_all": {}}) };
     let result = state
         .es
         .search_index(
             &[GENERATED_INDEX],
-            json!({"size": 10000, "_source": {"excludes": ["pdf_base64", "evidence_json"]}, "sort": [{"created_at": {"order": "asc", "unmapped_type": "date"}}]}),
+            json!({"size": 10000, "query": query, "_source": {"excludes": ["pdf_base64", "evidence_json"]}, "sort": [{"created_at": {"order": "asc", "unmapped_type": "date"}}]}),
         )
         .await?;
     Ok(result["hits"]["hits"]

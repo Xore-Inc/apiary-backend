@@ -938,7 +938,17 @@ impl Es {
     /// this one, or None once the walk has ended (the snapshot is then closed).
     /// `body` carries the query and the sort; this adds the snapshot, the size
     /// and the search_after position.
-    pub async fn search_cursor(&self, indices: &[&str], mut body: Value, size: u64, after: Option<&str>) -> anyhow::Result<CursorPage> {
+    pub async fn search_cursor(&self, indices: &[&str], body: Value, size: u64, after: Option<&str>) -> anyhow::Result<CursorPage> {
+        self.cursor_page(indices, body, size, after, false).await
+    }
+
+    /// [`Es::search_cursor`] for a walk that must not lose a shard quietly: a
+    /// page that could not be answered whole is an error.
+    pub(crate) async fn search_cursor_whole(&self, indices: &[&str], body: Value, size: u64, after: Option<&str>) -> anyhow::Result<CursorPage> {
+        self.cursor_page(indices, body, size, after, true).await
+    }
+
+    async fn cursor_page(&self, indices: &[&str], body: Value, size: u64, after: Option<&str>, whole: bool) -> anyhow::Result<CursorPage> {
         // A cursor is signed for these indices and this list's sort and
         // `_source` filter, so one opened elsewhere is refused (store_window.rs).
         let scope = crate::store_window::cursor_scope(indices, &body);
@@ -966,6 +976,19 @@ impl Es {
                 (id.to_string(), None)
             }
         };
+        let opened = search_after.is_none().then(|| pit.clone());
+        let page = self.pit_page(pit, search_after, &scope, body, size, whole).await;
+        if let (Err(_), Some(id)) = (&page, opened) {
+            // Nobody holds a cursor to this snapshot: it goes now, not at its keep-alive.
+            let _ = self.send(Method::DELETE, &["_pit"], &[], Some(&json!({"id": id}))).await;
+        }
+        page
+    }
+
+    /// One page of the snapshot `pit`.
+    async fn pit_page(
+        &self, pit: String, search_after: Option<Value>, scope: &str, mut body: Value, size: u64, whole: bool,
+    ) -> anyhow::Result<CursorPage> {
         let turn = self.texts.ready(&mut body).await?;
         body["size"] = Value::from(size);
         body["pit"] = json!({"id": pit, "keep_alive": crate::store_window::CURSOR_KEEP_ALIVE});
@@ -975,7 +998,11 @@ impl Es {
         if let Some(object) = body.as_object_mut() {
             object.remove("from");
         }
-        let (status, json) = turn.answer(self.searched(&["_search"], turn.params(), &body)).await?;
+        let mut params: Vec<(&str, &str)> = turn.params().to_vec();
+        if whole {
+            params.push(("allow_partial_search_results", "false"));
+        }
+        let (status, json) = turn.answer(self.searched(&["_search"], &params, &body)).await?;
         if !status.is_success() {
             if json.to_string().contains("search_context_missing") {
                 anyhow::bail!(crate::store_window::CURSOR_EXPIRED);
@@ -989,7 +1016,7 @@ impl Es {
         };
         let total = json["hits"]["total"]["value"].as_u64().unwrap_or(0);
         let next = if size > 0 && hits.len() as u64 == size {
-            hits.last().and_then(|hit| hit.get("sort")).and_then(|sort| crate::store_window::encode_cursor(&pit, sort, &scope))
+            hits.last().and_then(|hit| hit.get("sort")).and_then(|sort| crate::store_window::encode_cursor(&pit, sort, scope))
         } else {
             None
         };

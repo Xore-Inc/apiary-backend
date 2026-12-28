@@ -1885,28 +1885,43 @@ async fn withdraw_once(state: &AppState) {
         };
         for entry in entries.iter().filter(|entry| entry.age().is_some_and(|age| age >= WITHDRAW_MIN_AGE)) {
             let Some(marker) = host().read_json(root, &entry.name, MAX_MARKER_READ_BYTES) else { continue };
-            let Some(run_id) = named_run_id(&marker) else { continue };
-            // Unknown and unreadable runs keep their request.
-            let run = match crate::workbench_es::view_run_in_scope(&state.es, run_id, crate::workbench_es::RunScope::AllAccounts).await {
-                Ok(Some(run)) => run,
-                Ok(None) => continue,
-                Err(error) => {
-                    tracing::warn!(run = %run_id, %error, "workbench-withdraw: run not readable");
-                    continue;
-                }
-            };
-            if !request_is_left_over(&marker, &entry.name, &run) {
+            // Read twice: a retry that began after the first read keeps its request.
+            let Some(run) = ended_run_of(state, &marker, &entry.name).await else { continue };
+            if ended_run_of(state, &marker, &entry.name).await.is_none() {
                 continue;
             }
             let result = match host().remove(root, &entry.name) {
-                Ok(()) => "success".to_string(),
+                Ok(()) => "success",
                 // The host took it up in the meantime.
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => error.to_string(),
+                Err(error) => {
+                    tracing::warn!(run = %run.id, spool = root.env(), %error, "workbench-withdraw: request not removed");
+                    "error"
+                }
             };
-            tracing::info!(account = %run.owner, action = "workbench_request.withdraw", target = %run.id, spool = root.env(), %result, "request of an ended run");
+            // The service did it; whose run it was stands beside it.
+            state.audit.log(crate::audit::AuditEvent {
+                actor_subject: "system".into(),
+                actor_username: "workbench-withdraw".into(),
+                action: "workbench_request.withdraw".into(),
+                fields: vec![run.id, run.owner, root.env().to_string()],
+                result: result.into(),
+                ..Default::default()
+            });
         }
     }
+}
+
+/// The run whose ended analyzer left this request. Unknown and unreadable runs
+/// keep theirs.
+async fn ended_run_of(state: &AppState, marker: &Value, name: &str) -> Option<WorkbenchRun> {
+    let run_id = named_run_id(marker)?;
+    let run = crate::workbench_es::view_run_in_scope(&state.es, run_id, crate::workbench_es::RunScope::AllAccounts).await;
+    let run = run.unwrap_or_else(|error| {
+        tracing::warn!(run = %run_id, %error, "workbench-withdraw: run not readable");
+        None
+    });
+    run.filter(|run| request_is_left_over(marker, name, run))
 }
 
 /// Whether a waiting request belongs to an analyzer of `run` that has ended.
@@ -2334,6 +2349,9 @@ mod tests {
             let state = crate::caller_limits_router_tests::state(&store);
             withdraw_once(&state).await;
             let removed = !left_over.exists();
+            let logged = state.audit.read(50).into_iter().find(|event| event["action"] == "workbench_request.withdraw").expect("an action record");
+            assert_eq!((&logged["actor_username"], &logged["result"]), (&json!("workbench-withdraw"), &json!("success")));
+            assert_eq!(logged["fields"], json!([ENDED, "alice", "WINDOWS_SANDBOX_REQUEST_DIR"]));
             // A retry has just written this one; its run is not stored yet.
             let fresh = write(&a, ENDED, 0);
             withdraw_once(&state).await;

@@ -462,6 +462,11 @@ pub(crate) fn self_addresses() -> Vec<String> {
     self_addresses_from(&raw, crate::fleet::tunnel_peer_ip())
 }
 
+/// The [`self_addresses`] a search can take: addresses and networks only.
+pub(crate) fn self_networks() -> Vec<String> {
+    self_addresses().into_iter().filter(|entry| parse_entry(entry).is_some()).collect()
+}
+
 static CONFIGURED_SELF_ADDRESSES: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// Whether `ip` is one of [`self_addresses`], however either side spells it:

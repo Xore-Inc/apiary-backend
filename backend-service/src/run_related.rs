@@ -181,7 +181,7 @@ fn configurations(report: &Value) -> Vec<(String, String)> {
         let digest = Sha256::digest(format!("{}\n{}", family.to_lowercase(), canonical(body)).as_bytes());
         let id: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
         let settings = body.as_object().map_or(1, |fields| fields.values().filter(|v| !is_blank(v)).count());
-        let family: String = family.chars().filter(|c| !c.is_control()).take(80).collect();
+        let family: String = family.chars().filter(|c| !crate::run_notes::unseen(*c)).take(80).collect();
         let settings = if settings == 1 { "1 setting".to_string() } else { format!("{} settings", count(settings as u64)) };
         found.push((format!("{family}, {settings} (fingerprint {id})"), "extracted by CAPE".to_string()));
     }
@@ -261,7 +261,7 @@ fn evidence(runs: &[&WorkbenchRun], records: &Records) -> Evidence {
                 }
             }
             if out.name.is_empty() {
-                out.name = name.chars().filter(|c| !c.is_control()).take(200).collect();
+                out.name = name.chars().filter(|c| !crate::run_notes::unseen(*c)).take(200).collect();
             }
             for (kind, value, how) in crate::run_exports::iocs(kind, &child.job, record).into_iter().filter_map(from_ioc) {
                 out.add(kind, value, how, &run.id);

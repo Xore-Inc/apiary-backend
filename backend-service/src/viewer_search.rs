@@ -26,6 +26,12 @@
 //!   message, a firing's text without its token's id) matches on what is left
 //!   of it, in a clause that does not read the stored form. A request body
 //!   with a replaced part does not match by its text.
+//! - A password in an address or a command somebody typed (`typed_password`)
+//!   cannot be asked for. Nearly every field holds a value whole, and matches
+//!   whole: a text with such a password in it equals no shown value, and one
+//!   without equals no value that holds one ([`asks_a_password`]). An analysed
+//!   field matches by its words, so there the words are read from the
+//!   document's source without the lines that can hold one ([`SHOWN_WORDS`]).
 //!
 //! The rule behind all of them: whether a document matches depends on nothing
 //! but what the viewer reads of it. A new clause here has to keep that, also
@@ -42,7 +48,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 
 use crate::credential_view::{accounts_only, is_hidden_name, is_secret_key, ACCESS_NAMES, CANARY_ID_MIN_LEN, MESSAGE_NAMES, FIRING_KEYS, PAIR_LIST_KEYS, SECRET_KINDS};
 use crate::secrets_boundary::{BODY_FIELDS, CREDENTIAL_SENSORS, ENVELOPE_FIELDS, REDACT_KEYS, REDACT_MARKER, SECRET_HEADERS};
-use crate::AppState;
+use crate::{typed_password, AppState};
 
 type Refusal = (StatusCode, String);
 
@@ -84,7 +90,7 @@ pub fn as_typed(text: &str, language: Language) -> Value {
 
 fn viewer_clause(text: &str, language: Language, fields: &Fields) -> Result<Value, Refusal> {
     match parse(text, language.all_words) {
-        Ok(node) if fields.holds_nothing_hidden() && !node.matches_in_part() => Ok(as_typed(text, language)),
+        Ok(node) if fields.holds_nothing_hidden() && !node.matches_in_part() && !node.asks_a_password() => Ok(as_typed(text, language)),
         Ok(node) if fields.events => {
             let of = |kind| Build { language, fields, of: Some(kind) }.node(&node);
             let (plain_ones, firings, others) = (of(Documents::Plain)?, of(Documents::Firings)?, of(Documents::Others)?);
@@ -253,6 +259,16 @@ fn settled(value: &mut Value, viewer: bool) -> Result<(), String> {
                 return Ok(());
             }
             if viewer {
+                let asked = |query: &Value| query["query"].as_str().is_some_and(|text| parse(text, false).is_ok_and(|node| node.asks_a_password()));
+                if EXACT.iter().any(|clause| map.get(*clause).is_some_and(names_a_password)) || map.get("query_string").is_some_and(asked) {
+                    *value = nothing();
+                    return Ok(());
+                }
+                if let Some(terms) = map.get_mut("terms").and_then(Value::as_object_mut) {
+                    for values in terms.values_mut().filter_map(Value::as_array_mut) {
+                        values.retain(|value| !value.as_str().is_some_and(asks_a_password));
+                    }
+                }
                 for (key, inner) in map.iter() {
                     let partial = match key.as_str() {
                         "query_string" => !inner["query"].as_str().is_some_and(|text| parse(text, false).is_ok_and(|node| !node.matches_in_part())),
@@ -272,6 +288,21 @@ fn settled(value: &mut Value, viewer: bool) -> Result<(), String> {
         Value::Array(items) => items.iter_mut().try_for_each(|item| settled(item, viewer)),
         _ => Ok(()),
     }
+}
+
+/// Clauses that compare with a value, whole or word by word.
+const EXACT: &[&str] = &["term", "match", "match_phrase"];
+
+/// Whether a text holds a password the way a viewer is not shown one. No value
+/// a viewer reads has one, so the text can match none.
+fn asks_a_password(text: &str) -> bool {
+    typed_password::without(text).is_some() || typed_password::without_in_base64(text).is_some()
+}
+
+/// `{field: text}` or `{field: {value | query: text}}`.
+fn names_a_password(clause: &Value) -> bool {
+    let text = |value: &Value| value.as_str().is_some_and(asks_a_password);
+    clause.as_object().is_some_and(|fields| fields.values().any(|asked| text(asked) || text(&asked["value"]) || text(&asked["query"])))
 }
 
 /// Whether every bound of a `range` is a number, a time or an address.
@@ -318,10 +349,28 @@ struct Fields {
     flattened: Vec<String>,
     /// Lists of `account / password` pairs, shown as the account.
     pairs: Vec<String>,
+    /// Analysed fields that can hold what a visitor typed.
+    texts: Vec<Text>,
     hidden: bool,
     /// The sensors' events (as opposed to a store's documents).
     events: bool,
 }
+
+/// An analysed field, and where its text stands in the document.
+#[derive(Debug, Clone, PartialEq)]
+struct Text {
+    name: String,
+    source: String,
+}
+
+/// Analysed fields of the events that hold our own words, or a rule's: what
+/// ingest writes about a record, and what a Suricata rule or flow is called.
+const OWN_TEXTS: &[&str] = &[
+    "log", "pipeline", "logset", "tags", "zeek_log", "_zeek_suffix", "host.name", "source.geo", "destination.geo", "suricata.eve.alert", "suricata.eve.app_proto",
+    "suricata.eve.app_proto_orig", "suricata.eve.app_proto_tc", "suricata.eve.app_proto_ts", "suricata.eve.capture_file", "suricata.eve.community_id", "suricata.eve.dest_ip",
+    "suricata.eve.direction", "suricata.eve.event_type", "suricata.eve.flow", "suricata.eve.in_iface", "suricata.eve.packet_info", "suricata.eve.pkt_src", "suricata.eve.proto",
+    "suricata.eve.src_ip", "suricata.eve.tc_progress", "suricata.eve.traffic", "suricata.eve.ts_progress",
+];
 
 /// Mapped fields the ingest pipeline copies a request's address, host or
 /// client text into. A canarytoken's address holds its id.
@@ -352,6 +401,10 @@ impl Fields {
                 if name == base {
                     fields.pairs.push(name.clone());
                 }
+            } else if matches!(kind.as_str(), "text" | "match_only_text" | "search_as_you_type") && !(events && below(name, OWN_TEXTS)) {
+                // A second way to read a field (`x.text`) has the field's text.
+                let field = name.rsplit_once('.').map(|(field, _)| field).filter(|field| mapped.contains_key(*field));
+                fields.texts.push(Text { name: name.clone(), source: field.unwrap_or(name).to_string() });
             } else {
                 kept.push(name.as_str());
                 if ORDERED_TYPES.contains(&kind.as_str()) {
@@ -372,7 +425,7 @@ impl Fields {
     }
 
     fn holds_nothing_hidden(&self) -> bool {
-        !self.hidden && self.flattened.is_empty() && self.pairs.is_empty()
+        !self.hidden && self.flattened.is_empty() && self.pairs.is_empty() && self.texts.is_empty()
     }
 
     fn root_of(&self, path: &str) -> Option<&str> {
@@ -519,6 +572,14 @@ impl Build<'_> {
     }
 
     fn leaf(&self, leaf: &Leaf) -> Result<Value, Refusal> {
+        // Also as the name of a key: a form's or a count's can be an address.
+        if asks_a_password(&leaf.literal()) || leaf.field.as_deref().is_some_and(asks_a_password) {
+            // The field a viewer may not ask is refused all the same.
+            return match leaf.field.as_deref().filter(|name| is_hidden(name)) {
+                Some(name) => Err(refused(name)),
+                None => Ok(nothing()),
+            };
+        }
         let Some(name) = leaf.field.as_deref() else {
             return Ok(self.without_field(leaf));
         };
@@ -549,6 +610,9 @@ impl Build<'_> {
         if self.fields.pairs.iter().any(|pair| pair == base) {
             return Ok(self.account_clause(leaf, base));
         }
+        if let Some(text) = self.fields.texts.iter().find(|text| text.name == name) {
+            return Ok(self.words_clause(leaf, &[text]));
+        }
         let clause = self.over(&leaf.raw, &[name], self.language.lenient);
         Ok(if below(name, REPEATING_FIELDS) && self.of == Some(Documents::Firings) { nothing() } else { clause })
     }
@@ -568,7 +632,32 @@ impl Build<'_> {
             clauses.push(self.records(leaf, &self.fields.flattened));
         }
         clauses.extend(self.fields.pairs.iter().map(|pair| self.account_clause(leaf, pair)));
+        let texts: Vec<&Text> = self.fields.texts.iter().collect();
+        if !texts.is_empty() {
+            clauses.push(self.words_clause(leaf, &texts));
+        }
         any(clauses)
+    }
+
+    /// A match on analysed fields, by words a viewer reads there: a word that
+    /// also stands outside every line with a typed password. More than words
+    /// (a phrase, `a-b`) matches only documents without such a line.
+    fn words_clause(&self, leaf: &Leaf, texts: &[&Text]) -> Value {
+        let texts: Vec<&Text> = texts.iter().copied().filter(|text| self.of != Some(Documents::Firings) || !below(&text.name, REPEATING_FIELDS)).collect();
+        if texts.is_empty() {
+            return nothing();
+        }
+        let names: Vec<&str> = texts.iter().map(|text| text.name.as_str()).collect();
+        let sources: Vec<String> = texts.iter().map(|text| text.source.clone()).collect();
+        let words = if leaf.kind == Kind::Words { leaf.words() } else { Vec::new() };
+        if words.is_empty() || words.iter().any(|word| !word.chars().all(char::is_alphanumeric)) {
+            return all(vec![self.over(&leaf.raw, &names, true), without_typed_passwords(&sources)]);
+        }
+        let clauses: Vec<Value> = words
+            .iter()
+            .map(|word| all(vec![self.over(word, &names, true), json!({"term": {value_field(Holds::Words, &sources, None, &start(word)): word}})]))
+            .collect();
+        if self.language.all_words { all(clauses) } else { any(clauses) }
     }
 
     /// A match on any value of the flattened records `roots`.
@@ -653,6 +742,16 @@ impl Build<'_> {
     }
 }
 
+/// The documents whose texts `sources` hold no typed password.
+fn without_typed_passwords(sources: &[String]) -> Value {
+    json!({"term": {value_field(Holds::NoPassword, sources, None, ""): NO_PASSWORD}})
+}
+
+/// A viewer's words in their order in one analysed field of a store.
+pub fn shown_phrase(field: &str, text: &str) -> Value {
+    all(vec![json!({"match_phrase": {field: text}}), without_typed_passwords(&[field.to_string()])])
+}
+
 // ---------------------------------------------------------------------------
 // Documents that are shown as they are stored
 // ---------------------------------------------------------------------------
@@ -716,6 +815,11 @@ enum Holds {
     Firing,
     /// The accounts of a list of pairs, and their words.
     Accounts,
+    /// The words of the texts at `roots`, without the lines that can hold a
+    /// typed password.
+    Words,
+    /// [`NO_PASSWORD`] when none of those texts has such a line.
+    NoPassword,
 }
 
 /// The name of the field that holds a document's shown values: those under
@@ -726,6 +830,8 @@ fn value_field(holds: Holds, roots: &[String], path: Option<&str>, needle: &str)
         Holds::AsStored => "as stored",
         Holds::Firing => "firing",
         Holds::Accounts => "accounts",
+        Holds::Words => "words",
+        Holds::NoPassword => NO_PASSWORD,
     };
     let hex = |text: &str| text.bytes().map(|byte| format!("{byte:02x}")).collect::<String>();
     format!("{VALUE_FIELD}{}.{}", hex(&json!({"holds": holds, "roots": roots, "path": path.unwrap_or("")}).to_string()), hex(needle))
@@ -764,6 +870,13 @@ fn define(body: &mut Value) {
     }
     for (n, (mut params, needles)) in used.values.into_iter().enumerate() {
         params["needles"] = if needles.iter().any(String::is_empty) { json!([]) } else { json!(needles) };
+        if params["holds"] == "words" || params["holds"] == NO_PASSWORD {
+            params["login"] = json!(LOGIN_OPEN);
+            params["names"] = json!(PASSWORD_LETTERS);
+            params["line_end"] = json!("\n");
+            body["runtime_mappings"][format!("{VALUE_FIELD}{n}")] = json!({"type": "keyword", "script": {"source": SHOWN_WORDS, "params": params}});
+            continue;
+        }
         params["hidden_kinds"] = json!(SECRET_KINDS);
         params["pair_lists"] = json!(PAIR_LIST_KEYS);
         params["token_length"] = json!(CANARY_ID_MIN_LEN);
@@ -835,6 +948,85 @@ def account = doc['honeypot.username'];
 String user = account.size() == 0 ? '' : account.value;
 int slash = user.indexOf('/'); if (slash >= 0) { user = user.substring(0, slash); }
 emit('login attempt [' + user + '/[redacted]] ' + (id.value == 'cowrie.login.success' ? 'succeeded' : 'failed'));
+"#;
+
+const NO_PASSWORD: &str = "no password";
+
+/// Letters every name of a parameter that `typed_password` reads has in it.
+const PASSWORD_LETTERS: &[&str] = &["pass", "pwd", "pw", "psw", "key", "token", "secret", "auth", "cookie", "sig"];
+
+/// The words of analysed fields, line by line. A line is left out whole when
+/// it can hold a typed password: wider than `typed_password`, never narrower.
+/// The tests have `risky` in Rust; keep the two alike.
+const SHOWN_WORDS: &str = r#"
+int hex(char c) { if (c >= (char)'0' && c <= (char)'9') { return c - (char)'0'; } if (c >= (char)'a' && c <= (char)'f') { return c - (char)'a' + 10; } return -1; }
+int code(String t, int from, int digits) {
+  if (from + digits > t.length()) { return -1; } int v = 0;
+  for (int i = from; i < from + digits; i++) { int h = hex(t.charAt(i)); if (h < 0) { return -1; } v = v * 16 + h; } return v;
+}
+String decoded(String t) {
+  StringBuilder b = new StringBuilder(); int i = 0; int n = t.length();
+  while (i < n) {
+    char c = t.charAt(i); int v = -1; int len = 1;
+    if (c == (char)'%') { v = code(t, i + 1, 2); len = 3; }
+    else if (c == (char)'\\' && i + 1 < n) {
+      char d = t.charAt(i + 1);
+      if (d == (char)'u') { v = code(t, i + 2, 4); len = 6; } else if (d == (char)'x') { v = code(t, i + 2, 2); len = 4; } else if (d == (char)'/') { v = 47; len = 2; }
+    }
+    if (v >= 0) { b.append(Character.toLowerCase((char)v)); i += len; } else { b.append(c); i++; }
+  }
+  return b.toString();
+}
+boolean named(char c) { return (c >= (char)'a' && c <= (char)'z') || (c >= (char)'0' && c <= (char)'9') || c == (char)'-' || c == (char)'_'; }
+boolean risky(String line, Map p) {
+  if (line.indexOf(p.login) >= 0) { return true; }
+  for (int n = 0; n < 3 && (line.indexOf('%') >= 0 || line.indexOf('\\') >= 0); n++) { line = decoded(line); }
+  int colon = line.indexOf(':'); int last = line.lastIndexOf(':');
+  if (colon >= 0 && line.lastIndexOf('@') > colon) { return true; }
+  int ask = line.indexOf('?');
+  if (ask >= 0 && line.lastIndexOf('=') > ask) { for (def name : p.names) { if (line.indexOf(name, ask) >= 0) { return true; } } }
+  int i = 0; int n = line.length();
+  while (i < n) {
+    if (line.charAt(i) != (char)'-' || (i > 0 && (named(line.charAt(i - 1)) || line.charAt(i - 1) == (char)'.' || line.charAt(i - 1) == (char)'/'))) { i++; continue; }
+    int from = i; while (i < n && named(line.charAt(i))) { i++; }
+    String name = line.substring(from, i);
+    if (name.startsWith('--') && (name.contains('pass') || name.contains('pwd'))) { return true; }
+    if (last >= from && (name.endsWith('u') || name.startsWith('-u') || name.endsWith('user'))) { return true; }
+  }
+  return false;
+}
+void texts(def node, String path, List out) {
+  if (node == null) { return; }
+  if (node instanceof List) { for (def item : node) { texts(item, path, out); } return; }
+  if (path == '') { if (!(node instanceof Map)) { out.add(node.toString()); } return; }
+  if (!(node instanceof Map)) { return; }
+  int cut = path.length();
+  while (cut > 0) { texts(node.get(path.substring(0, cut)), cut == path.length() ? '' : path.substring(cut + 1), out); cut = path.lastIndexOf('.', cut - 1); }
+}
+void words(String line, List needles, Set out) {
+  StringBuilder word = new StringBuilder();
+  for (int i = 0; i <= line.length(); i++) {
+    if (i < line.length() && Character.isLetterOrDigit(line.charAt(i))) { word.append(line.charAt(i)); continue; }
+    if (word.length() == 0) { continue; }
+    String w = word.toString(); word.setLength(0);
+    if (out.size() >= 100) { return; }
+    if (needles.size() == 0) { out.add(w); } else { for (def needle : needles) { if (w.contains(needle)) { out.add(w); break; } } }
+  }
+}
+Map p = params; List all = new ArrayList(); Set out = new LinkedHashSet();
+for (def root : p.roots) { texts(params._source, root, all); }
+for (def text : all) {
+  if (text.length() > 100000) { if (p.holds != 'words') { return; } continue; }
+  String low = text.toLowerCase(); int from = 0;
+  while (from <= low.length()) {
+    int end = low.indexOf(p.line_end, from); if (end < 0) { end = low.length(); }
+    String line = low.substring(from, end); from = end + 1;
+    if (risky(line, p)) { if (p.holds != 'words') { return; } continue; }
+    if (p.holds == 'words') { words(line, p.needles, out); }
+  }
+}
+if (p.holds != 'words') { emit(p.holds); return; }
+for (def w : out) { emit(w); }
 "#;
 
 /// The values of a document a viewer reads exactly as they are stored:
@@ -1016,6 +1208,13 @@ enum Node {
 }
 
 impl Node {
+    fn asks_a_password(&self) -> bool {
+        match self {
+            Node::Leaf(leaf) => asks_a_password(&leaf.literal()) || leaf.field.as_deref().is_some_and(asks_a_password),
+            Node::Group(parts) => parts.iter().any(|(_, part)| part.asks_a_password()),
+        }
+    }
+
     fn matches_in_part(&self) -> bool {
         match self {
             Node::Leaf(leaf) => leaf.matches_in_part(),
@@ -1465,6 +1664,146 @@ mod tests {
         Fields::new(&mapped(), true)
     }
 
+    /// As the live indices are: broken lines and Suricata's record are analysed.
+    fn mapped_texts() -> BTreeMap<String, String> {
+        let texts = [
+            ("message", "text"), ("message.keyword", "keyword"), ("suricata.eve.http.url", "text"), ("suricata.eve.http.url.keyword", "keyword"),
+            ("suricata.eve.alert.signature", "text"), ("suricata.eve.alert.signature.keyword", "keyword"), ("process.command_line", "keyword"),
+        ];
+        mapped().into_iter().chain(texts.map(|(name, kind)| (name.to_string(), kind.to_string()))).collect()
+    }
+
+    /// What somebody types with a password (`hush..`) in it. `CLIENT` is a name put
+    /// in later, so that no scanner reads the test data as a real login.
+    fn typed() -> Vec<String> {
+        [
+            "wget http://amber:P@h1.example/birch", "http://192.0.2.1/r?u=http://amber:P@h3.example/", "http://192.0.2.1/r?u=http%3A%2F%2Famber%3AP%40h3.example", "http://amber:P/x@h1.example/",
+            "amber:P@h1.example/a?next=http://192.0.2.2/", "http://192.0.2.1/,ftp://amber:P@h2.example/", "CLIENT -u amber:P http://192.0.2.1/", "CLIENT -sku 'amber:P x' http://192.0.2.1/",
+            "CLIENT -uamber:P http://192.0.2.1/", "CLIENT --proxy-user=amber:P http://192.0.2.1/", "wget --http-password=P http://192.0.2.1/", "http://192.0.2.1/a?n=1&key=P", "/login?user=a&passwd=P",
+            "CLIENT %2Du amber:P http://192.0.2.1/", "http:\\/\\/amber:P\\u0040192.0.2.1/", "wget \"http://amber:P P@h1.example/\"", "sip:100:P@h1.example", "http://192.0.2.1/a?p%61ssword=P",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(n, text)| text.replace('P', &format!("hush{}", 50 + n)).replace("CLIENT", &["cu", "rl"].concat()))
+        .collect()
+    }
+
+    /// `risky` of [`SHOWN_WORDS`].
+    fn risky(line: &str) -> bool {
+        let mut line = line.to_lowercase();
+        if line.contains(LOGIN_OPEN) {
+            return true;
+        }
+        for _ in 0..3 {
+            let chars: Vec<char> = line.chars().collect();
+            let code = |from: usize, digits: usize| -> Option<u32> { chars.get(from..from + digits)?.iter().try_fold(0, |value, c| Some(value * 16 + c.to_digit(16)?)) };
+            let (mut read, mut at) = (String::new(), 0);
+            while at < chars.len() {
+                let (value, length) = match (chars[at], chars.get(at + 1)) {
+                    ('%', _) => (code(at + 1, 2), 3),
+                    ('\\', Some('u')) => (code(at + 2, 4), 6),
+                    ('\\', Some('x')) => (code(at + 2, 2), 4),
+                    ('\\', Some('/')) => (Some(47), 2),
+                    _ => (None, 1),
+                };
+                match value {
+                    Some(value) => {
+                        read.extend(char::from_u32(value).unwrap_or('\u{fffd}').to_lowercase());
+                        at += length;
+                    }
+                    None => {
+                        read.push(chars[at]);
+                        at += 1;
+                    }
+                }
+            }
+            line = read;
+        }
+        if line.find(':').is_some_and(|colon| line.rfind('@').is_some_and(|at| at > colon)) {
+            return true;
+        }
+        if line.find('?').is_some_and(|ask| line[ask..].contains('=') && PASSWORD_LETTERS.iter().any(|name| line[ask..].contains(name))) {
+            return true;
+        }
+        let named = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_');
+        let mut before = None;
+        for (at, c) in line.char_indices() {
+            let opens = c == '-' && !before.is_some_and(|c| named(c) || matches!(c, '.' | '/'));
+            before = Some(c);
+            if !opens {
+                continue;
+            }
+            let name = line[at..].split(|c| !named(c)).next().unwrap_or("");
+            if name.starts_with("--") && (name.contains("pass") || name.contains("pwd")) {
+                return true;
+            }
+            if line[at..].contains(':') && (name.ends_with('u') || name.starts_with("-u") || name.ends_with("user")) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The lines left out of a search are more than those a viewer reads changed.
+    #[test]
+    fn a_line_with_a_typed_password_is_never_read() {
+        let parts = [
+            "http://", "ftp:/", "a", "u1", "pw", ":", "@", "/", "?", "&", "=", "#", " ", " -u ", "-U", "--user", "--password", "=", "key", "token", "password", "%40", "%3A", "%2F", "%2D", "%253a",
+            "\\u0040", "\\/", "\\", "\"", "'", "`", "80", ",", ";", "<", "\t", "%20", "[", "]", "-", "é",
+        ];
+        let (mut seed, mut changed) = (7_u64, 0);
+        let mut pick = |most: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize % most
+        };
+        for _ in 0..200_000 {
+            let text: String = (0..2 + pick(9)).map(|_| parts[pick(parts.len())]).collect();
+            if typed_password::without(&text).is_some() {
+                changed += 1;
+                assert!(risky(&text), "{text}");
+            }
+        }
+        assert!(changed > 5_000, "{changed}");
+        for text in typed() {
+            assert!(risky(&text) && !typed_password::without(&text).unwrap().contains("hush"), "{text}");
+        }
+        for text in ["wget http://192.0.2.1:8080/x.sh", "GET /a?b=1 HTTP/1.1", "User-Agent: Mozilla/5.0 (X11; rv:109.0)", "Host: 192.0.2.1:80", "root@svr04"] {
+            assert!(!risky(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_typed_password_cannot_be_asked_for() {
+        let fields = Fields::new(&mapped_texts(), true);
+        for text in typed() {
+            let quoted = format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""));
+            assert_eq!(viewer_clause(&quoted, EVENTS, &fields).unwrap(), nothing(), "{text}");
+            assert_eq!(viewer_clause(&format!("honeypot.command:{quoted}"), EVENTS, &fields).unwrap(), nothing(), "{text}");
+            for clause in [json!({"term": {"process.command_line": text}}), json!({"term": {"Key": {"value": text}}}), json!({"match_phrase": {"message": {"query": text}}}), as_typed(&quoted, STORES)] {
+                let mut body = json!({"query": {"bool": {"filter": [clause.clone()]}}});
+                settled(&mut body, true).unwrap();
+                assert_eq!(body["query"]["bool"]["filter"][0], nothing(), "{text}");
+                let mut body = clause.clone();
+                settled(&mut body, false).unwrap();
+                assert_eq!(body, clause, "an administrator asks for anything");
+            }
+            let mut body = json!({"terms": {"url.path": [text, "/birch"]}});
+            settled(&mut body, true).unwrap();
+            assert_eq!(body, json!({"terms": {"url.path": ["/birch"]}}));
+        }
+        for text in ["honeypot.seen.http\\:\\/\\/amber\\:hush50\\@h1.example:1", "_exists_:\"honeypot.seen.http://amber:hush50@h1.example\""] {
+            assert_eq!(viewer_clause(text, EVENTS, &fields).unwrap(), nothing(), "{text}");
+        }
+        // An analysed field is searched by the words left of it, its own second
+        // reading and a rule's words as they are stored.
+        assert_eq!(fields.texts.iter().map(|text| text.name.as_str()).collect::<Vec<_>>(), ["message", "suricata.eve.http.url"]);
+        let clause = viewer_clause("birch", EVENTS, &fields).unwrap().to_string();
+        assert!(clause.contains("suricata.eve.alert.") && clause.contains(VALUE_FIELD));
+        let list = store(&[("Message", "text"), ("Command", "keyword"), ("Command.text", "text")]);
+        assert_eq!(list.texts.iter().map(|text| text.source.as_str()).collect::<Vec<_>>(), ["Command", "Message"]);
+        assert!(viewer_clause("birch", STORES, &list).unwrap().to_string().contains(VALUE_FIELD));
+    }
+
     fn store(fields: &[(&str, &str)]) -> Fields {
         Fields::new(&fields.iter().map(|(name, kind)| (name.to_string(), kind.to_string())).collect(), false)
     }
@@ -1821,6 +2160,7 @@ mod tests {
                 "form": {"session_id": "hush16", "comment": "quince"}, "body": "user=nettle&password=hush17"})),
         ];
         docs.push(record("another-decoy", json!({"content": "hush30 walnut", "session_token": "hush31", "headers": {"cookie": "hush32", "x-api-key": "hush33"}, "queue": "yew"})));
+        docs.push(record("syslog", json!({"event": "message", "format": "rfc5424", "content": "<134>1 - host.example app - - - hush44 rowan", "content_bytes": 44})));
         docs.push(record("multipot", json!({"proto": "hl7", "event": "message", "data": "hush34"})));
         docs.push(record("zeek", json!({"note": "plain"})));
         docs.last_mut().unwrap()["zeek"] = json!({"cookie": "hush36", "payload": "hush37", "uri": "/yew"});
@@ -1858,23 +2198,39 @@ mod tests {
         };
         send(reqwest::Method::DELETE, format!("/{INDEX}"), Value::Null).await;
         let mut properties = json!({});
-        for (name, kind) in mapped() {
+        for (name, kind) in mapped_texts() {
+            if let Some(field) = name.strip_suffix(".keyword") {
+                let path = format!("/{}/fields", field.replace('.', "/properties/"));
+                let parent = path.split('/').skip(1).fold(&mut properties, |at, part| &mut at[part]);
+                *parent = json!({"keyword": {"type": kind}});
+                continue;
+            }
             let path = format!("/{}", name.replace('.', "/properties/"));
             let mut at = &mut properties;
             for part in path.split('/').skip(1) {
                 at = &mut at[part];
             }
-            *at = json!({"type": kind});
+            at["type"] = json!(kind);
         }
         let created = send(reqwest::Method::PUT, format!("/{INDEX}"), json!({"mappings": {"dynamic": false, "properties": properties}})).await;
         assert_eq!(created["acknowledged"], true, "{created}");
-        let docs = planted();
+        let mut docs = planted();
+        let of_records = docs.len();
+        for text in typed() {
+            for sensor in ["cowrie", "another"] {
+                docs.push(json!({"@timestamp": "2026-01-01T00:00:00Z", "event": {"sensor": sensor}, "process": {"command_line": text},
+                    "honeypot": {"sensor": sensor, "command": text, "message": format!("CMD: {text}")}}));
+            }
+            docs.push(json!({"@timestamp": "2026-01-01T00:00:00Z", "event": {"sensor": "suricata"}, "message": format!("aspen\n{text}\nlinden tree"),
+                "suricata": {"eve": {"http": {"url": [text]}, "alert": {"signature": "ET POLICY hawthorn"}}}}));
+        }
+        docs.push(json!({"@timestamp": "2026-01-01T00:00:00Z", "event": {"sensor": "suricata"}, "message": "GET /rowanberry tree", "suricata": {"eve": {"http": {"url": "/rowanberry/tree"}}}}));
         for (n, doc) in docs.iter().enumerate() {
             let stored = send(reqwest::Method::PUT, format!("/{INDEX}/_doc/{n}?refresh=true"), doc.clone()).await;
             assert_eq!(stored["result"], "created", "{stored}");
         }
 
-        let fields = events();
+        let fields = Fields::new(&mapped_texts(), true);
         let in_record = |path: &str| fields.root_of(path).is_some();
         let quoted = |text: &str| format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""));
         let mut wrong = Vec::new();
@@ -1919,10 +2275,35 @@ mod tests {
                 }
             }
         }
+        // In every other field, over all documents at once.
+        let several = typed().len();
+        let mut asked: Vec<(String, usize)> = Vec::new();
+        for (n, text) in typed().iter().enumerate() {
+            for hidden in [format!("hush{}", 50 + n), quoted(&format!("hush{}", 50 + n)), quoted(&format!("amber:hush{}", 50 + n)), quoted(text)] {
+                for field in ["", "message:", "message.keyword:", "suricata.eve.http.url:", "suricata.eve.http.url.keyword:", "process.command_line:", "honeypot.command:"] {
+                    asked.push((format!("{field}{hidden}"), 0));
+                }
+            }
+        }
+        asked.extend([
+            ("aspen".to_string(), several), ("message:linden".to_string(), several), ("hawthorn".to_string(), several), ("aspen AND hawthorn AND hush50".to_string(), 0),
+            ("aspen NOT hush50".to_string(), several), ("\"linden tree\"".to_string(), 0), ("\"rowanberry tree\"".to_string(), 1), ("Rowanberry".to_string(), 1),
+            ("suricata.eve.http.url:rowanberry".to_string(), 1),
+        ]);
+        for (text, wanted) in asked {
+            let mut body = json!({"query": viewer_clause(&text, EVENTS, &fields).unwrap()});
+            settle(&mut body).unwrap();
+            define(&mut body);
+            let answer = send(reqwest::Method::POST, format!("/{INDEX}/_search"), body).await;
+            if answer["hits"]["total"]["value"] != wanted {
+                wrong.push(format!("{text}: {} instead of {wanted}: {}", answer["hits"]["total"]["value"], answer["error"]["failed_shards"][0]["reason"]));
+            }
+        }
+        assert_eq!(docs.len(), of_records + 3 * several + 1);
         // Changed values are found by what is left of them.
         // Of a canarytoken firing nothing but its time and source is read.
         for (text, wanted) in [("\"login attempt [amber/[redacted]] failed\"", 1), ("honeypot.command:\"cat birch\"", 1), ("zeek.uri:\"/yarrow\"", 1), ("honeypot.username:amber", 1),
-            ("honeypot.many.k149:value149", 1), ("honeypot.many.k148:value149", 0), ("value149", 1), ("larch", 0), ("_exists_:honeypot.memo", 0), ("_exists_:honeypot.command", 1),
+            ("honeypot.many.k149:value149", 1), ("honeypot.many.k148:value149", 0), ("value149", 1), ("larch", 0), ("_exists_:honeypot.memo", 0), ("_exists_:honeypot.command", 1 + 2 * several),
             ("@timestamp:[2026-01-01 TO 2026-01-02]", docs.len()), ("@timestamp:>2026-01-02", 0)] {
             let mut body = json!({"query": viewer_clause(text, EVENTS, &fields).unwrap()});
             settle(&mut body).unwrap();
