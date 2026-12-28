@@ -118,3 +118,12 @@ def test_every_worker_loop_runs_once():
     assert len(loops) == len(set(loops))
     known = (ROOT / "backend-service/src/worker.rs").read_text()
     assert [loop for loop in loops if f'"{loop}"' not in known] == []
+
+
+def test_both_writers_of_the_audit_file_keep_as_many_files():
+    """One lowering it would delete what the other keeps (APIARY#4694)."""
+    keep = {
+        API["services"][name]["environment"]["DASHBOARD_AUDIT_KEEP_FILES"]
+        for name in ("api", "mounted")
+    }
+    assert len(keep) == 1 and 1 <= int(keep.pop()) <= 100

@@ -783,6 +783,8 @@ pub async fn render_definition_to_stored(
     let mut names_canary = tells(format!("{def:?}"));
     let mut drawn_from = |input: &dyn std::fmt::Debug| names_canary |= tells(format!("{input:?}"));
 
+    // What a payload report was made from and would lose with the next lookup.
+    let mut evidence = None;
     let pdf = match template.kind {
         ReportTemplateKind::Sandbox => {
             let job = def.scope.job.trim();
@@ -825,6 +827,11 @@ pub async fn render_definition_to_stored(
                 .map(|json| json.0)
                 .unwrap_or(Value::Null);
             drawn_from(&(hash, &inventory, &analysis, &detail.yara, &sandbox_runs, &github_analysis));
+            let sha256 = std::iter::once(hash).chain(inventory["sha256"].as_str()).find(|h| h.len() == 64);
+            if let Some(sha256) = sha256 {
+                let kept = crate::report_evidence::snapshot(state, sha256).await;
+                evidence = Some(serde_json::to_string(&kept).map_err(|e| e.to_string())?);
+            }
             crate::report_pdf::render_payload_pdf(
                 hash,
                 &inventory,
@@ -864,6 +871,7 @@ pub async fn render_definition_to_stored(
         },
         pdf,
         occurrence,
+        evidence,
     )
     .await
     .map_err(|e| e.to_string())

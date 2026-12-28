@@ -69,8 +69,8 @@ pub(crate) fn freeze(body: &mut Value, cutoff: DateTime<Utc>) {
 #[derive(Clone, Copy, PartialEq)]
 enum Coverage {
     All,
-    /// The live answer, up to its cap.
-    Busiest,
+    /// This many, the ones with the most events.
+    Busiest(u64),
     /// The worker has not counted all of this many yet.
     Filling(u64),
 }
@@ -122,7 +122,11 @@ pub(crate) async fn recent(state: &AppState, wanted: &Wanted<'_>) -> Option<Rows
 /// without them the busiest addresses read live, marked as truncated.
 pub(crate) async fn list(state: &AppState, wanted: &Wanted<'_>) -> Result<Listing, (StatusCode, String)> {
     if let Some(Rows { rows, matched, unique, sessions, logins, summary }) = stored(state, wanted, chrono::Duration::hours(OLDEST_HOURS)).await {
-        let coverage = if summary.complete { Coverage::All } else { Coverage::Filling(summary.sources) };
+        let (coverage, unique) = match summary.complete {
+            true if summary.found > summary.sources => (Coverage::Busiest(summary.sources), summary.found),
+            true => (Coverage::All, unique),
+            false => (Coverage::Filling(summary.sources), unique),
+        };
         let countries = country_totals(&summary.countries);
         return Ok(Listing { rows, matched, unique, sessions, logins, coverage, countries, as_of: summary.as_of });
     }
@@ -142,13 +146,18 @@ pub(crate) async fn list(state: &AppState, wanted: &Wanted<'_>) -> Result<Listin
     }
     let listed = aggregates::sources_page(&result, 0, aggregates::SOURCES_CAP);
     let (sessions, logins) = listed.rows.iter().fold((0, 0), |sum, row| (sum.0 + row.sessions, sum.1 + row.logins));
-    let coverage = if listed.truncated { Coverage::Busiest } else { Coverage::All };
+    let coverage = if listed.truncated { Coverage::Busiest(aggregates::SOURCES_CAP.min(listed.total_unique)) } else { Coverage::All };
     let countries = country_totals(&result["aggregations"]["source_events"]);
     let mut rows = listed.rows;
     rows.retain(|row| matches(row, wanted.text) && !dashboard::listed(wanted.without, &row.ip));
     let matched = rows.len() as u64;
     let rows = rows.into_iter().skip(wanted.from).take(wanted.size).collect();
     Ok(Listing { rows, matched, unique: listed.total_unique, sessions, logins, coverage, countries, as_of })
+}
+
+/// The addresses a list leaves out for this caller: our own, for a viewer.
+pub(crate) fn hidden() -> Vec<String> {
+    if crate::credential_view::accounts_only() { dashboard::self_networks() } else { Vec::new() }
 }
 
 /// The operator's text as the list compares it.
@@ -264,9 +273,9 @@ fn summary(listing: &Listing, map: &Map, needle: &str, page: usize, size: usize)
     note.push_str(&format!(" The map shows up to 500 locations over {} hours. Session numbers are estimates.", map.hours));
     match listing.coverage {
         Coverage::All => {}
-        Coverage::Busiest => note.push_str(&format!(
+        Coverage::Busiest(listed) => note.push_str(&format!(
             " The busiest {} of {} sources are listed. The filter, sessions and logins cover those sources.",
-            display::count(aggregates::SOURCES_CAP.min(unique)),
+            display::count(listed),
             display::count(unique),
         )),
         Coverage::Filling(all) => note.push_str(&format!(
@@ -370,10 +379,11 @@ async fn answer(
     let size = q.size.unwrap_or(PAGE_SIZE).clamp(1, MAX_PAGE_SIZE);
     let subject = verified.as_ref().map(|Extension(v)| v.subject.as_str());
     let needle = needle(q.q.as_deref());
-    let page = q.page.unwrap_or(1).clamp(1, source_rows::LAST_ROW / size);
+    let page = q.page.unwrap_or(1).clamp(1, source_rows::MAX_SOURCES / size);
+    let hidden = hidden();
     let read = |page: usize| {
-        let (state, text) = (&state, needle.as_str());
-        async move { list(state, &Wanted { text, from: (page - 1) * size, size, ..Default::default() }).await }
+        let (state, text, without) = (&state, needle.as_str(), hidden.as_slice());
+        async move { list(state, &Wanted { text, without, from: (page - 1) * size, size, ..Default::default() }).await }
     };
     let points = dashboard::dashboard(State(state.clone()), Query(DashboardQuery { parts: Some("map_points".into()) }));
     let (listing, points, time) =

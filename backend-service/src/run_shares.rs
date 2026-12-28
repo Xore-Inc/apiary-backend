@@ -12,6 +12,10 @@ use serde_json::{json, Value};
 
 use crate::workbench_domain::{WorkbenchRun, RunShare};
 
+/// The revision of what a shared report may show (APIARY#4699); raise it when
+/// `redacted_view` shows something new.
+pub const POLICY_REVISION: u32 = 1;
+
 pub const MIN_EXPIRY_DAYS: u32 = 1;
 pub const MAX_EXPIRY_DAYS: u32 = 30;
 pub const MAX_LABEL_CHARS: usize = 80;

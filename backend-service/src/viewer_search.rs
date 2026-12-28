@@ -40,7 +40,7 @@ use axum::http::StatusCode;
 use serde_json::{json, Value};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 
-use crate::credential_view::{accounts_only, is_secret_key, CANARY_ID_MIN_LEN, FIRING_KEYS, PAIR_LIST_KEYS, SECRET_KINDS};
+use crate::credential_view::{accounts_only, is_hidden_name, is_secret_key, ACCESS_NAMES, CANARY_ID_MIN_LEN, MESSAGE_NAMES, FIRING_KEYS, PAIR_LIST_KEYS, SECRET_KINDS};
 use crate::secrets_boundary::{BODY_FIELDS, CREDENTIAL_SENSORS, ENVELOPE_FIELDS, REDACT_KEYS, REDACT_MARKER, SECRET_HEADERS};
 use crate::AppState;
 
@@ -297,8 +297,11 @@ fn refused(field: &str) -> Refusal {
 
 /// Whether a field's content is kept from a viewer: one of the names in its
 /// path is a password's.
+/// The names of #90 and of messages count only inside a sensor's record: a
+/// store's own `content` or `token` is not a captured one.
 fn is_hidden(path: &str) -> bool {
     path.split('.').any(is_secret_key)
+        || path.strip_prefix("honeypot.").or_else(|| path.strip_prefix("zeek.")).is_some_and(|rest| rest.trim_end_matches(".keyword").split('.').any(is_hidden_name))
 }
 
 // ---------------------------------------------------------------------------
@@ -675,11 +678,15 @@ const TELLING_KEYS: &[&str] = &[
     "honeypot.token", "honeypot.token_type", "zeek.password", "zeek.passwd", "portbridge.password", "huginn.password",
     // dionaea's SIP calls: their parameter names are the caller's.
     "honeypot.data.call_id", "honeypot.data.method", "honeypot.data.from.uri.host", "honeypot.data.to.uri.host", "honeypot.data.contact.uri.host",
+    // Messages and captured access values (#90) that these sensors write; HL7's
+    // message is in `data`, which `plain` leaves out by its protocol.
+    "honeypot.content", "honeypot.sip_message", "honeypot.payload", "zeek.payload", "zeek.cookie",
 ];
 
 /// Documents whose every value a viewer reads as it is stored.
 fn plain() -> Value {
-    let telling: Vec<Value> = TELLING_KEYS.iter().map(|key| json!({"exists": {"field": key}})).collect();
+    let mut telling: Vec<Value> = TELLING_KEYS.iter().map(|key| json!({"exists": {"field": key}})).collect();
+    telling.push(json!({"term": {"honeypot.proto": "hl7"}}));
     json!({"bool": {"filter": [{"terms": {"event.sensor": FIXED_KEY_SENSORS}}], "must_not": telling}})
 }
 
@@ -770,6 +777,8 @@ fn define(body: &mut Value) {
         params["headers"] = json!(SECRET_HEADERS);
         params["bodies"] = json!(BODY_FIELDS);
         params["marker"] = json!(REDACT_MARKER);
+        params["access"] = json!(ACCESS_NAMES);
+        params["messages"] = json!(MESSAGE_NAMES);
         params["login"] = json!(LOGIN_OPEN);
         params["firing_keys"] = json!(FIRING_KEYS);
         body["runtime_mappings"][format!("{VALUE_FIELD}{n}")] = json!({"type": "keyword", "script": {"source": SHOWN_VALUES, "params": params}});
@@ -840,6 +849,10 @@ emit('login attempt [' + user + '/[redacted]] ' + (id.value == 'cowrie.login.suc
 const SHOWN_VALUES: &str = r#"
 boolean secretKey(String k) {
   return k == 'pass' || k == 'passwd' || k == 'pwd' || k.endsWith('password') || k.endsWith('passwords') || k.endsWith('_pass') || k.endsWith('_pwd') || k.endsWith('_passwd');
+}
+boolean accessName(String k, List names) {
+  k = k.replace('-', '_'); if (k.endsWith('_b64')) { k = k.substring(0, k.length() - 4); }
+  for (def n : names) { if (k == n || k.endsWith('_' + n)) { return true; } } return false;
 }
 boolean holds(List words, String k) { for (def w : words) { if (k.contains(w)) { return true; } } return false; }
 int hex(char c) { if (c >= (char)'0' && c <= (char)'9') { return c - (char)'0'; } if (c >= (char)'a' && c <= (char)'f') { return c - (char)'a' + 10; } if (c >= (char)'A' && c <= (char)'F') { return c - (char)'A' + 10; } return -1; }
@@ -934,6 +947,10 @@ void walk(def node, String path, String key, int depth, boolean pairs, boolean h
     for (def e : node.entrySet()) {
       String name = e.getKey(); String low = name.toLowerCase(); def child = e.getValue(); boolean plain = false;
       if (secretKey(low)) { continue; }
+      if (s.record && !p.marker.equals(child)) {
+        if (accessName(low, p.access)) { continue; }
+        if (child instanceof String && (p.messages.contains(name) || name == 'payload' || (name == 'data' && 'hl7'.equals(node.get('proto'))))) { continue; }
+      }
       if (p.hidden_kinds.contains(low) && (child instanceof Map || child instanceof List)) { continue; }
       if (s.token && depth == 0 && !p.firing_keys.contains(name)) { continue; }
       if (s.ids.size() > 0) { boolean named = false; for (def id : s.ids) { if (low.contains(id)) { named = true; } } if (named && p.holds != 'firing') { continue; } }
@@ -949,7 +966,7 @@ void walk(def node, String path, String key, int depth, boolean pairs, boolean h
   else { leaf(node.toString(), path, key, pairs, s, p, out); }
 }
 Map src = params._source; Map p = params; Set out = new LinkedHashSet();
-def hp = src.get('honeypot'); Map s = new HashMap(); s.decoy = false; s.token = false; s.pairMode = p.holds == 'accounts'; boolean firing = p.holds == 'firing'; s.ids = new ArrayList();
+def hp = src.get('honeypot'); Map s = new HashMap(); s.decoy = false; s.token = false; s.record = false; s.pairMode = p.holds == 'accounts'; boolean firing = p.holds == 'firing'; s.ids = new ArrayList();
 if (hp instanceof Map) {
   def event = src.get('event'); def one = event instanceof Map ? event.get('sensor') : null; def two = hp.get('sensor');
   s.decoy = hp.get('credential_status') != null || p.decoys.contains(one) || p.decoys.contains(two);
@@ -959,8 +976,8 @@ if (hp instanceof Map) {
 if (firing && !s.token) { return; }
 for (def root : p.roots) {
   def node = src.get(root); if (node == null || (s.token && !firing && root == 'honeypot')) { continue; }
-  boolean record = root == 'honeypot'; Map scope = s;
-  if (!record) { scope = new HashMap(s); scope.decoy = false; scope.token = false; }
+  boolean record = root == 'honeypot'; Map scope = new HashMap(s); scope.record = record || root == 'zeek';
+  if (!record) { scope.decoy = false; scope.token = false; }
   walk(node, root, root, 0, false, false, scope, p, out);
 }
 int count = 0; for (def v : out) { if (count++ < 100) { emit(v); } }
@@ -1767,7 +1784,7 @@ mod tests {
     #[test]
     fn the_shortcut_keys_are_never_changed_for_a_viewer() {
         for key in SHOWN_KEYS {
-            assert!(!is_secret_key(key) && !PAIR_LIST_KEYS.contains(key) && !BODY_FIELDS.contains(key) && !CANARY_ID_KEYS.contains(key), "{key}");
+            assert!(!is_hidden_name(key) && !PAIR_LIST_KEYS.contains(key) && !BODY_FIELDS.contains(key) && !CANARY_ID_KEYS.contains(key), "{key}");
             assert!(ENVELOPE_FIELDS.contains(key) || !REDACT_KEYS.iter().any(|word| key.contains(word)), "{key}");
         }
     }
@@ -1807,6 +1824,11 @@ mod tests {
             record("http-honeypot", json!({"username": "nettle", "password": "hush14", "path": "/oak", "headers": {"Cookie": "hush15", "Accept": "poplar"},
                 "form": {"session_id": "hush16", "comment": "quince"}, "body": "user=nettle&password=hush17"})),
         ];
+        docs.push(record("another-decoy", json!({"content": "hush30 walnut", "session_token": "hush31", "headers": {"cookie": "hush32", "x-api-key": "hush33"}, "queue": "yew"})));
+        docs.push(record("multipot", json!({"proto": "hl7", "event": "message", "data": "hush34"})));
+        docs.push(record("zeek", json!({"note": "plain"})));
+        docs.last_mut().unwrap()["zeek"] = json!({"cookie": "hush36", "payload": "hush37", "uri": "/yew"});
+        docs.push(record("sentrypeer", json!({"sip_message": "hush35", "sip_method": "MESSAGE"})));
         for body in [
             "user=rowan&password=[redacted]&next=%2F", "user=rowan&%70assword=hush18", "csrf_token\"[redacted]&:hush19", "%70asswordspin \"hush20\"", "compass=sorrel",
             "{\"p\\u0061ssword\":\"hush27\"}", "x\\npassword=hush28", "user\\u003dbob\\u0026password\\u003dhush29",

@@ -101,15 +101,17 @@ pub async fn sources(
     }
     // APIARY#5013: the worker's rows while they are recent; otherwise the live
     // aggregation of the busiest.
+    let hidden = crate::sources_list::hidden();
     let wanted = Wanted {
-        from: q.offset.min(source_rows::LAST_ROW as u64 - SOURCES_CAP) as usize,
+        without: &hidden,
+        from: q.offset.min(source_rows::MAX_SOURCES as u64 - SOURCES_CAP) as usize,
         size: q.size.min(SOURCES_CAP) as usize,
         ..Default::default()
     };
     let mut page = match crate::sources_list::recent(&state, &wanted).await {
         Some(found) => SourcesPage {
-            total_unique: found.unique,
-            truncated: found.unique > q.offset.saturating_add(found.rows.len() as u64),
+            total_unique: found.summary.found,
+            truncated: found.summary.found > q.offset.saturating_add(found.rows.len() as u64),
             rows: found.rows,
         },
         None => {
@@ -117,6 +119,7 @@ pub async fn sources(
             sources_page(&state.es.search(sources_body(size)).await.map_err(bad_gateway)?, q.offset, size)
         }
     };
+    page.rows.retain(|row| !crate::dashboard::listed(&hidden, &row.ip));
     for row in &mut page.rows {
         row.org = None;
     }

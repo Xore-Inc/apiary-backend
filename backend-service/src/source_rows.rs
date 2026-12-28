@@ -16,6 +16,10 @@
 //! Each changed address is counted over the whole window, never added up from
 //! parts: a session can span two days, and distinct counts cannot be summed.
 //!
+//! The list has a ceiling, because anybody can make up source addresses: it
+//! keeps the busiest [`MAX_SOURCES`] and the summary says how many were
+//! `found`. A walk over more than its time ends the cycle.
+//!
 //! One state for every reader: the index has one shard and never refreshes by
 //! itself. The cycle writes the rows, then the summary with the window's end
 //! and the country totals, and makes all of it visible with one refresh. A
@@ -39,19 +43,32 @@ pub(crate) const INDEX: &str = "dashboard-sources-v1";
 pub(crate) const SUMMARY: &str = "summary";
 pub(crate) const SOURCE: &str = "source";
 
+/// The addresses the list holds, the busiest of the window.
+pub(crate) const MAX_SOURCES: usize = 100_000;
 /// Addresses per search for the edges. Elasticsearch answers at most 65,536
 /// buckets, and each search reads the whole window whatever its size.
 const EDGES_PER_SEARCH: usize = 60_000;
 /// Addresses counted per search, each with up to 30 sensors.
 const COUNTED_PER_SEARCH: usize = 1000;
-/// How far a list can be paged.
-pub(crate) const LAST_ROW: usize = 2_000_000;
 /// No address and no provider name is longer.
 const LONGEST_TEXT: usize = 256;
 const STORED_PER_PAGE: u64 = 10_000;
 /// How long one cycle counts. What is left (a first fill, a long pause of the
 /// worker) follows in the next one; until then the summary is not `complete`.
 const COUNT_BUDGET: Duration = Duration::from_secs(240);
+/// How long one cycle walks over the addresses. At about 3 s a search this
+/// covers some 6 million; past it the last state stays.
+const WALK_BUDGET: Duration = Duration::from_secs(300);
+
+/// What one cycle may take.
+#[derive(Clone, Copy)]
+pub(crate) struct Limits {
+    pub(crate) keep: usize,
+    pub(crate) walk: Duration,
+    pub(crate) count: Duration,
+}
+
+pub(crate) const LIMITS: Limits = Limits { keep: MAX_SOURCES, walk: WALK_BUDGET, count: COUNT_BUDGET };
 
 /// The index as the worker creates it. `address` and `org_search` answer a
 /// part of a name, `ip` the order of addresses.
@@ -62,7 +79,7 @@ fn index_body() -> Value {
             "index.number_of_replicas": 0,
             "index.refresh_interval": "-1",
             // The list is paged to its end; the default stops at 10,000.
-            "index.max_result_window": LAST_ROW
+            "index.max_result_window": MAX_SOURCES
         },
         "mappings": {"dynamic": "strict", "properties": {
             "kind": {"type": "keyword"},
@@ -81,6 +98,7 @@ fn index_body() -> Value {
             "as_of": {"type": "date"},
             "complete": {"type": "boolean"},
             "sources": {"type": "long"},
+            "found": {"type": "long"},
             "countries": {"type": "object", "enabled": false}
         }}
     })
@@ -112,8 +130,30 @@ fn millis(text: &Value) -> Option<i64> {
     Some(DateTime::parse_from_rfc3339(text.as_str()?).ok()?.timestamp_millis())
 }
 
-/// Country totals and the edges of every address of the window.
-async fn window(state: &AppState, cutoff: DateTime<Utc>) -> anyhow::Result<(Value, HashMap<String, Edges>)> {
+/// Leaves the `keep` addresses with the most events; equal ones in the order
+/// of their text, so that the same addresses stay in every cycle.
+fn busiest(edges: &mut HashMap<String, Edges>, keep: usize) {
+    if edges.len() <= keep {
+        return;
+    }
+    let mut all: Vec<_> = edges.drain().collect();
+    all.select_nth_unstable_by(keep, |(a, x), (b, y)| y.events.cmp(&x.events).then_with(|| a.cmp(b)));
+    all.truncate(keep);
+    edges.extend(all);
+}
+
+/// What the window holds.
+struct Window {
+    countries: Value,
+    /// The busiest addresses, and how many there are in all.
+    edges: HashMap<String, Edges>,
+    found: usize,
+}
+
+/// Country totals and the edges of the window's addresses. Never holds more
+/// than twice the ceiling and one answer.
+async fn window(state: &AppState, cutoff: DateTime<Utc>, limits: Limits) -> anyhow::Result<Window> {
+    let clock = Instant::now();
     let mut body = aggregates::sources_body(1);
     crate::sources_list::freeze(&mut body, cutoff);
     let aggs = body["aggs"].as_object_mut().unwrap();
@@ -128,23 +168,30 @@ async fn window(state: &AppState, cutoff: DateTime<Utc>) -> anyhow::Result<(Valu
         "aggs": {"first": {"min": {"field": "@timestamp"}}, "last": {"max": {"field": "@timestamp"}}}
     }});
     let mut edges = HashMap::new();
+    let mut found = 0;
     loop {
         let answer = state.es.complete_aggregation(body.clone()).await?;
         whole(&answer)?;
         let ips = &answer["aggregations"]["ips"];
         let buckets = ips["buckets"].as_array().ok_or_else(|| anyhow::anyhow!("missing source buckets"))?;
-        let known = edges.len();
+        found += buckets.len();
         for bucket in buckets {
             let ip = bucket["key"]["ip"].as_str().ok_or_else(|| anyhow::anyhow!("missing source address"))?;
             let time = |edge: &str| millis(&bucket[edge]["value_as_string"]).ok_or_else(|| anyhow::anyhow!("source without {edge}"));
             let events = bucket["doc_count"].as_u64().unwrap_or_default();
             edges.insert(ip.to_owned(), Edges { events, first: time("first")?, last: time("last")? });
         }
-        if buckets.len() < EDGES_PER_SEARCH {
-            return Ok((totals["aggregations"]["source_events"].clone(), edges));
+        let last = buckets.len() < EDGES_PER_SEARCH;
+        if last || edges.len() > limits.keep.saturating_mul(2) {
+            busiest(&mut edges, limits.keep);
         }
-        anyhow::ensure!(edges.len() > known, "the walk over the sources does not move on");
-        body["aggs"]["ips"]["composite"]["after"] = ips["after_key"].clone();
+        if last {
+            return Ok(Window { countries: totals["aggregations"]["source_events"].clone(), edges, found });
+        }
+        anyhow::ensure!(clock.elapsed() < limits.walk, "source walk stopped after {found} addresses and {} s", clock.elapsed().as_secs());
+        let after = &mut body["aggs"]["ips"]["composite"]["after"];
+        anyhow::ensure!(ips["after_key"].is_object() && *after != ips["after_key"], "the walk over the sources does not move on");
+        *after = ips["after_key"].clone();
     }
 }
 
@@ -215,15 +262,15 @@ async fn write(state: &AppState, documents: &[(String, Value)]) -> anyhow::Resul
 
 /// One cycle: brings the rows to the window that ends at `cutoff`.
 pub(crate) async fn refresh(state: &AppState, cutoff: DateTime<Utc>) -> anyhow::Result<()> {
-    refresh_within(state, cutoff, COUNT_BUDGET).await
+    refresh_within(state, cutoff, LIMITS).await
 }
 
-pub(crate) async fn refresh_within(state: &AppState, cutoff: DateTime<Utc>, budget: Duration) -> anyhow::Result<()> {
+pub(crate) async fn refresh_within(state: &AppState, cutoff: DateTime<Utc>, limits: Limits) -> anyhow::Result<()> {
     let clock = Instant::now();
     state.es.create_index(INDEX, &index_body()).await?;
     let definition = definition();
     let before = stored(state, &definition).await?;
-    let (countries, edges) = window(state, cutoff).await?;
+    let Window { countries, edges, found } = window(state, cutoff, limits).await?;
     let compared_ms = clock.elapsed().as_millis() as u64;
 
     let mut changed: Vec<String> =
@@ -234,7 +281,7 @@ pub(crate) async fn refresh_within(state: &AppState, cutoff: DateTime<Utc>, budg
     let counting = Instant::now();
     let mut counted = 0;
     for ips in changed.chunks(COUNTED_PER_SEARCH) {
-        if counted > 0 && counting.elapsed() >= budget {
+        if counted > 0 && counting.elapsed() >= limits.count {
             break;
         }
         let rows = count(state, ips, cutoff).await?;
@@ -247,16 +294,17 @@ pub(crate) async fn refresh_within(state: &AppState, cutoff: DateTime<Utc>, budg
         anyhow::ensure!(failed == 0, "{failed} of {} empty sources not removed", ids.len());
     }
 
+    // Of the addresses the list holds. Whether these are all, `found` says.
     let complete = counted == changed.len();
     let summary = json!({
         "kind": SUMMARY, "definition": definition,
         "as_of": cutoff.to_rfc3339_opts(SecondsFormat::Millis, true),
-        "complete": complete, "sources": edges.len(), "countries": countries
+        "complete": complete, "sources": edges.len(), "found": found, "countries": countries
     });
     write(state, &[(SUMMARY.to_string(), summary)]).await?;
     state.es.refresh(INDEX).await?;
     tracing::info!(
-        sources = edges.len(), changed = changed.len(), counted, removed = gone.len(), complete,
+        sources = edges.len(), found, changed = changed.len(), counted, removed = gone.len(), complete,
         compared_ms, elapsed_ms = clock.elapsed().as_millis() as u64, "source rows written"
     );
     Ok(())
@@ -291,10 +339,12 @@ pub(crate) struct Rows {
 pub(crate) struct Summary {
     /// The end of the ten-day window.
     pub(crate) as_of: DateTime<Utc>,
-    /// Whether every source of the window has its row.
+    /// Whether every source the list holds has its row.
     pub(crate) complete: bool,
-    /// The sources of the window.
+    /// The sources the list holds, the busiest up to [`MAX_SOURCES`].
     pub(crate) sources: u64,
+    /// The sources of the window.
+    pub(crate) found: u64,
     pub(crate) countries: Value,
 }
 

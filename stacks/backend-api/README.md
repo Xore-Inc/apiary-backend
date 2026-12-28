@@ -35,6 +35,22 @@ precision reaches them as a task on the encrypted `bff` overlay
 ([`docs/BACKEND-TLS.md`](../../docs/BACKEND-TLS.md), "A dashboard on
 precision"); never a host publish.
 
+## Audit trail
+
+`/state/dashboard-audit.jsonl`, on the `dashboard-state` volume, written by
+both services. It is rotated at 8 MiB; `DASHBOARD_AUDIT_KEEP_FILES` (1 to 100,
+default 1, the same value for both services) says how many rotated files are
+kept, and so how far back it goes. `oldest_record_at` below shows that span.
+
+Every change writes one record after it was made and never waits on it or fails
+for it. Nothing forwards the file anywhere, so "written" means on this disk.
+To see whether records arrive, as an administrator read `health` in
+`GET /api/v1/audit`: `accepted` 0 means nothing was done; `degraded` or
+`failed` above 0 means records were lost, with `failed_by_cause`. The counts
+are one process's since its start. `/metrics` has the same counts as
+`apiary_backend_audit_*`. A loss starts and ends with one `[E-AUDIT]` line in
+the service's log; look there first, then at the volume's space and rights.
+
 ## Secrets (once, from stdin, never on a command line)
 
 On a Swarm manager, for each name:
