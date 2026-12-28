@@ -1,7 +1,6 @@
 //! APIARY#4699: what a shared report shows, for every analyzer and report
-//! state. Every fixture carries one fact that may be shared and markers in
-//! what is the owner's; the views are read through the routes, from stored
-//! documents.
+//! state. Every fixture carries one fact that may be shared and markers that
+//! may not; the views are read through the routes, from stored documents.
 //! A failure names the analyzer, the state and the policy revision, never the
 //! view.
 
@@ -27,7 +26,7 @@ fn approved(analyzer: &str) -> &'static [&'static str] {
         "deterministic" => &["risk 46/100 (medium); 3 IOC(s); 2 rule match(es)", "risk 100/100 (critical); 0 IOC(s); 0 rule match(es)"],
         "ghidra" => &["12 functions; 30 imports; 1 crypto hit(s)"],
         "linux-sandbox" | "windows-sandbox" | "windows-ghosts" | "browser-check" => SANDBOX,
-        "revdeck" => &["program_triage (complete): 7 tool call(s)", "selected_function (max_turns): 0 tool call(s)"],
+        "revdeck" => &["program_triage (complete): 7 tool call(s)", "copilot (max_turns): 2 tool call(s)", "selected_function (max_turns): 0 tool call(s)"],
         "cape" => &["malscore 7.5; 3 signature(s); file", "malscore unscored; 0 signature(s); url"],
         "statictools" => &["3 capa capabilit(ies); 120 FLOSS string(s); format PE", "no capa result; 271 FLOSS string(s); format ELF; partial: a tool failed or could not be refreshed"],
         // Publishes elsewhere and writes no summary.
@@ -35,6 +34,21 @@ fn approved(analyzer: &str) -> &'static [&'static str] {
         _ => &[],
     }
 }
+
+/// Stored summaries that carry the marker: in every place where an analyzer's
+/// own result names a word, and as free text from an older version.
+const RESTRICTED: &[&str] = &[
+    "RESTRICTED-MARK",
+    "host RESTRICTED-MARK answered",
+    "risk 46/100 (RESTRICTED-MARK); 4 ATT&CK technique(s)",
+    "risk 46/100 (medium); 3 IOC(s); 2 rule match(es); RESTRICTED-MARK",
+    "RESTRICTED-MARK (complete): 7 tool call(s)",
+    "program_triage (RESTRICTED-MARK): 7 tool call(s)",
+    "program_triage+RESTRICTED-MARK (complete): 7 tool call(s)",
+    "malscore 7.5; 3 signature(s); RESTRICTED-MARK",
+    "3 capa capabilit(ies); 120 FLOSS string(s); format RESTRICTED-MARK",
+    "12 functions; 30 imports; 1 crypto hit(s) RESTRICTED-MARK",
+];
 
 fn share() -> RunShare {
     crate::run_shares::new_share("owner-RESTRICTED-MARK", 7, "for RESTRICTED-MARK", chrono::Utc::now()).unwrap()
@@ -46,7 +60,7 @@ fn stored(analyzer: &str, state: &str, summary: &str, share: &RunShare) -> Value
     let legacy = state == "legacy";
     let child = WorkbenchChild {
         analyzer_id: analyzer.into(),
-        display_name: "Analyzer".into(),
+        display_name: if legacy { MARK.into() } else { "Analyzer".into() },
         state: match state {
             "partial" | "legacy" => "completed".into(),
             other => other.into(),
@@ -172,8 +186,10 @@ async fn every_analyzer_and_state_shows_the_approved_fact_and_nothing_restricted
     for analyzer in &analyzers {
         assert!(!approved(analyzer).is_empty(), "no matrix entry for {analyzer}");
         for state in STATES {
-            for fact in approved(analyzer) {
-                let [(status, view), signed_in, code] = served.views(stored(analyzer, state, fact, &share), &share).await;
+            // What the analyzer wrote is shown; what carries a marker is not.
+            let cases = approved(analyzer).iter().map(|s| (*s, *s)).chain(RESTRICTED.iter().map(|s| (*s, "")));
+            for (summary, fact) in cases {
+                let [(status, view), signed_in, code] = served.views(stored(analyzer, state, summary, &share), &share).await;
                 let case = format!("policy {POLICY_REVISION} {analyzer} {state}");
                 assert_eq!(status, StatusCode::OK, "{case}");
                 if signed_in != (status, view.clone()) || code != (status, view.clone()) {
