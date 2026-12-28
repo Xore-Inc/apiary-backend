@@ -23,8 +23,8 @@
     "from": "- \"RULES=",
     "to": "\n",
     "why": "every forwarded port has a row on the topology page, and no other",
-    "commit": "4beba1951a6d08c907d7728d6ddcbf19685809c1",
-    "sha256": "6d94541cc711f82e2617ef62cf2dd7a6726074b1d180c9d86c7de68438149c10"
+    "commit": "5584204945d2de412e86a86a214af6e6bce32bdd",
+    "sha256": "2e6b29cef6a93f7713ee01edd2488cccc308effa506bb0570f5ef5a6c6967687"
   },
   "sensors/dnp3-function-codes.txt": {
     "repo": "Xore-Inc/apiary-sensors",
