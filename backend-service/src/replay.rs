@@ -162,12 +162,13 @@ async fn fetch_ttylog(
     let mut raw = base64::engine::general_purpose::STANDARD
         .decode(&encoded)
         .map_err(|error| (StatusCode::BAD_GATEWAY, format!("ttylog decode: {error}")))?;
-    let Some(own) = crate::canary_values::request() else {
+    if !crate::credential_view::accounts_only() {
         return Ok((source, raw, encoded));
-    };
+    }
+    let own = crate::canary_values::request();
     let reader = own.clone();
-    let read = crate::canary_values::aside(Some(&reader), raw.len() + encoded.len(), move || {
-        let changed = blank_streams(&mut raw, &own);
+    let read = crate::canary_values::aside(reader.as_ref(), raw.len() + encoded.len(), move || {
+        let changed = blank_streams(&mut raw, own.as_ref());
         let encoded = if changed { base64::engine::general_purpose::STANDARD.encode(&raw) } else { encoded };
         (raw, encoded)
     });
@@ -175,10 +176,11 @@ async fn fetch_ttylog(
     Ok((source, raw, encoded))
 }
 
-/// Blanks canarytoken names in a recording for a viewer. A terminal echoes
+/// Blanks canarytoken names and typed passwords (`typed_password`) in a
+/// recording for a viewer. A terminal echoes
 /// typed text a few bytes per frame, so the frames of one direction are read as
 /// one stream. Says whether anything changed.
-fn blank_streams(raw: &mut [u8], own: &crate::canary_values::Request) -> bool {
+fn blank_streams(raw: &mut [u8], own: Option<&crate::canary_values::Request>) -> bool {
     let mut payloads: std::collections::BTreeMap<i32, Vec<std::ops::Range<usize>>> = Default::default();
     let mut cursor = 0usize;
     while cursor + HEADER <= raw.len() {
@@ -193,7 +195,8 @@ fn blank_streams(raw: &mut [u8], own: &crate::canary_values::Request) -> bool {
     let mut changed = false;
     for ranges in payloads.values() {
         let mut stream: Vec<u8> = ranges.iter().flat_map(|range| raw[range.clone()].iter().copied()).collect();
-        if !own.hidden.blank_bytes(&mut stream, &own.asked) {
+        let typed = crate::typed_password::blank_terminal(&mut stream);
+        if !(own.is_some_and(|own| own.hidden.blank_bytes(&mut stream, &own.asked)) || typed) {
             continue;
         }
         changed = true;
@@ -302,4 +305,26 @@ pub async fn replay(
         transcript,
         ttylog_base64: encoded,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_typed_password_is_blanked_over_the_frames_of_its_echo() {
+        let typed = format!("wget http://{}@192.0.2.1/x\r\n", ["amber", "hush"].join(":"));
+        let mut raw = Vec::new();
+        for byte in typed.bytes() {
+            for value in [OP_WRITE, 0, 1, DIR_OUTPUT, 7, 0] {
+                raw.extend(value.to_le_bytes());
+            }
+            raw.push(byte);
+        }
+        let length = raw.len();
+        assert!(blank_streams(&mut raw, None));
+        assert_eq!(raw.len(), length);
+        assert_eq!(decode(&raw).2, "wget http://amber:****@192.0.2.1/x\r\n");
+        assert!(!blank_streams(&mut raw[..HEADER * 4 + 4].to_vec(), None));
+    }
 }

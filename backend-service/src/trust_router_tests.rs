@@ -1246,7 +1246,8 @@ async fn the_alert_list_is_filtered_and_counted_by_the_store() {
     assert!(clauses[0]["range"]["LastSeen"]["gte"].is_string(), "{list}");
     assert_eq!(clauses[1]["bool"]["must_not"][0]["term"]["Acknowledged"], true);
     assert_eq!(clauses[2]["bool"]["should"][0]["term"]["Key"]["value"], "ghidra flagged", "a viewer's text is whole");
-    assert_eq!(clauses[2]["bool"]["should"][1]["match_phrase"]["Message"], "ghidra flagged");
+    assert_eq!(clauses[2]["bool"]["should"][1]["bool"]["filter"][0]["match_phrase"]["Message"], "ghidra flagged");
+    assert_eq!(clauses[2]["bool"]["should"][1]["bool"]["filter"][1]["term"]["shown_values.0"], "no password", "a message with a typed password is not found by its words");
     assert!(list["runtime_mappings"].is_object());
     let counts = bodies.iter().find(|body| body.get("aggs").is_some()).expect("the counts");
     assert_eq!(counts["query"]["bool"]["filter"].as_array().map(Vec::len), Some(1), "the window alone");

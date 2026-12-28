@@ -89,14 +89,21 @@ async fn every_attempt_keeps_its_row_and_a_replay_adds_none() {
     assert_eq!(retry["session_closed_at"], "2026-12-20T10:00:23.000000Z", "a late result does not move the session's end");
 }
 
+/// One page as an account of `viewer`'s kind reads it.
+async fn page(docs: Vec<Doc>, viewer: bool, after: &str) -> Value {
+    let state = crate::caller_limits_router_tests::state(&serve(docs).await);
+    let read = transfers(State(state), Path(SESSION.to_string()), Query(TransfersQuery { after: after.to_string() }));
+    crate::credential_view::scope(viewer, read).await.unwrap().0
+}
+
 #[tokio::test]
-async fn a_failed_attempt_shows_no_digest_and_no_credentials() {
-    let (_, body) = get(attempts(), &address("")).await;
-    let failed = body["rows"].as_array().unwrap().iter().find(|row| row["outcome"] == "failed").unwrap();
-    assert_eq!((&failed["sha256"], &failed["capture"]), (&Value::Null, &json!("no_digest")));
-    assert!(failed["url"].as_str().unwrap().starts_with("http://192.0.2.1/x?password="), "{failed}");
-    assert!(failed["error"].as_str().unwrap().contains("ftp://192.0.2.9/y"), "{failed}");
-    assert!(!body.to_string().contains("hunter"), "{body}");
+async fn a_failed_attempt_shows_no_digest_and_a_viewer_no_password() {
+    let failed = |body: &Value| body["rows"].as_array().unwrap().iter().find(|row| row["outcome"] == "failed").unwrap().clone();
+    let (all, shown) = (failed(&page(attempts(), false, "").await), failed(&page(attempts(), true, "").await));
+    assert_eq!((&shown["sha256"], &shown["capture"]), (&Value::Null, &json!("no_digest")));
+    assert_eq!(shown["url"], "http://user:[redacted]@192.0.2.1/x?password=[redacted]&a=1");
+    assert_eq!(shown["error"], "timed out for ftp://bob:[redacted]@192.0.2.9/y");
+    assert_eq!(all["url"], format!("http://{}@192.0.2.1/x?password={}&a=1", pair("user", "hunter2"), "hunter3"), "an administrator reads what was typed");
 }
 
 /// The part before "@" of a made-up address, joined here so that no scanner
@@ -105,26 +112,27 @@ fn pair(left: &str, right: &str) -> String {
     [left, right].join(":")
 }
 
-/// The cursor travels to whoever reads the page.
+/// The cursor travels to whoever reads the page: it says nothing that the page
+/// does not, also not whether a guessed password is the right one.
 #[tokio::test]
-async fn a_cursor_and_a_viewers_page_carry_no_credentials() {
-    let docs: Vec<Doc> = (0..PAGE + 1)
-        .map(|i| {
-            let url = format!("http://{}@192.0.2.1/x?password={}", pair("user", "hunter2"), "hunter3");
-            event(format!("e{i:03}"), 1, i, "cowrie.session.file_download.failed", json!({"url": url, "destfile": format!("/tmp/{}", "hunter4")}))
-        })
-        .collect();
-    let (status, body) = get(docs.clone(), &address("")).await;
-    assert_eq!(status, 200, "{body}");
-    let next = body["next"].as_str().expect("a second page");
+async fn a_viewers_cursor_does_not_depend_on_the_password() {
+    let docs = |password: &str| -> Vec<Doc> {
+        (0..PAGE + 1)
+            .map(|i| {
+                let url = format!("http://{}@192.0.2.1/{i}?u=http://{}@192.0.2.3/", pair("user", password), pair("other", password));
+                event(format!("e{i:03}"), 1, i, "cowrie.session.file_download.failed", json!({"url": url, "destfile": "/tmp/x"}))
+            })
+            .collect()
+    };
+    let (one, two) = (page(docs("hunter2"), true, "").await, page(docs("hunter3"), true, "").await);
+    assert_eq!(one, two);
+    let next = one["next"].as_str().expect("a second page");
     let carried = String::from_utf8(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(next).unwrap()).unwrap();
-    assert!(!carried.contains("hunter") && !carried.contains("192.0.2.1"), "{carried}");
-    let state = crate::caller_limits_router_tests::state(&serve(docs).await);
-    let request = Request::builder().uri(address("")).header("x-service-token", "bff-token-for-limits").header("x-actor-username", "vera").header("x-actor-role", "viewer").body(Body::empty()).unwrap();
-    let response = crate::router(state).oneshot(request).await.unwrap();
-    assert_eq!(response.status().as_u16(), 200, "a viewer reads what the session page shows");
-    let text = String::from_utf8(to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap();
-    assert!(!text.contains("hunter2") && !text.contains("hunter3"), "{text}");
+    assert!(!carried.contains("192.0.2.1"), "{carried}");
+    let last = page(docs("hunter2"), true, next).await;
+    assert_eq!(last["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(last["rows"][0]["url"], format!("http://user:[redacted]@192.0.2.1/{PAGE}?u=http://other:[redacted]@192.0.2.3/"));
+    assert_ne!(page(docs("hunter2"), false, "").await["next"], page(docs("hunter3"), false, "").await["next"], "to an administrator these are two addresses");
 }
 
 #[tokio::test]
