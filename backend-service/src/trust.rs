@@ -846,6 +846,9 @@ const ADMIN_READ_ROUTES: &[&str] = &[
     "/api/v1/mail/{session_id}",
     "/api/v1/artifacts/{kind}/{key}",
     "/api/v1/artifacts/{kind}/{key}/{filename}",
+    // The members of a captured archive (APIARY#4675).
+    "/api/v1/workbench/archive-selections",
+    "/api/v1/workbench/archive-selections/{id}",
     // A sandbox run's guest output, written files and downloads (#4182).
     "/api/v1/workbench/runs/{id}/records/{analyzer_id}",
     // What a run shares with other samples' runs: files, mutexes, URLs (APIARY#4704).

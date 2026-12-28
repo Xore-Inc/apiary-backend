@@ -68,7 +68,7 @@ fn stored_classification(head: &[u8], size: u64, path: &std::path::Path) -> Resu
 }
 
 /// The verified administrator making the upload, or the refusal.
-fn require_admin(headers: &HeaderMap, verified: Option<&VerifiedActor>) -> Result<String, (StatusCode, Json<Value>)> {
+pub(crate) fn require_admin(headers: &HeaderMap, verified: Option<&VerifiedActor>) -> Result<String, (StatusCode, Json<Value>)> {
     let actor = crate::workbench_api::require_actor(headers)?;
     match verified {
         Some(v) if v.role == Role::Admin && v.username == actor => Ok(actor),
@@ -83,7 +83,7 @@ fn rate_book() -> &'static Mutex<HashMap<String, VecDeque<Instant>>> {
 }
 
 /// Counts one upload against the account; false when it is over the limit.
-fn take_rate(actor: &str, now: Instant) -> bool {
+pub(crate) fn take_rate(actor: &str, now: Instant) -> bool {
     let mut book = rate_book().lock().unwrap_or_else(|p| p.into_inner());
     let entries = book.entry(actor.to_string()).or_default();
     while entries.front().is_some_and(|t| now.duration_since(*t) > RATE_WINDOW) {
