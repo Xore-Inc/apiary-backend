@@ -2037,6 +2037,18 @@ async fn withdraw_once(state: &AppState) {
     }
 }
 
+/// The run whose ended analyzer left this request. Unknown and unreadable runs
+/// keep theirs.
+async fn ended_run_of(state: &AppState, marker: &Value, name: &str) -> Option<WorkbenchRun> {
+    let run_id = named_run_id(marker)?;
+    let run = crate::workbench_es::view_run_in_scope(&state.es, run_id, crate::workbench_es::RunScope::AllAccounts).await;
+    let run = run.unwrap_or_else(|error| {
+        tracing::warn!(run = %run_id, %error, "workbench-withdraw: run not readable");
+        None
+    });
+    run.filter(|run| request_is_left_over(marker, name, run))
+}
+
 /// Whether a request of this run for its target still stands in a request folder.
 pub(crate) fn request_waits(run: &WorkbenchRun) -> bool {
     let name = format!("{}.request", run.payload_sha256);
