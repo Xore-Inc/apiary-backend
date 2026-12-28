@@ -21,7 +21,7 @@
 
 use std::ops::Range;
 
-use crate::credential_view::{is_access_name, is_secret_key};
+use crate::credential_view::{is_access_name, is_secret_key, words};
 use crate::secrets_boundary::REDACT_MARKER;
 
 /// One character as it is read, and the bytes of the text that spell it.
@@ -524,7 +524,7 @@ fn parameters(glyphs: &[Glyph], marks: &Marks, found: &mut Vec<Range<usize>>) {
             let name: String = glyphs[name_start..at].iter().take(64).map(|glyph| glyph.c).collect();
             name_start = NOWHERE;
             let lower = name.to_ascii_lowercase().replace('-', "_");
-            if !(is_secret_key(&lower) || (scheme && (is_access_name(&lower) || matches!(lower.as_str(), "key" | "auth" | "pw" | "psw" | "sig" | "signature")))) {
+            if !(is_secret_key(&lower) || is_secret_key(&words(&name)) || (scheme && (is_access_name(&name) || matches!(lower.as_str(), "key" | "auth" | "pw" | "psw" | "sig" | "signature")))) {
                 continue;
             }
             let end = value_end.from(glyphs, at + 1, glyphs[at].coded, |c| matches!(c, '&' | '"' | '\'' | '`' | '#')).min(marks.word[at]);
@@ -597,6 +597,10 @@ mod tests {
             ("http://192.0.2.1/a?key=PW&n=1", "http://192.0.2.1/a?key=[redacted]&n=1"),
             ("http://192.0.2.1/a?n=1&Password=PW", "http://192.0.2.1/a?n=1&Password=[redacted]"),
             ("http://192.0.2.1/a?n=1&access_token=PW#x", "http://192.0.2.1/a?n=1&access_token=[redacted]#x"),
+            // A name in mixed case is read word by word.
+            ("http://192.0.2.1/a?accessToken=PW&n=1", "http://192.0.2.1/a?accessToken=[redacted]&n=1"),
+            ("http://192.0.2.1/a?apiKey=PW", "http://192.0.2.1/a?apiKey=[redacted]"),
+            ("/login?userPass=PW", "/login?userPass=[redacted]"),
             ("/login?user=a&password=PW", "/login?user=a&password=[redacted]"),
         ] {
             let (typed, wanted) = (self::typed(typed), self::typed(wanted));

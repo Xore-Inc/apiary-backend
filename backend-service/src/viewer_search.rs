@@ -956,7 +956,7 @@ emit('login attempt [' + user + '/[redacted]] ' + (id.value == 'cowrie.login.suc
 const NO_PASSWORD: &str = "no password";
 
 /// Letters every name of a parameter that `typed_password` reads has in it.
-const PASSWORD_LETTERS: &[&str] = &["pass", "pwd", "pw", "psw", "key", "token", "secret", "auth", "cookie", "sig"];
+const PASSWORD_LETTERS: &[&str] = &["pass", "pwd", "pw", "psw", "key", "token", "secret", "auth", "cookie", "sig", "jwt", "bearer"];
 
 /// The words of analysed fields, line by line. A line is left out whole when
 /// it can hold a typed password: wider than `typed_password`, never narrower.
@@ -1692,6 +1692,7 @@ mod tests {
             "amber:P@h1.example/a?next=http://192.0.2.2/", "http://192.0.2.1/,ftp://amber:P@h2.example/", "CLIENT -u amber:P http://192.0.2.1/", "CLIENT -sku 'amber:P x' http://192.0.2.1/",
             "CLIENT -uamber:P http://192.0.2.1/", "CLIENT --proxy-user=amber:P http://192.0.2.1/", "wget --http-password=P http://192.0.2.1/", "http://192.0.2.1/a?n=1&key=P", "/login?user=a&passwd=P",
             "CLIENT %2Du amber:P http://192.0.2.1/", "http:\\/\\/amber:P\\u0040192.0.2.1/", "wget \"http://amber:P P@h1.example/\"", "sip:100:P@h1.example", "http://192.0.2.1/a?p%61ssword=P",
+            "http://192.0.2.1/a?jwt=P", "http://192.0.2.1/a?n=1&bearer=P", "http://192.0.2.1/a?Bearer=P&x=1", "http://192.0.2.1/a?accessToken=P",
         ]
         .iter()
         .enumerate()
@@ -1755,11 +1756,19 @@ mod tests {
         false
     }
 
+    /// A name the page hides a value under is one the search looks for.
+    #[test]
+    fn the_two_lists_of_names_cannot_part() {
+        for name in crate::credential_view::ACCESS_NAMES {
+            assert!(PASSWORD_LETTERS.iter().any(|letters| name.contains(letters)), "{name}");
+        }
+    }
+
     /// The lines left out of a search are more than those a viewer reads changed.
     #[test]
     fn a_line_with_a_typed_password_is_never_read() {
         let parts = [
-            "http://", "ftp:/", "a", "u1", "pw", ":", "@", "/", "?", "&", "=", "#", " ", " -u ", "-U", "--user", "--password", "=", "key", "token", "password", "%40", "%3A", "%2F", "%2D", "%253a",
+            "http://", "ftp:/", "a", "u1", "pw", ":", "@", "/", "?", "&", "=", "#", " ", " -u ", "-U", "--user", "--password", "=", "key", "token", "password", "jwt", "Bearer", "accessToken", "userPwd", "%40", "%3A", "%2F", "%2D", "%253a",
             "\\u0040", "\\/", "\\", "\"", "'", "`", "80", ",", ";", "<", "\t", "%20", "[", "]", "-", "é",
         ];
         let (mut seed, mut changed) = (7_u64, 0);

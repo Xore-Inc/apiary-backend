@@ -115,7 +115,7 @@ pub(crate) fn is_access_name(key: &str) -> bool {
 }
 
 /// `accessToken` as `access_token`.
-fn words(key: &str) -> String {
+pub(crate) fn words(key: &str) -> String {
     let mut words = String::with_capacity(key.len() + 4);
     let mut small = false;
     for c in key.chars() {
