@@ -233,7 +233,7 @@ impl LeftOut {
 /// What a reported name stands for.
 #[derive(Clone, Debug, PartialEq)]
 enum Identity {
-    File { sha256: String, kind: String },
+    File { sha256: String, kind: String, sources: Vec<String> },
     LeftOut { reason: LeftOut, file: String },
 }
 
@@ -244,13 +244,14 @@ fn strings(value: &Value) -> Vec<String> {
 /// One inventory record's verdict; its id is the file's SHA-256.
 fn verdict(sha256: &str, record: &Value) -> Identity {
     let left_out = |reason| Identity::LeftOut { reason, file: sha256.to_string() };
-    if crate::payload_inventory::origin_of(&strings(&record["Sources"])) != "capture" {
+    let sources = strings(&record["Sources"]);
+    if crate::payload_inventory::origin_of(&sources) != "capture" {
         return left_out(LeftOut::NotCaptured);
     }
     if record["Truncated"] == true {
         return left_out(LeftOut::CutOff);
     }
-    Identity::File { sha256: sha256.to_string(), kind: record["Kind"].as_str().unwrap_or_default().to_string() }
+    Identity::File { sha256: sha256.to_string(), kind: record["Kind"].as_str().unwrap_or_default().to_string(), sources }
 }
 
 /// The records a query finds, or an error when they do not all fit.
@@ -313,6 +314,8 @@ async fn identities<'a>(state: &AppState, names: impl Iterator<Item = &'a String
 /// One whole file and what each sensor said about it.
 struct File {
     kind: String,
+    /// The inventory's own names for where the file was stored.
+    sources: Vec<String>,
     sensors: BTreeMap<String, (u64, String)>,
 }
 
@@ -360,8 +363,8 @@ fn answer(input: Input, time: &TimeDisplay) -> Value {
     for (name, reports) in input.reports.iter().flatten() {
         for report in reports {
             match &input.identities[name] {
-                Identity::File { sha256, kind } => {
-                    let file = files.entry(sha256).or_insert_with(|| File { kind: kind.clone(), sensors: BTreeMap::new() });
+                Identity::File { sha256, kind, sources } => {
+                    let file = files.entry(sha256).or_insert_with(|| File { kind: kind.clone(), sources: sources.clone(), sensors: BTreeMap::new() });
                     let (count, last) = file.sensors.entry(report.sensor.clone()).or_default();
                     *count += report.count;
                     if *last < report.last {
@@ -407,6 +410,9 @@ fn answer(input: Input, time: &TimeDisplay) -> Value {
                 "last_file_at": last_file,
                 "last_file_text": last_file.map_or(String::new(), |at| format!("The newest was reported on {}.", time.absolute(at))),
                 "left_out": reasons(left_out),
+                // The inventory names a store, not always the sensor: linked only where its records carry this name.
+                "inventory_href": mine.iter().any(|(_, file)| file.sources.contains(sensor))
+                    .then(|| format!("/payloads?source={}&range=all", crate::services_control::urlencode(sensor))),
                 "observed": {"hours": seen_hours, "of_hours": hours, "whole_window": seen_hours == hours, "first_at": observed.first, "last_at": observed.last, "text": observed_text(observed, hours, time)},
                 "overlaps": overlaps.iter().map(|(name, shared)| json!({"sensor": name, "files": shared})).collect::<Vec<_>>(),
                 "exclusive_files": alone.iter().take(LISTED).map(|(sha256, file)| json!({
@@ -418,6 +424,11 @@ fn answer(input: Input, time: &TimeDisplay) -> Value {
         .collect();
     // Most of its own first; equal ones stay in the order of their names.
     rows.sort_by_key(|(exclusive, complete, _)| std::cmp::Reverse((*exclusive, *complete)));
+    let exclusive_by_sensor: Vec<Value> = rows
+        .iter()
+        .filter(|(exclusive, _, _)| *exclusive > 0)
+        .map(|(exclusive, _, row)| json!({"id": row["sensor"], "label": row["sensor"], "count": exclusive}))
+        .collect();
     let shared = files.values().filter(|file| file.sensors.len() > 1).count();
     let out: usize = left_out.values().map(BTreeSet::len).sum();
     json!({
@@ -426,6 +437,7 @@ fn answer(input: Input, time: &TimeDisplay) -> Value {
         "note": if input.ended { "" } else { "There are more reports in this period than one answer reads. The counts are too low, and a file shown as exclusive may have been seen by another sensor." },
         "explanation": "A file counts once, by its SHA-256, when the payload inventory holds all of it as a capture. Exclusive means that no other sensor reported it in this period; before or after, one may have. The sensors' complete files add up to more than the fleet's whenever files are shared.",
         "fleet": {"complete": files.len(), "exclusive": files.len() - shared, "shared": shared, "reported": files.len() + out, "left_out": reasons(&left_out)},
+        "exclusive_by_sensor": exclusive_by_sensor,
         "sensors": rows.into_iter().map(|(_, _, row)| row).collect::<Vec<_>>(),
         "not_covered": input.unread.iter().map(|sensor| json!({"sensor": sensor, "label": "Reports checksums in a field this count does not read"})).collect::<Vec<_>>(),
         "unattributed_reports": input.unattributed,
@@ -490,7 +502,7 @@ pub struct CoverageQuery {
         ("tz" = inline(Option<String>), Query, description = "The IANA time zone the browser reports, used when the caller's time-zone preference is `browser`."),
     ),
     responses(
-        (status = 200, description = "`{window: {days, from, to, hours, text}, complete_answer, note, explanation, fleet: {complete, exclusive, shared, reported, left_out: [{reason, label, files}]}, sensors: [{sensor, state, state_text, complete, exclusive, shared, reports, last_file_at, last_file_text, left_out, observed: {hours, of_hours, whole_window, first_at, last_at, text}, overlaps: [{sensor, files}], exclusive_files: [{sha256, kind, last_seen_at, last_seen_text}]}], not_covered: [{sensor, label}], unattributed_reports, unattributed_text}`. Sensors with the most exclusive files first; at most 10 `exclusive_files` each, newest first.", body = inline(serde_json::Value), content_type = "application/json"),
+        (status = 200, description = "`{window: {days, from, to, hours, text}, complete_answer, note, explanation, fleet: {complete, exclusive, shared, reported, left_out: [{reason, label, files}]}, exclusive_by_sensor: [{id, label, count}], sensors: [{sensor, state, state_text, complete, exclusive, shared, reports, last_file_at, last_file_text, left_out, inventory_href, observed: {hours, of_hours, whole_window, first_at, last_at, text}, overlaps: [{sensor, files}], exclusive_files: [{sha256, kind, last_seen_at, last_seen_text}]}], not_covered: [{sensor, label}], unattributed_reports, unattributed_text}`. Sensors with the most exclusive files first; at most 10 `exclusive_files` each, newest first.", body = inline(serde_json::Value), content_type = "application/json"),
         (status = 400, description = "Rejected: the request was understood but its input is not acceptable.", body = String, content_type = "text/plain"),
         (status = 502, description = "The reports or the payload inventory could not be read in full; no number is given.", body = String, content_type = "text/plain"),
     ),

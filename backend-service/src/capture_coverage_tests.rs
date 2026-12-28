@@ -76,11 +76,23 @@ fn two_days() -> Vec<Doc> {
 async fn two_sensors_on_two_days_are_compared_over_the_whole_window() {
     let answer = read(7, two_days()).await;
     assert_eq!(counts(&answer["fleet"]), (3, 2, 1));
+    let bars: u64 = answer["exclusive_by_sensor"].as_array().unwrap().iter().map(|bar| bar["count"].as_u64().unwrap()).sum();
+    assert_eq!(bars, 2, "the chart shows only files of one sensor, none for a sensor without any");
+    assert!(answer["exclusive_by_sensor"].as_array().unwrap().iter().all(|bar| bar["count"] != 0));
     assert_eq!(counts(of(&answer, "a")), (2, 1, 1));
     assert_eq!(counts(of(&answer, "b")), (2, 1, 1));
     assert_eq!(of(&answer, "a")["overlaps"], json!([{"sensor": "b", "files": 1}]));
     assert_eq!(of(&answer, "a")["exclusive_files"], json!([{"sha256": sha('1'), "kind": "ELF", "last_seen_at": "2026-12-26T23:59:59.000Z", "last_seen_text": utc().absolute("2026-12-26T23:59:59.000Z")}]));
     assert_eq!(answer["complete_answer"], true);
+}
+
+#[tokio::test]
+async fn the_inventory_is_linked_only_where_it_knows_the_sensors_name() {
+    let mut docs = two_days();
+    docs.push(event("one", &sha('1'), "2026-12-27T11:00:00.000Z"));
+    let answer = read(7, docs).await;
+    assert_eq!(of(&answer, "one")["inventory_href"], "/payloads?source=one&range=all");
+    assert_eq!(of(&answer, "a")["inventory_href"], Value::Null, "its files are stored under another name");
 }
 
 #[tokio::test]
