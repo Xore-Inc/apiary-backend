@@ -102,16 +102,18 @@ pub async fn sources(
     // APIARY#5013: the worker's rows while they are recent; otherwise the live
     // aggregation of the busiest.
     let hidden = crate::sources_list::hidden();
+    // The rows of an offset past the list are its last ones.
+    let from = q.offset.min(source_rows::MAX_SOURCES as u64 - SOURCES_CAP);
     let wanted = Wanted {
         without: &hidden,
-        from: q.offset.min(source_rows::MAX_SOURCES as u64 - SOURCES_CAP) as usize,
+        from: from as usize,
         size: q.size.min(SOURCES_CAP) as usize,
         ..Default::default()
     };
     let mut page = match crate::sources_list::recent(&state, &wanted).await {
         Some(found) => SourcesPage {
             total_unique: found.summary.found,
-            truncated: found.summary.found > q.offset.saturating_add(found.rows.len() as u64),
+            truncated: found.summary.found > from + found.rows.len() as u64,
             rows: found.rows,
         },
         None => {

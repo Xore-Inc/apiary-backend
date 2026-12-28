@@ -46,7 +46,7 @@ async fn read(days: i64, docs: Vec<Doc>) -> Value {
 
 async fn read_by(days: i64, docs: Vec<Doc>, page: usize, ceiling: usize) -> Value {
     let url = test_store::serve(docs).await;
-    read_at(&crate::caller_limits_router_tests::state(&url), days, now(), &utc(), page, ceiling).await.unwrap()
+    answer(&gather(&crate::caller_limits_router_tests::state(&url), days, now(), page, ceiling).await.unwrap(), &utc())
 }
 
 /// `(complete, exclusive, shared)` of the fleet or of one sensor.
@@ -269,7 +269,46 @@ async fn a_failed_lookup_gives_no_numbers() {
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let state = crate::caller_limits_router_tests::state(&url);
-    assert!(read_at(&state, 7, now(), &utc(), PAGE, CEILING).await.is_err());
+    assert!(gather(&state, 7, now(), PAGE, CEILING).await.is_err());
     let refused = coverage(State(state), None, Query(CoverageQuery { days: Some(2), tz: None })).await.unwrap_err();
     assert_eq!(refused.0, StatusCode::BAD_REQUEST);
+}
+
+/// Readers who come together or shortly after one another share one read of the
+/// store; another period is another read, and a failed read is not kept.
+#[tokio::test]
+async fn one_read_answers_everybody_for_a_while() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let store = test_store::serve(vec![event("one", &sha('a'), "2026-12-20T00:00:00Z"), kept('a')]).await;
+    let (asked, down) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(true)));
+    let (count, broken) = (asked.clone(), down.clone());
+    let app = axum::Router::new().fallback(move |uri: axum::http::Uri, body: String| {
+        let (store, count, broken) = (store.clone(), count.clone(), broken.clone());
+        async move {
+            count.fetch_add(1, Ordering::SeqCst);
+            if broken.load(Ordering::SeqCst) {
+                return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": "down"})));
+            }
+            let answer = reqwest::Client::new().post(format!("{store}{uri}")).body(body).send().await.unwrap();
+            (StatusCode::OK, Json(answer.json::<Value>().await.unwrap()))
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let state = crate::caller_limits_router_tests::state(&url);
+    assert!(shared_count(&state, 7).await.is_err());
+    down.store(false, Ordering::SeqCst);
+    asked.store(0, Ordering::SeqCst);
+    let first = shared_count(&state, 7).await.unwrap();
+    let one_read = asked.load(Ordering::SeqCst);
+    assert!(one_read > 0);
+    for again in futures::future::join_all((0..5).map(|_| shared_count(&state, 7))).await {
+        assert!(Arc::ptr_eq(&first, &again.unwrap()));
+    }
+    assert_eq!(asked.load(Ordering::SeqCst), one_read);
+    let together = futures::future::join_all((0..5).map(|_| shared_count(&state, 30))).await;
+    assert!(together.iter().all(|one| Arc::ptr_eq(one.as_ref().unwrap(), together[0].as_ref().unwrap())));
+    // One read of the longer period, not five.
+    assert!(asked.load(Ordering::SeqCst) < 3 * one_read);
 }

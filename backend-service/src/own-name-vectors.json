@@ -1,0 +1,211 @@
+{
+  "about": "Names and addresses that say one of our own names or addresses, and some that do not. Invented values. The same file is read by apiary-analysis (feeds/upstream-reputation-feeds.py) and apiary-backend (src/own_addresses.rs).",
+  "own_addresses": [
+    "192.0.2.17",
+    "198.51.100.0/24",
+    "2001:db8:aaaa:1::/64"
+  ],
+  "own_domains": [
+    "decoy.example"
+  ],
+  "names": [
+    {
+      "name": "decoy.example",
+      "ours": true
+    },
+    {
+      "name": "www.decoy.example",
+      "ours": true
+    },
+    {
+      "name": "decoy.example.attacker.org",
+      "ours": true
+    },
+    {
+      "name": "a.decoy.example.b.org",
+      "ours": true
+    },
+    {
+      "name": "xdecoy.example",
+      "ours": false
+    },
+    {
+      "name": "decoy-example.org",
+      "ours": false
+    },
+    {
+      "name": "192.0.2.17.nip.io",
+      "ours": true
+    },
+    {
+      "name": "192-0-2-17.sslip.io",
+      "ours": true
+    },
+    {
+      "name": "17.2.0.192.rev.attacker.org",
+      "ours": true
+    },
+    {
+      "name": "host17-2-0-192.isp.org",
+      "ours": true
+    },
+    {
+      "name": "c0000211.attacker.org",
+      "ours": true
+    },
+    {
+      "name": "ip192-0-2-17.isp.org",
+      "ours": true
+    },
+    {
+      "name": "192.0.2.18.nip.io",
+      "ours": false
+    },
+    {
+      "name": "192-0-2.isp.org",
+      "ours": false
+    },
+    {
+      "name": "1.2.3.4.nip.io",
+      "ours": false
+    },
+    {
+      "name": "deadbeef.attacker.org",
+      "ours": false
+    },
+    {
+      "name": "198-51-100-9.isp.org",
+      "ours": true
+    },
+    {
+      "name": "198-51-101-9.isp.org",
+      "ours": false
+    },
+    {
+      "name": "2001-db8-aaaa-1--5.sslip.io",
+      "ours": true
+    },
+    {
+      "name": "2001-db8-aaaa-2--5.sslip.io",
+      "ours": false
+    },
+    {
+      "name": "64-ff9b--c000-211.sslip.io",
+      "ours": true
+    },
+    {
+      "name": "mail.attacker.org",
+      "ours": false
+    },
+    {
+      "name": "s3.eu-central-1.cloud.org",
+      "ours": false
+    },
+    {
+      "name": "3221225999.org",
+      "ours": false
+    },
+    {
+      "name": "3221226001.attacker.org",
+      "ours": true
+    },
+    {
+      "name": "0xc0000211.attacker.org",
+      "ours": true
+    },
+    {
+      "name": "c0-00-02-11.attacker.org",
+      "ours": true
+    },
+    {
+      "name": "c0.0.2.11.attacker.org",
+      "ours": true
+    },
+    {
+      "name": "0300.0000.0002.0021.attacker.org",
+      "ours": true
+    },
+    {
+      "name": "192.0.529.attacker.org",
+      "ours": true
+    },
+    {
+      "name": "192.529.attacker.org",
+      "ours": true
+    },
+    {
+      "name": "192000002017.attacker.org",
+      "ours": true
+    },
+    {
+      "name": "192000002018.attacker.org",
+      "ours": false
+    },
+    {
+      "name": "192.0.530.attacker.org",
+      "ours": false
+    },
+    {
+      "name": "a1b2c3d4e5.attacker.org",
+      "ours": false
+    },
+    {
+      "name": "2024-12-28.attacker.org",
+      "ours": false
+    }
+  ],
+  "addresses": [
+    {
+      "address": "192.0.2.17",
+      "ours": true
+    },
+    {
+      "address": "192.0.2.18",
+      "ours": false
+    },
+    {
+      "address": "::ffff:192.0.2.17",
+      "ours": true
+    },
+    {
+      "address": "64:ff9b::c000:211",
+      "ours": true
+    },
+    {
+      "address": "64:ff9b:1::c000:211",
+      "ours": true
+    },
+    {
+      "address": "2002:c000:211::1",
+      "ours": true
+    },
+    {
+      "address": "2001:0:c000:211::34ff:8ef5",
+      "ours": true
+    },
+    {
+      "address": "2001:0:cb00:7101::3fff:fdee",
+      "ours": true
+    },
+    {
+      "address": "2001:db8:9::5efe:192.0.2.17",
+      "ours": true
+    },
+    {
+      "address": "2001:db8:9::200:5efe:192.0.2.17",
+      "ours": true
+    },
+    {
+      "address": "2001:db8:9::5efe:192.0.2.18",
+      "ours": false
+    },
+    {
+      "address": "2001:db8:aaaa:1::9",
+      "ours": true
+    },
+    {
+      "address": "2001:db8:aaaa:2::9",
+      "ours": false
+    }
+  ]
+}
