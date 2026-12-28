@@ -118,6 +118,10 @@ pub struct SourceHealth {
     pub cluster_status: String,
     pub total_documents: u64,
     pub sensors: Vec<SensorHealth>,
+    /// #4654: capture-loss windows per collector. On the page's own read only,
+    /// absent from the shell summary's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capture: Option<crate::capture_health::CaptureHealth>,
     pub yara: YaraHealth,
     pub runtime: RuntimeHealth,
     pub ingest: IngestFreshness,
@@ -746,8 +750,13 @@ fn with_recent(snapshot: &serde_json::Value, recent: &serde_json::Value) -> serd
     security(("serviceToken" = [])),
 )]
 pub async fn source_health(State(state): State<AppState>) -> Result<Json<SourceHealth>, (StatusCode, String)> {
-    let (mut health, dispositions) = tokio::join!(read_source_health(&state), crate::file_disposition::read(&state));
+    let (mut health, capture, dispositions) = tokio::join!(
+        read_source_health(&state),
+        crate::capture_health::load(&state.es),
+        crate::file_disposition::read(&state)
+    );
     if let Ok(health) = &mut health {
+        health.capture = Some(capture);
         health.file_dispositions = dispositions;
     }
     health.map(Json)
@@ -809,6 +818,7 @@ pub(crate) async fn read_source_health(state: &AppState) -> Result<SourceHealth,
     Ok(SourceHealth {
         feeds,
         cluster_status,
+        capture: None,
         payload_capture,
         // Read for the page alone, not for every shell.
         file_dispositions: None,
