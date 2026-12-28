@@ -410,6 +410,8 @@ pub fn subfolder(text: &str) -> Result<String, String> {
     if text.chars().count() > SUBFOLDER_MAX_LENGTH {
         return Err(format!("the subfolder is longer than {SUBFOLDER_MAX_LENGTH} characters"));
     }
+    // The host's rule (run_layout.py): letters, combining marks and numbers.
+    static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[\p{L}\p{M}\p{N} \-_.()]+$").expect("a valid pattern"));
     let parts: Vec<&str> = text.split(['/', '\\']).collect();
     if parts.len() > SUBFOLDER_MAX_PARTS {
         return Err(format!("the subfolder has more than {SUBFOLDER_MAX_PARTS} parts"));
@@ -421,7 +423,7 @@ pub fn subfolder(text: &str) -> Result<String, String> {
         if matches!(*part, "." | "..") {
             return Err("the subfolder may not contain . or ..".into());
         }
-        if !part.chars().all(|c| c.is_alphanumeric() || " -_.()".contains(c)) {
+        if !NAME.is_match(part) {
             return Err("a folder name holds letters, digits, spaces and - _ . ( ) only".into());
         }
         if part.starts_with([' ', '-']) || part.ends_with([' ', '.']) {
@@ -774,16 +776,24 @@ pub fn check_run_layout_live(
 
 /// APIARY#4673: the folder a file run would put the sample in and the one it
 /// would start it in, checked like the run itself.
-pub fn placement(route: &str, start_location: &str, start_subfolder: &str, working_directory: &str) -> Result<(String, String), String> {
+pub fn placement(
+    route: &str,
+    guest_image: &str,
+    start_location: &str,
+    start_subfolder: &str,
+    working_directory: &str,
+) -> Result<(String, String), String> {
     if !matches!(route, LINUX_ROUTE | WINDOWS_ROUTE) {
         return Err(format!("{route} takes no subfolder or working directory"));
     }
     let raw = RunOptions {
+        guest_image: guest_image.into(),
         start_location: start_location.into(),
         start_subfolder: start_subfolder.into(),
         working_directory: working_directory.into(),
-        // The preview also covers the locations that need it.
-        elevate: true,
+        // The preview also covers the locations that need it; the Android
+        // guest has no such choice.
+        elevate: guest_image != "android14",
         ..Default::default()
     };
     let options = normalize(route, true, raw)?;
@@ -2135,9 +2145,12 @@ mod tests {
     #[test]
     fn the_placement_preview_uses_the_guests_notation() {
         let pair = |a: &str, b: &str| Ok((a.to_string(), b.to_string()));
-        assert_eq!(placement(WINDOWS_ROUTE, "appdata", "Vendor/App", "temp"), pair("%APPDATA%\\Vendor\\App", "%TEMP%"));
-        assert_eq!(placement(LINUX_ROUTE, "", "app\\bin", ""), pair("~/app/bin", "~/app/bin"));
-        assert!(placement(LINUX_ROUTE, "home", "..", "").is_err());
-        assert!(placement(CAPE_ROUTE, "appdata", "", "").is_err());
+        assert_eq!(placement(WINDOWS_ROUTE, "", "appdata", "Vendor/App", "temp"), pair("%APPDATA%\\Vendor\\App", "%TEMP%"));
+        assert_eq!(placement(LINUX_ROUTE, "debian-arm64", "", "app\\bin", ""), pair("~/app/bin", "~/app/bin"));
+        assert!(placement(LINUX_ROUTE, "", "home", "..", "").is_err());
+        assert!(placement(CAPE_ROUTE, "", "appdata", "", "").is_err());
+        let android = placement(LINUX_ROUTE, "android14", "", "app", "").unwrap_err();
+        assert!(!android.contains("elevate"), "{android}");
+        assert!(placement(LINUX_ROUTE, "no-such-guest", "", "app", "").is_err());
     }
 }

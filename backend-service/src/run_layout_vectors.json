@@ -10,7 +10,8 @@
   "a_b-c",
   "COM10",
   "console",
-  "a/b/c/d"
+  "a/b/c/d",
+  "Cafe\u0301"
  ],
  "refuse": [
   "..",
@@ -65,6 +66,7 @@
   "a\u0000b",
   "a\u202eb",
   "a\u200bb",
+  "\u24b6pp",
   "a/b/c/d/e",
   "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
  ]
