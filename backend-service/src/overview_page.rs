@@ -266,9 +266,9 @@ async fn head(state: &AppState, q: &PageQuery, subject: Option<&str>) -> Value {
     let payloads = to_value(payloads, "payloads").map(|p| u(&p["total"]));
     let recent = to_value(recent, "events");
     let label = range_label(q, &time);
-    let now = Utc::now();
+    let description = description(&label, &time, Utc::now());
     json!({
-        "description": format!("{label} · generated {}", time.date_time_at(&now.to_rfc3339(), now)),
+        "description": description,
         "windowed_note": if windowed {
             Some("The tiles follow the range. The timeline, the sessions tile and the lists below read the last 24 hours.")
         } else {
@@ -281,6 +281,11 @@ async fn head(state: &AppState, q: &PageQuery, subject: Option<&str>) -> Value {
         }),
         "zone": time.zone_label(),
     })
+}
+
+/// The page's subtitle: the window shown and when it was composed.
+fn description(label: &str, time: &crate::display::TimeDisplay, now: DateTime<Utc>) -> String {
+    format!("{label} · generated {}", time.date_time_at(&now.to_rfc3339(), now))
 }
 
 // ---- activity and origins ----------------------------------------------------
@@ -510,9 +515,9 @@ async fn vectors(state: &AppState, q: &PageQuery, subject: Option<&str>) -> Valu
 #[utoipa::path(
     get,
     path = "/api/v1/overview/page",
-    summary = "One region of the overview's live view, composed, filtered and written out here (apiary-dashboard#578): head (tiles, description, protocol timeline, recent events), activity (heatmap of the selected sensors), origins (map pins) or vectors (attack vectors of the selected sensors).",
+    summary = "One region of the overview's live view, composed, filtered and written out here (apiary-dashboard#578): head (tiles, description, protocol timeline, recent events), activity (heatmap of the selected sensors), origins (map pins) or vectors (attack vectors of the selected sensors); description is the subtitle alone.",
     params(
-        ("part" = String, Query, description = "The region: head, activity, origins or vectors."),
+        ("part" = String, Query, description = "The region: head, activity, origins or vectors; or description."),
         ("tz" = inline(Option<String>), Query, description = "The IANA time zone the browser reports, used when the caller's time-zone preference is `browser`."),
         ("since" = inline(Option<String>), Query, description = "Window: `all`, or a duration such as `24h` or `7d`. from/to replace it. Unset, the last 24 hours."),
         ("from" = inline(Option<String>), Query, description = "Window start, RFC 3339, inclusive. Replaces since."),
@@ -547,7 +552,12 @@ pub async fn page(
             origins_answer(dashboard.as_ref())
         }
         "vectors" => vectors(&state, &q, subject).await,
-        _ => return Err((StatusCode::BAD_REQUEST, "part: one of head, activity, origins, vectors".into())),
+        // APIARY#4679: the subtitle alone, for the views without the head's tiles.
+        "description" => {
+            let time = crate::preferences::time_display(&state, subject, q.tz.as_deref()).await;
+            json!({"description": description(&range_label(&q, &time), &time, Utc::now())})
+        }
+        _ => return Err((StatusCode::BAD_REQUEST, "part: one of head, activity, origins, vectors, description".into())),
     };
     Ok(Json(answer))
 }
