@@ -864,6 +864,14 @@ const ADMIN_READ_ROUTES: &[&str] = &[
     "/api/v1/workbench/runs/{id}/viewer/{analyzer_id}/pages",
     "/api/v1/workbench/runs/{id}/viewer/{analyzer_id}/behaviours",
     "/api/v1/config/history",
+    // The administration page (apiary-dashboard#714): its one composed read
+    // and the reads of its parts.
+    "/api/v1/settings/page",
+    "/api/v1/settings/storage",
+    "/api/v1/users",
+    "/api/v1/audit",
+    "/api/v1/services",
+    "/api/v1/services/{name}/logs",
     // Who gets the alert mail, and the alert silences (APIARY#4477).
     "/api/v1/alert-delivery",
     // Every job of the shared GPU queue with its result (summaries of
