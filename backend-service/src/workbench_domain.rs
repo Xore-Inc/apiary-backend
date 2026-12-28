@@ -189,6 +189,14 @@ pub struct WorkbenchRun {
     /// APIARY#4674: the comparison this run is one side of (run_groups.rs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comparison: Option<RunComparison>,
+    /// APIARY#4697/#4708: one record per attempt since this was kept. A run
+    /// from before has none, and nothing is made up for it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempt_log: Vec<crate::run_attempts::Attempt>,
+    /// An ended attempt still waits for its host's clean-up receipt, so the
+    /// sweep looks at this run again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cleanup_pending: bool,
 }
 
 /// A run's place in a comparison (APIARY#4674). While `stage` is `waiting`
