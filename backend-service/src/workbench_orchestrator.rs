@@ -899,8 +899,19 @@ pub(crate) fn refuse_unready(registry: &[workbench_domain::WorkbenchAnalyzer], s
 
 /// Refuses unless the store and the account have room for `runs` more runs.
 /// Held from counting an account's runs until the new ones are stored, so two
-/// submits at once do not both take the last place. One process takes submits.
-pub(crate) static ADMISSION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// submits at once do not both take its last place. One process takes submits,
+/// and one account does not wait for another.
+pub(crate) async fn admission(owner: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, LazyLock, Mutex};
+    static HELD: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
+    let own = {
+        let mut held = HELD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        held.retain(|_, lock| Arc::strong_count(lock) > 1);
+        held.entry(owner.to_string()).or_default().clone()
+    };
+    own.lock_owned().await
+}
 
 pub(crate) async fn admit(state: &AppState, owner: &str, runs: usize) -> Result<(), CreateRunError> {
     let count = crate::workbench_es::count_runs(&state.es)
@@ -1061,7 +1072,7 @@ pub async fn create_run(
             }
         }
     }
-    let _admission = ADMISSION.lock().await;
+    let _admission = admission(&owner).await;
     admit(state, &owner, 1).await?;
     let classification = prepared.classification.clone();
     let registry = workbench_domain::registry(&classification);
