@@ -114,7 +114,14 @@ pub enum Kind {
     Ip,
     Sha256,
     Domain,
+    /// A captured URL, matched exactly: only the downloaded lists know URLs.
+    Url,
+    /// A network, by its AS number: only the downloaded lists know networks.
+    Asn,
 }
+
+/// The longest URL asked about; a longer one is no list entry.
+const URL_MAX: usize = 2048;
 
 fn rank(verdict: &str) -> u8 {
     match verdict {
@@ -169,10 +176,20 @@ pub fn bodies(kind: Kind, values: &[String]) -> (Value, Value) {
         Kind::Ip => "network",
         Kind::Sha256 => "sha256",
         Kind::Domain => "domain",
+        Kind::Url | Kind::Asn => "value",
     };
+    let mut query = json!({"terms": {field: values}});
+    if let Some(row_type) = match kind {
+        Kind::Url => Some("url"),
+        Kind::Asn => Some("asn"),
+        _ => None,
+    } {
+        // `value` also holds the addresses and names of other rows.
+        query = json!({"bool": {"filter": [{"term": {"type": row_type}}, query]}});
+    }
     let ioc = json!({
         "size": HIT_CAP,
-        "query": {"terms": {field: values}},
+        "query": query,
         "_source": ["source", "type", "value", "network", "verdict", "threat", "malware", "tags", "confidence", "reference", "ioc_version", "first_seen", "last_seen",
                     "pulse_id", "pulse_name", "pulse_url", "pulse_author"],
     });
@@ -309,6 +326,13 @@ pub fn assemble(kind: Kind, values: &[String], rep_rows: &[Value], ioc_rows: &[V
                     add(&key, feed_entry(row));
                 }
             }
+            // A path's case is part of the address.
+            Kind::Url | Kind::Asn => {
+                let key = text(&row["value"]);
+                if values.contains(&key) {
+                    add(&key, feed_entry(row));
+                }
+            }
         }
     }
     per.into_iter()
@@ -369,6 +393,8 @@ pub fn providers(kind: Kind, meta_rows: &[Value]) -> BTreeSet<String> {
         Kind::Ip => "ip",
         Kind::Sha256 => "sha256",
         Kind::Domain => "domain",
+        Kind::Url => "url",
+        Kind::Asn => "asn",
     };
     meta_rows
         .iter()
@@ -405,6 +431,14 @@ fn dedupe(values: impl Iterator<Item = String>) -> Vec<String> {
 /// IPv4/IPv6 addresses in canonical spelling, a SHA-256 in lower case, a domain
 /// in lower case; anything else is a 400.
 pub fn parse_list(kind: Kind, raw: &str) -> Result<Vec<String>, String> {
+    // A URL may hold a comma, so it is one value, never a list.
+    if kind == Kind::Url {
+        return match raw.len() {
+            0 => Ok(vec![]),
+            1..=URL_MAX => Ok(vec![raw.to_string()]),
+            _ => Err("url: too long".into()),
+        };
+    }
     let entries: Vec<&str> = raw.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
     if entries.len() > MAX_VALUES {
         return Err(format!("at most {MAX_VALUES} values per kind"));
@@ -412,6 +446,8 @@ pub fn parse_list(kind: Kind, raw: &str) -> Result<Vec<String>, String> {
     let mut out = Vec::with_capacity(entries.len());
     for entry in entries {
         let value = match kind {
+            Kind::Url => return Err("url: not a list".into()),
+            Kind::Asn => entry.parse::<u32>().map(|n| n.to_string()).map_err(|_| "asns: not an AS number".to_string())?,
             Kind::Ip => entry.parse::<IpAddr>().map(|ip| ip.to_string()).map_err(|_| "ips: not an IP address".to_string())?,
             Kind::Sha256 => {
                 let v = entry.to_lowercase();
@@ -432,17 +468,21 @@ pub struct ReputationQuery {
     pub ips: Option<String>,
     pub hashes: Option<String>,
     pub domains: Option<String>,
+    pub url: Option<String>,
+    pub asns: Option<String>,
 }
 
-#[utoipa::path(get, path = "/api/v1/reputation", summary = "Reputation of IP addresses, payload SHA-256 hashes and domains: every upstream feed and lookup service that knows them (#4339).",
+#[utoipa::path(get, path = "/api/v1/reputation", summary = "Reputation of IP addresses, payload SHA-256 hashes, domains, captured URLs and networks: every upstream feed and lookup service that knows them (#4339).",
     params(
         ("ips" = inline(Option<String>), Query, description = "Comma-separated IP addresses, at most 100."),
         ("hashes" = inline(Option<String>), Query, description = "Comma-separated SHA-256 hashes, at most 100."),
-        ("domains" = inline(Option<String>), Query, description = "Comma-separated domain names, at most 100.")
+        ("domains" = inline(Option<String>), Query, description = "Comma-separated domain names, at most 100."),
+        ("url" = inline(Option<String>), Query, description = "One captured URL, matched exactly against the downloaded URL lists."),
+        ("asns" = inline(Option<String>), Query, description = "Comma-separated AS numbers (digits only), at most 100.")
     ),
     responses(
-        (status = 200, description = "{checked_at, rows: {<indicator>: {level (malicious|suspicious|benign|unknown), flagged, outdated, not_looked_up: [lookup service], sources: [{source, kind (feed|lookup), verdict, score, summary, version, looked_up_at, state (found|no_result|outdated), expires_at, reference, malware, tags, pulses: [{id, name, url}], ports, cves, details}]}}}. An indicator no feed lists and no service was asked about has no sources; it is absent when no lookup service handles it (a private address, or the source list unreadable).", body = inline(serde_json::Value), content_type = "application/json"),
-        (status = 400, description = "A value is not an address, hash or domain, or a list is too long.", body = String),
+        (status = 200, description = "{checked_at, rows: {<indicator>: {level (malicious|suspicious|benign|unknown), flagged, sources: [{source, kind (feed|lookup), verdict, score, summary, version, looked_up_at, reference, malware, tags, pulses: [{id, name, url}], ports, cves, details}]}}}. An indicator no source knows is absent.", body = inline(serde_json::Value), content_type = "application/json"),
+        (status = 400, description = "A value is not an address, hash, domain or AS number, or a list or the URL is too long.", body = String),
     ), security(("serviceToken" = [])))]
 pub async fn reputation(State(state): State<AppState>, Query(query): Query<ReputationQuery>) -> Result<Json<Value>, (StatusCode, String)> {
     let meta = state.es.search_index(&[META_INDEX], json!({"size": 100, "_source": ["source", "types", "status"]})).await;
@@ -451,7 +491,7 @@ pub async fn reputation(State(state): State<AppState>, Query(query): Query<Reput
         vec![]
     });
     let mut rows = serde_json::Map::new();
-    for (kind, raw) in [(Kind::Ip, &query.ips), (Kind::Sha256, &query.hashes), (Kind::Domain, &query.domains)] {
+    for (kind, raw) in [(Kind::Ip, &query.ips), (Kind::Sha256, &query.hashes), (Kind::Domain, &query.domains), (Kind::Url, &query.url), (Kind::Asn, &query.asns)] {
         let values = parse_list(kind, raw.as_deref().unwrap_or("")).map_err(|message| (StatusCode::BAD_REQUEST, message))?;
         let (mut found, answered) = read(&state, kind, &values).await;
         if answered {
@@ -550,6 +590,39 @@ mod tests {
         assert!(parse_list(Kind::Domain, "bad domain.com").is_err());
         let many = (0..=MAX_VALUES).map(|i| format!("10.0.0.{i}")).collect::<Vec<_>>().join(",");
         assert!(parse_list(Kind::Ip, &many).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_captured_download_address_is_looked_up_in_the_url_lists() {
+        let url = "http://192.0.2.9/Bin/x.sh?a=1,2";
+        let docs = vec![
+            (IOC_INDEX, "1", json!({"source": "urlhaus", "type": "url", "value": url, "domain": "192.0.2.9", "verdict": "malicious", "threat": "malware_download", "ioc_version": "v1"})),
+            // Another path on the same server is not this address.
+            (IOC_INDEX, "2", json!({"source": "openphish", "type": "url", "value": "http://192.0.2.9/bin/x.sh?a=1,2", "domain": "192.0.2.9", "verdict": "malicious"})),
+        ];
+        let state = crate::caller_limits_router_tests::state(&crate::test_store::serve(docs).await);
+        let query = axum::extract::Query::try_from_uri(&format!("/api/v1/reputation?url={}", crate::services_control::urlencode(url)).parse().unwrap()).unwrap();
+        let Json(out) = reputation(State(state), query).await.unwrap();
+        let row = &out["rows"][url];
+        assert_eq!(row["level"], "malicious", "{out}");
+        let sources: Vec<&str> = row["sources"].as_array().unwrap().iter().map(|s| s["source"].as_str().unwrap()).collect();
+        assert_eq!(sources, vec!["urlhaus"]);
+    }
+
+    #[tokio::test]
+    async fn a_listed_network_is_answered_by_its_number() {
+        let docs = vec![
+            (IOC_INDEX, "1", json!({"source": "spamhaus-asndrop", "type": "asn", "value": "64500", "verdict": "malicious", "threat": "network on Spamhaus ASN-DROP: EXAMPLE"})),
+            // The same text in a row of another kind is not this network.
+            (IOC_INDEX, "2", json!({"source": "other", "type": "domain", "value": "64501", "verdict": "malicious"})),
+        ];
+        let state = crate::caller_limits_router_tests::state(&crate::test_store::serve(docs).await);
+        let query = ReputationQuery { asns: Some("64500,64501".into()), ..Default::default() };
+        let Json(out) = reputation(State(state), Query(query)).await.unwrap();
+        assert_eq!(out["rows"]["64500"]["level"], "malicious", "{out}");
+        assert_eq!(out["rows"]["64500"]["sources"][0]["source"], "spamhaus-asndrop");
+        assert!(out["rows"].get("64501").is_none(), "{out}");
+        assert!(parse_list(Kind::Asn, "AS64500").is_err());
     }
 
     #[tokio::test]
