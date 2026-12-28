@@ -2288,6 +2288,7 @@ mod tests {
         docs.push(record("another-decoy", json!({"content": "hush30 walnut", "session_token": "hush31", "headers": {"cookie": "hush32", "x-api-key": "hush33"}, "queue": "yew"})));
         docs.push(record("another-decoy", json!({"Content": "hush38 aspen", "accessToken": "hush39", "data": {"clientSecret": "hush40", "X-Jwt": "hush41"}, "tokenType": "alder"})));
         docs.push(record("multipot", json!({"cookie": "hush42", "secret": "hush43", "proto": "other"})));
+        docs.push(record("syslog", json!({"event": "message", "format": "rfc5424", "content": "<134>1 - host.example app - - - hush44 rowan", "content_bytes": 44})));
         docs.push(record("multipot", json!({"proto": "hl7", "event": "message", "data": "hush34"})));
         docs.push(record("zeek", json!({"note": "plain"})));
         docs.last_mut().unwrap()["zeek"] = json!({"cookie": "hush36", "payload": "hush37", "uri": "/yew"});

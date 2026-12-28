@@ -1163,21 +1163,23 @@ pub async fn ioc_catalog(State(state): State<AppState>, Query(query): Query<IocC
 }
 
 /// #4339 feeds-2: a `rep` badge (worst verdict, sources that flagged it, their
-/// names) on every payload-hash and domain row the upstream feeds or lookup
+/// names) on every payload-hash, domain and URL row the upstream feeds or lookup
 /// services know. One read of the reputation tables per kind, best effort.
 async fn attach_reputation(state: &AppState, response: &mut Value) {
     use crate::reputation::{badges, Kind};
-    for (name, kind) in [("hash", Kind::Sha256), ("domain", Kind::Domain)] {
+    for (name, kind) in [("hash", Kind::Sha256), ("domain", Kind::Domain), ("url", Kind::Url)] {
+        // A URL is matched as written; hashes and domains in lower case.
+        let fold = |text: &str| if kind == Kind::Url { text.to_string() } else { text.to_lowercase() };
         let Some(rows) = response["kinds"][name].as_array_mut() else { continue };
         let values: Vec<String> = rows
             .iter()
             .take(crate::reputation::LIST_CAP)
-            .filter_map(|row| row["value"].as_str().map(str::to_lowercase))
+            .filter_map(|row| row["value"].as_str().map(fold))
             .filter(|value| crate::reputation::parse_list(kind, value).is_ok())
             .collect();
         let found = badges(state, kind, &values).await;
         for row in rows.iter_mut() {
-            let key = row["value"].as_str().map(str::to_lowercase).unwrap_or_default();
+            let key = row["value"].as_str().map(fold).unwrap_or_default();
             if let Some(badge) = found.get(&key) {
                 row["rep"] = serde_json::to_value(badge).unwrap_or(Value::Null);
             }
@@ -3432,5 +3434,16 @@ mod ioc_command_fallback_tests {
         // Other kinds are unchanged.
         let url = super::ioc_value_clause(super::ioc_kind("url").unwrap(), "/x").unwrap();
         assert_eq!(url["bool"]["should"].as_array().map(Vec::len), Some(1));
+    }
+
+    #[tokio::test]
+    async fn the_indicator_list_marks_a_listed_download_address() {
+        let url = "http://192.0.2.9/Bin/x.sh";
+        let docs = vec![(crate::reputation::IOC_INDEX, "1", serde_json::json!({"source": "urlhaus", "type": "url", "value": url, "verdict": "malicious"}))];
+        let state = crate::caller_limits_router_tests::state(&crate::test_store::serve(docs).await);
+        let mut response = serde_json::json!({"kinds": {"url": [{"value": url}, {"value": "/just/a/path"}]}});
+        super::attach_reputation(&state, &mut response).await;
+        assert_eq!(response["kinds"]["url"][0]["rep"]["level"], "malicious", "the path keeps its case");
+        assert!(response["kinds"]["url"][1].get("rep").is_none());
     }
 }

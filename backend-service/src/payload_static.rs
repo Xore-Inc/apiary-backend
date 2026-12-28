@@ -736,6 +736,7 @@ fn nested_outcome(child: &Value) -> String {
         "analysed" => "Analysed",
         "reused" => return "Same content as an entry already analysed".into(),
         "failed" => "Analysis failed",
+        "not_written" => "Analysed, but its own result could not be saved",
         "node_limit" => return "Stored, not analysed: limit of files per sample".into(),
         "unsupported_kind" => return "Listed only".into(),
         _ if child["storage"] == "integrity_failure" => return "Not stored: bytes did not match their hash".into(),
@@ -783,12 +784,16 @@ fn embedded_region(ghidra: Option<&Value>) -> Region {
     if coverage.is_object() {
         let n = |key: &str| display::count(count_of(&coverage[key]));
         let skipped: u64 = coverage["skipped"].as_object().into_iter().flatten().filter_map(|(_, v)| v.as_u64()).sum();
+        let unsaved = match count_of(&coverage["not_written"]) {
+            0 => String::new(),
+            n => format!(", {} without a saved result", display::count(n)),
+        };
         region.fact(
             "Coverage",
             if coverage["complete"].as_bool() == Some(true) {
                 "Everything found was looked at".to_string()
             } else {
-                format!("Incomplete: {} not searched further, {} left out at a limit; more may be inside", n("unexamined"), display::count(skipped))
+                format!("Incomplete: {} not searched further, {} left out at a limit{unsaved}; more may be inside", n("unexamined"), display::count(skipped))
             },
         );
         region.fact(
@@ -834,8 +839,12 @@ fn embedded_region(ghidra: Option<&Value>) -> Region {
                 )
             })
             .collect();
-        let total = archive["entries_total"].as_u64().unwrap_or(rows.len() as u64);
-        let note = kept_note(rows.len(), total, "the scan");
+        // `stopped`: the archive goes on behind the last member listed, how far is not known.
+        let note = if archive["stopped"].is_string() {
+            format!("The first {} members; the scan stopped there, how many follow is unknown.", display::count(rows.len() as u64))
+        } else {
+            kept_note(rows.len(), archive["entries_total"].as_u64().unwrap_or(rows.len() as u64), "the scan")
+        };
         region.tables.push(
             Table::new(
                 format!("archive-{i}"),
@@ -1337,6 +1346,26 @@ mod tests {
         src.ghidra = Some(json!({"ghidra": {"embedded": {"children": [], "truncated": false}}}));
         let old = regions(&answer(&src, 1, &TimeDisplay::absolute_utc()));
         assert!(fact(region(&old, "embedded"), "Coverage").starts_with("Unknown"));
+    }
+
+    #[test]
+    fn a_cut_member_list_and_an_unsaved_result_say_so() {
+        let member = json!({"name": "a.bin", "size": 1, "compressed": 1, "encrypted": false});
+        let zip = |archive: Value| json!({"kind": "zip", "sha256": "bb", "storage": "stored", "analysis": "unsupported_kind", "traversal": "not_applicable", "archive": archive});
+        let mut src = sample();
+        src.ghidra = Some(json!({"ghidra": {"embedded": {"scan": "scanned", "children": [
+            {"kind": "pe", "sha256": "aa", "storage": "stored", "analysis": "not_written", "traversal": "failed"},
+            zip(json!({"entries": [member], "entries_total": null, "listed_from": "local headers", "stopped": "entry_limit"})),
+            zip(json!({"entries": [member], "entries_total": 1, "listed_from": "local headers"})),
+            zip(json!({"entries": [member], "entries_total": 31}))
+        ], "coverage": {"occurrences": 4, "distinct": 2, "analysed": 0, "reused": 0, "unexamined": 1, "not_written": 1, "skipped": {}, "complete": false}}}}));
+        let shown = regions(&answer(&src, 1, &TimeDisplay::absolute_utc()));
+        let embedded = region(&shown, "embedded");
+        assert!(fact(embedded, "Coverage").contains("1 without a saved result"));
+        assert_eq!(embedded["tables"][0]["rows"][0]["cells"]["outcome"], "Analysed, but its own result could not be saved; the search inside it failed");
+        assert_eq!(embedded["tables"][1]["note"], "The first 1 members; the scan stopped there, how many follow is unknown.");
+        assert!(embedded["tables"][2]["note"].as_str().unwrap_or("").is_empty());
+        assert_eq!(embedded["tables"][3]["note"], "1 of 31 kept by the scan");
     }
 
     #[test]

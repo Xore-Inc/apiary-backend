@@ -118,6 +118,10 @@ pub struct SourceHealth {
     pub cluster_status: String,
     pub total_documents: u64,
     pub sensors: Vec<SensorHealth>,
+    /// #4654: capture-loss windows per collector. On the page's own read only,
+    /// absent from the shell summary's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capture: Option<crate::capture_health::CaptureHealth>,
     pub yara: YaraHealth,
     pub runtime: RuntimeHealth,
     pub ingest: IngestFreshness,
@@ -139,6 +143,9 @@ pub struct SourceHealth {
     /// #4126 follow-up: per sensor, the last 24 h of payloads seen vs captured,
     /// truncated, and seen-not-captured (the gap that alerts).
     pub payload_capture: Vec<crate::payload_seen::PayloadCaptureHealth>,
+    /// #4670: what became of every file the proxy sensor saw in the last 24 h.
+    /// Null when it could not be read.
+    pub file_dispositions: Option<crate::file_disposition::DispositionReport>,
     /// #3573: events in the last 24h that carry no source address because the
     /// fleet itself produced them (our VPS and homeserver, health checks,
     /// operator UIs, link-local and loopback). Not attacker traffic, so not in
@@ -743,7 +750,16 @@ fn with_recent(snapshot: &serde_json::Value, recent: &serde_json::Value) -> serd
     security(("serviceToken" = [])),
 )]
 pub async fn source_health(State(state): State<AppState>) -> Result<Json<SourceHealth>, (StatusCode, String)> {
-    read_source_health(&state).await.map(Json)
+    let (mut health, capture, dispositions) = tokio::join!(
+        read_source_health(&state),
+        crate::capture_health::load(&state.es),
+        crate::file_disposition::read(&state)
+    );
+    if let Ok(health) = &mut health {
+        health.capture = Some(capture);
+        health.file_dispositions = dispositions;
+    }
+    health.map(Json)
 }
 
 /// The source-health reading behind `/api/v1/source-health`, for the shell
@@ -802,7 +818,10 @@ pub(crate) async fn read_source_health(state: &AppState) -> Result<SourceHealth,
     Ok(SourceHealth {
         feeds,
         cluster_status,
+        capture: None,
         payload_capture,
+        // Read for the page alone, not for every shell.
+        file_dispositions: None,
         total_documents,
         sensors,
         yara,

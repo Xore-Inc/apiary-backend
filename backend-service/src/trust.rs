@@ -834,6 +834,9 @@ const ADMIN_READ_ROUTES: &[&str] = &[
     // username/password pairs on the overview (#4036).
     "/api/v1/sandbox/vnc",
     "/api/v1/overview/credential-pairs",
+    // What was uploaded for the sandbox, counted against its receipts
+    // (APIARY#4698); uploading is an administrator's.
+    "/api/v1/payloads/upload/reconciliation",
     // Credentials and bait: HoneyFS implants with their bait passwords, and
     // the credential pairs reused across addresses.
     "/api/v1/credentials",
@@ -843,8 +846,13 @@ const ADMIN_READ_ROUTES: &[&str] = &[
     "/api/v1/mail/{session_id}",
     "/api/v1/artifacts/{kind}/{key}",
     "/api/v1/artifacts/{kind}/{key}/{filename}",
+    // The members of a captured archive (APIARY#4675).
+    "/api/v1/workbench/archive-selections",
+    "/api/v1/workbench/archive-selections/{id}",
     // A sandbox run's guest output, written files and downloads (#4182).
     "/api/v1/workbench/runs/{id}/records/{analyzer_id}",
+    // What a run shares with other samples' runs: files, mutexes, URLs (APIARY#4704).
+    "/api/v1/workbench/runs/{id}/related",
     // Which runs produced a file and what they produced, with paths in the
     // guest (APIARY#4663).
     "/api/v1/payloads/{hash}/derivations",
@@ -855,6 +863,7 @@ const ADMIN_READ_ROUTES: &[&str] = &[
     // The sandbox run viewer: its shell and its Results menu (apiary-dashboard#612).
     "/api/v1/workbench/runs/{id}/viewer/{analyzer_id}",
     "/api/v1/workbench/runs/{id}/viewer/{analyzer_id}/results",
+    "/api/v1/workbench/runs/{id}/viewer/{analyzer_id}/compare",
     "/api/v1/workbench/runs/{id}/viewer/{analyzer_id}/processes",
     "/api/v1/workbench/runs/{id}/viewer/{analyzer_id}/processes/{pid}",
     "/api/v1/workbench/runs/{id}/viewer/{analyzer_id}/processes/{pid}/detail",
@@ -866,6 +875,8 @@ const ADMIN_READ_ROUTES: &[&str] = &[
     "/api/v1/workbench/runs/{id}/viewer/{analyzer_id}/debug",
     "/api/v1/workbench/runs/{id}/viewer/{analyzer_id}/pages",
     "/api/v1/workbench/runs/{id}/viewer/{analyzer_id}/behaviours",
+    // APIARY#4666: analysts' notes.
+    "/api/v1/workbench/runs/{id}/viewer/{analyzer_id}/notes",
     "/api/v1/config/history",
     // The administration page (apiary-dashboard#714): its one composed read
     // and the reads of its parts.
@@ -890,6 +901,8 @@ const ADMIN_READ_ROUTES: &[&str] = &[
     "/api/v1/canarytokens/self-tests",
     // One token with its places, retirement and firings (APIARY#4474, #4475).
     "/api/v1/canarytokens/{id}",
+    // Which unanswered ports are in demand (APIARY#4661).
+    "/api/v1/port-demand",
 ];
 
 /// Stores behind `/api/v1/store/{name}` (and `/{name}/{id}`) only an
