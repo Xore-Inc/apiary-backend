@@ -93,6 +93,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(state.audit.clone().prune_forever());
     apiary_backend::run_subscriptions::spawn(state.clone());
     apiary_backend::canarytokens::spawn_secret_migration(state.clone());
+    apiary_backend::sensor_catalog::spawn_additions(state.clone());
 
     // The route table itself is the library's, so that the #3325
     // contract is generated from the same `Router` this process serves

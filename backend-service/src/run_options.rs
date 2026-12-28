@@ -9,6 +9,9 @@
 //!
 //! Privacy and retention are run-level (`RunPrivacy`), not per analyzer.
 
+use std::sync::LazyLock;
+
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
