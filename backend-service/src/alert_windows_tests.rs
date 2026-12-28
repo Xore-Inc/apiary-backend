@@ -68,22 +68,33 @@ fn answer(docs: &Docs, method: axum::http::Method, uri: axum::http::Uri, body: &
             docs.insert(key, (body, held.unwrap_or(0) + 1));
             axum::Json(json!({"result": "created"})).into_response()
         }
-        [indices, "_search", ..] => {
-            let hits: Vec<Value> = docs
-                .iter()
-                .filter(|((index, _), _)| indices.split(',').any(|wanted| wanted == index))
-                .filter(|(_, (doc, _))| {
-                    body["query"]["term"].as_object().is_none_or(|term| term.iter().all(|(field, value)| doc[field.as_str()] == *value))
-                })
-                .map(|((_, id), (doc, _))| json!({"_id": id, "_source": doc}))
-                .collect();
-            let size = body["size"].as_u64().unwrap_or(10) as usize;
-            axum::Json(json!({"took": 1, "timed_out": false, "_shards": {"total": 1, "successful": 1, "failed": 0},
-                "hits": {"total": {"value": hits.len(), "relation": "eq"}, "hits": hits.into_iter().take(size).collect::<Vec<_>>()}}))
-            .into_response()
-        }
+        [indices, "_pit"] if method == axum::http::Method::POST => axum::Json(json!({"id": indices})).into_response(),
+        [indices, "_search", ..] => search(&docs, indices, &body),
+        ["_search"] => search(&docs, body["pit"]["id"].as_str().unwrap(), &body),
         _ => axum::Json(json!({"acknowledged": true})).into_response(),
     }
+}
+
+fn search(docs: &BTreeMap<(String, String), (Value, i64)>, indices: &str, body: &Value) -> axum::response::Response {
+    let mut hits: Vec<Value> = docs
+        .iter()
+        .filter(|((index, _), _)| indices.split(',').any(|wanted| wanted == index))
+        .filter(|(_, (doc, _))| body["query"]["term"].as_object().is_none_or(|term| term.iter().all(|(field, value)| doc[field.as_str()] == *value)))
+        .filter(|(_, (doc, _))| body["query"]["terms"].as_object().is_none_or(|terms| terms.iter().all(|(field, values)| values.as_array().unwrap().contains(&doc[field.as_str()]))))
+        .enumerate()
+        .map(|(n, ((_, id), (doc, _)))| json!({"_id": id, "_source": doc, "sort": [n]}))
+        .collect();
+    let total = hits.len();
+    let mut buckets: BTreeMap<String, u64> = BTreeMap::new();
+    for hit in &hits {
+        *buckets.entry(hit["_source"]["HeldBy"].as_str().unwrap_or("").into()).or_default() += 1;
+    }
+    let buckets: Vec<Value> = buckets.iter().map(|(key, n)| json!({"key": key, "doc_count": n})).collect();
+    hits.retain(|hit| body["search_after"][0].as_u64().is_none_or(|after| hit["sort"][0].as_u64().unwrap() > after));
+    hits.truncate(body["size"].as_u64().unwrap_or(10) as usize);
+    axum::Json(json!({"took": 1, "timed_out": false, "_shards": {"total": 1, "successful": 1, "failed": 0},
+        "hits": {"total": {"value": total, "relation": "eq"}, "hits": hits}, "aggregations": {"held": {"buckets": buckets}}}))
+    .into_response()
 }
 
 fn at(text: &str) -> DateTime<Utc> {
@@ -234,4 +245,21 @@ async fn a_verified_viewer_neither_reads_nor_changes_windows() {
             .unwrap();
         assert_eq!(app.clone().oneshot(request).await.unwrap().status(), StatusCode::FORBIDDEN, "{method} {path}");
     }
+}
+
+#[test]
+fn a_reason_calls_nobody_and_links_nowhere() {
+    let shown = plain("@everyone <@17> see [this](https://h1.example/) http://h2.example");
+    for bad in ["@e", "@1", "<", ">", "](", "://"] {
+        assert!(!shown.contains(bad), "{bad} in {shown}");
+    }
+    assert_eq!(plain("sensor move, about 2 hours (rack 4)"), "sensor move, about 2 hours (rack 4)");
+}
+
+#[tokio::test]
+async fn a_window_written_by_hand_is_no_longer_than_one_made_here() {
+    let store = Store::start().await;
+    let state = crate::caller_limits_router_tests::state(&store.url);
+    store.put(INDEX, "by-hand", json!(window("by-hand", &["sensor.stale"], "2026-12-01T00:00:00Z", "2027-12-01T00:00:00Z")));
+    assert_eq!(all(&state.es).await.unwrap()[0].ends_at, at("2026-12-08T00:00:00Z"));
 }

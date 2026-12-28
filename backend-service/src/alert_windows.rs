@@ -4,7 +4,10 @@
 //! on every route. Checks go on and alerts are stored, counted and listed; a
 //! held alert says which window holds it (`HeldBy`) and its acknowledgement
 //! and last sending stay as they are. When the window ends or is cancelled,
-//! what is still there and not acknowledged goes out once, as one summary.
+//! what is still there and not acknowledged goes out as one summary. A summary
+//! that does not get out is tried again for [`SUMMARY_FOR`]; only once it is
+//! delivered do its alerts count as sent, and when it is given up they go out
+//! one by one.
 //!
 //! Alerts that stand for an attack, a captured file or a safety check are
 //! never held ([`may_be_held`]). When the windows cannot be read, everything
@@ -33,9 +36,16 @@ const ALERTS: &str = crate::worker::ALERT_INDEX;
 const MAX_WINDOW: chrono::Duration = chrono::Duration::days(7);
 const MAX_AHEAD: chrono::Duration = chrono::Duration::days(90);
 const MAX_REASON_CHARS: usize = 200;
-/// Windows read at once, and alerts one window releases at once.
 const MOST_WINDOWS: usize = 500;
-const MOST_HELD: usize = 500;
+/// Held alerts read at a time.
+const HELD_PAGE: u64 = 500;
+/// Alerts a preview looks at.
+const MOST_PREVIEWED: usize = 500;
+/// How long a summary that does not get out is tried again, and how long a
+/// window that is over keeps its alerts back for it.
+const SUMMARY_FOR: chrono::Duration = chrono::Duration::hours(1);
+/// Longer than one delivery takes with all its tries.
+const SUMMARY_AGAIN: chrono::Duration = chrono::Duration::seconds(30);
 /// An alert last seen longer ago than this has stopped by itself.
 const STILL_SEEN: Duration = Duration::from_secs(5 * 60);
 const NAMED_IN_SUMMARY: usize = 10;
@@ -76,11 +86,13 @@ pub struct Window {
     pub cancelled_at: Option<DateTime<Utc>>,
     pub cancelled_by: String,
     /// When what it held was released, and what became of the summary:
-    /// `nothing`, `sending`, `sent`, `failed` or `no-webhook`.
+    /// `nothing`, `sending`, `sent`, `failed`, `given-up` or `no-webhook`.
     pub released_at: Option<DateTime<Utc>>,
     pub released_alerts: usize,
     pub still_open: usize,
     pub summary_state: String,
+    pub summary_text: String,
+    pub summary_tried_at: Option<DateTime<Utc>>,
 }
 
 impl Window {
@@ -98,6 +110,20 @@ impl Window {
 
     pub fn over(&self, at: DateTime<Utc>) -> bool {
         self.cancelled_at.is_some() || at >= self.ends_at
+    }
+
+    fn summary_waits(&self) -> bool {
+        self.released_at.is_some() && ["sending", "failed"].contains(&self.summary_state.as_str())
+    }
+
+    /// Whether an alert it holds is still kept back: while it is open, and
+    /// after it until its summary is out, for a limited time.
+    pub fn keeps_back(&self, now: DateTime<Utc>) -> bool {
+        match self.released_at {
+            Some(at) => self.summary_waits() && now - at < SUMMARY_FOR,
+            None if self.over(now) => now - self.cancelled_at.unwrap_or(self.ends_at) < SUMMARY_FOR,
+            None => self.open_at(now),
+        }
     }
 
     fn state(&self, now: DateTime<Utc>) -> &'static str {
@@ -131,7 +157,13 @@ pub async fn all(es: &Es) -> anyhow::Result<Vec<Window>> {
     let sort = json!([{"starts_at": {"order": "desc", "unmapped_type": "date"}}]);
     let result = es.search_index(&[INDEX], json!({"size": MOST_WINDOWS, "sort": sort, "query": {"match_all": {}}})).await?;
     let hits = result["hits"]["hits"].as_array().into_iter().flatten();
-    Ok(hits.filter_map(|hit| serde_json::from_value(hit["_source"].clone()).ok()).collect())
+    let read = |hit: &Value| {
+        let mut window: Window = serde_json::from_value(hit["_source"].clone()).ok()?;
+        // One written by hand is not longer than one made here.
+        window.ends_at = window.ends_at.min(window.starts_at.checked_add_signed(MAX_WINDOW)?);
+        Some(window)
+    };
+    Ok(hits.filter_map(read).collect())
 }
 
 /// What a stored alert is to a window.
@@ -147,8 +179,40 @@ fn title(record: &Value) -> String {
     shorten(text("Title").or_else(|| text("Message")).or_else(|| text("Key")).unwrap_or(""), 150)
 }
 
-async fn alerts_held_by(es: &Es, window: &str, size: usize) -> anyhow::Result<Value> {
-    es.search_index(&[ALERTS], json!({"size": size, "track_total_hits": true, "query": {"term": {"HeldBy": window}}})).await
+/// Words in a message that call nobody and link nowhere.
+fn plain(text: &str) -> String {
+    text.replace('@', "@\u{200b}").replace("://", ":\u{200b}//").replace('<', "\u{2039}").replace('>', "\u{203a}").replace("](", "]\u{200b}(")
+}
+
+/// Every alert a window holds.
+async fn held_by(es: &Es, window: &str) -> anyhow::Result<Vec<Value>> {
+    let body = json!({"track_total_hits": true, "sort": [{"_shard_doc": "asc"}], "query": {"term": {"HeldBy": window}}});
+    let (mut records, mut after) = (Vec::new(), None);
+    loop {
+        let page = es.search_cursor(&[ALERTS], body.clone(), HELD_PAGE, after.as_deref()).await?;
+        records.extend(page.hits.iter().map(|hit| hit["_source"].clone()));
+        after = page.next;
+        if after.is_none() {
+            return Ok(records);
+        }
+    }
+}
+
+/// Takes `window`'s mark off an alert, and notes which window it was. With
+/// `sent` it counts as sent then.
+async fn free(es: &Es, key: &str, window: &str, sent: Option<DateTime<Utc>>) -> anyhow::Result<()> {
+    let freed = change(es, ALERTS, key, |record| {
+        if record["HeldBy"] != window {
+            return false;
+        }
+        record["HeldBy"] = Value::Null;
+        record["LastHeldBy"] = json!(window);
+        if let Some(at) = sent {
+            record["LastNotified"] = json!(at.to_rfc3339());
+        }
+        true
+    });
+    freed.await.map(drop)
 }
 
 /// Changes one stored record, retried when another write lands first.
@@ -169,7 +233,7 @@ async fn change(es: &Es, index: &str, id: &str, apply: impl Fn(&mut Value) -> bo
 
 /// Marks a stored alert as held by `window`. `last_sent` puts back the time of
 /// its last sending, for a message that was stamped and then not sent.
-pub async fn hold(es: &Es, key: &str, window: &str, last_sent: Option<&Value>) {
+pub async fn hold(es: &Es, key: &str, window: &str, last_sent: Option<&Value>) -> anyhow::Result<()> {
     let marked = change(es, ALERTS, key, |record| {
         record["HeldBy"] = json!(window);
         record["HeldAt"] = json!(Utc::now().to_rfc3339());
@@ -178,9 +242,7 @@ pub async fn hold(es: &Es, key: &str, window: &str, last_sent: Option<&Value>) {
         }
         true
     });
-    if let Err(error) = marked.await {
-        tracing::warn!(%error, key, "a held alert could not be marked");
-    }
+    marked.await.map(drop)
 }
 
 /// The one message of a window that is over.
@@ -191,12 +253,21 @@ pub struct Summary {
 
 /// Releases what finished windows held. An alert another open window covers
 /// moves to it; what is still seen and unacknowledged is named in the window's
-/// summary and counts as sent now. The window is marked first, so a restart
-/// sends no summary twice.
+/// summary and stays marked until [`settle`]. A summary that did not get out
+/// comes again here, with the same text.
 pub async fn release(es: &Es, windows: &[Window], now: DateTime<Utc>, slow_check: Duration) -> Vec<Summary> {
     let mut summaries = Vec::new();
-    for window in windows.iter().filter(|window| window.released_at.is_none() && window.over(now)) {
-        match release_one(es, windows, window, now, slow_check).await {
+    for window in windows.iter().filter(|window| window.over(now)) {
+        let summary = match window.released_at {
+            None => release_one(es, windows, window, now, slow_check).await,
+            Some(at) if window.summary_waits() && now - at >= SUMMARY_FOR => {
+                settle(es, &window.id, "given-up", now).await;
+                Ok(None)
+            }
+            Some(_) if window.summary_waits() => again(es, window, now).await,
+            Some(_) => Ok(None),
+        };
+        match summary {
             Ok(summary) => summaries.extend(summary),
             Err(error) => tracing::warn!(%error, window = window.id, "a finished maintenance window could not be released; tried again next pass"),
         }
@@ -204,75 +275,103 @@ pub async fn release(es: &Es, windows: &[Window], now: DateTime<Utc>, slow_check
     summaries
 }
 
-async fn release_one(es: &Es, windows: &[Window], window: &Window, now: DateTime<Utc>, slow_check: Duration) -> anyhow::Result<Option<Summary>> {
-    let held = alerts_held_by(es, &window.id, MOST_HELD).await?;
-    let mut released = Vec::new();
-    let mut open = Vec::new();
-    for hit in held["hits"]["hits"].as_array().into_iter().flatten() {
-        let record = &hit["_source"];
-        let Some(key) = record["Key"].as_str() else { continue };
-        let Some((kind, sensors, severity)) = parts(record) else { continue };
-        if let Some(next) = holder(windows, now, kind, &sensors, &severity) {
-            hold(es, key, &next.id, None).await;
-            continue;
+/// A summary whose sending failed, or was cut off by a restart.
+async fn again(es: &Es, window: &Window, now: DateTime<Utc>) -> anyhow::Result<Option<Summary>> {
+    let recent = |record: &Value| record["summary_tried_at"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok()).is_some_and(|at| now - at.to_utc() < SUMMARY_AGAIN);
+    let claimed = change(es, INDEX, &window.id, |record| {
+        let waits = ["sending", "failed"].iter().any(|state| record["summary_state"] == *state) && !recent(record);
+        if waits {
+            record["summary_tried_at"] = json!(now);
         }
-        // A check that runs less often than every pass is seen less recently.
-        let patience = STILL_SEEN + if kind == AlertKind::IngestLag { slow_check } else { Duration::ZERO };
-        let seen = record["LastSeen"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok());
-        let still = !record["Acknowledged"].as_bool().unwrap_or(false) && seen.is_some_and(|at| (now - at.to_utc()).to_std().unwrap_or_default() <= patience);
+        waits
+    });
+    Ok(claimed.await?.then(|| Summary { window: window.id.clone(), text: window.summary_text.clone() }))
+}
+
+async fn release_one(es: &Es, windows: &[Window], window: &Window, now: DateTime<Utc>, slow_check: Duration) -> anyhow::Result<Option<Summary>> {
+    let held = held_by(es, &window.id).await?;
+    let (mut released, mut open) = (0, Vec::new());
+    for record in &held {
+        let Some(key) = record["Key"].as_str() else { continue };
+        let about = parts(record);
+        if let Some((kind, sensors, severity)) = &about {
+            if let Some(next) = holder(windows, now, *kind, sensors, severity) {
+                hold(es, key, &next.id, None).await?;
+                continue;
+            }
+        }
+        released += 1;
+        // What the window is not for was marked by mistake: it goes out by itself.
+        let still = about.filter(|(kind, sensors, severity)| window.covers(*kind, sensors, severity)).is_some_and(|(kind, ..)| {
+            // A check that runs less often than every pass is seen less recently.
+            let slow = matches!(kind, AlertKind::IngestLag | AlertKind::DeliveryLag);
+            let patience = STILL_SEEN + if slow { slow_check } else { Duration::ZERO };
+            let seen = record["LastSeen"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok());
+            !record["Acknowledged"].as_bool().unwrap_or(false) && seen.is_some_and(|at| (now - at.to_utc()).to_std().unwrap_or_default() <= patience)
+        });
         if still {
             open.push(title(record));
+        } else {
+            free(es, key, &window.id, None).await?;
         }
-        released.push((key.to_owned(), still));
+    }
+    let ended = if window.cancelled_at.is_some() { "cancelled" } else { "ended" };
+    let mut text = format!("Maintenance window {ended}: {}. Held alerts still open: {}.", plain(window.reason.trim_end_matches('.')), open.len());
+    for title in open.iter().take(NAMED_IN_SUMMARY) {
+        text += &format!("\n- {}", plain(title));
+    }
+    if open.len() > NAMED_IN_SUMMARY {
+        text += &format!("\n- and {} more", open.len() - NAMED_IN_SUMMARY);
     }
     let claimed = change(es, INDEX, &window.id, |record| {
         if !record["released_at"].is_null() {
             return false;
         }
         record["released_at"] = json!(now);
-        record["released_alerts"] = json!(released.len());
+        record["released_alerts"] = json!(released);
         record["still_open"] = json!(open.len());
         record["summary_state"] = json!(if open.is_empty() { "nothing" } else { "sending" });
+        if !open.is_empty() {
+            record["summary_text"] = json!(text);
+            record["summary_tried_at"] = json!(now);
+        }
         true
     });
     if !claimed.await? {
         return Ok(None);
     }
-    // The window is marked: a failure from here on must not lose the summary.
-    for (key, still) in released {
-        let freed = change(es, ALERTS, &key, |record| {
-            record["HeldBy"] = Value::Null;
-            if still {
-                record["LastNotified"] = json!(now.to_rfc3339());
-            }
-            true
-        });
-        if let Err(error) = freed.await {
-            tracing::warn!(%error, key, "a released alert could not be marked");
-        }
-    }
-    if open.is_empty() {
-        return Ok(None);
-    }
-    let ended = if window.cancelled_at.is_some() { "cancelled" } else { "ended" };
-    let mut text = format!("Maintenance window {ended}: {}. Held alerts still open: {}.", window.reason.trim_end_matches('.'), open.len());
-    for title in open.iter().take(NAMED_IN_SUMMARY) {
-        text += &format!("\n- {title}");
-    }
-    if open.len() > NAMED_IN_SUMMARY {
-        text += &format!("\n- and {} more", open.len() - NAMED_IN_SUMMARY);
-    }
-    Ok(Some(Summary { window: window.id.clone(), text }))
+    tracing::info!(window = window.id, ended, released, still_open = open.len(), "a maintenance window was released");
+    Ok((!open.is_empty()).then(|| Summary { window: window.id.clone(), text }))
 }
 
-/// Records what became of a summary.
-pub async fn settle(es: &Es, window: &str, state: &str) {
+/// Records what became of a summary. Once it is out, or nobody is there to
+/// get it, its alerts count as sent; given up, they go out by themselves.
+pub async fn settle(es: &Es, window: &str, state: &str, now: DateTime<Utc>) {
     let written = change(es, INDEX, window, |record| {
         record["summary_state"] = json!(state);
         true
     });
     if let Err(error) = written.await {
-        tracing::warn!(%error, window, "a maintenance summary's outcome could not be recorded");
+        return tracing::warn!(%error, window, "a maintenance summary's outcome could not be recorded");
+    }
+    let sent = match state {
+        "failed" => return,
+        "given-up" => {
+            tracing::error!(window, "a maintenance summary did not get out; its alerts are sent one by one");
+            None
+        }
+        _ => Some(now),
+    };
+    let freed = async {
+        for record in held_by(es, window).await? {
+            if let Some(key) = record["Key"].as_str() {
+                free(es, key, window, sent).await?;
+            }
+        }
+        anyhow::Ok(())
+    };
+    if let Err(error) = freed.await {
+        tracing::warn!(%error, window, "a released alert could not be marked");
     }
 }
 
@@ -370,11 +469,14 @@ pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, Refusal>
     let now = Utc::now();
     let mut windows = all(&state.es).await.map_err(bad_gateway)?;
     windows.sort_by(|a, b| b.starts_at.cmp(&a.starts_at).then_with(|| a.id.cmp(&b.id)));
+    let waiting: Vec<&str> = windows.iter().filter(|window| window.released_at.is_none()).map(|window| window.id.as_str()).collect();
+    let by_window = json!({"size": 0, "query": {"terms": {"HeldBy": waiting}}, "aggs": {"held": {"terms": {"field": "HeldBy", "size": MOST_WINDOWS}}}});
+    let counted = if waiting.is_empty() { Value::Null } else { state.es.search_index(&[ALERTS], by_window).await.map_err(bad_gateway)? };
     let mut rows = Vec::new();
     for window in &windows {
         let held = match window.released_at {
             Some(_) => window.released_alerts as u64,
-            None => alerts_held_by(&state.es, &window.id, 0).await.map_err(bad_gateway)?["hits"]["total"]["value"].as_u64().unwrap_or(0),
+            None => counted["aggregations"]["held"]["buckets"].as_array().into_iter().flatten().find(|bucket| bucket["key"] == window.id.as_str()).and_then(|bucket| bucket["doc_count"].as_u64()).unwrap_or(0),
         };
         let mut row = json!(window);
         row["state"] = json!(window.state(now));
@@ -518,7 +620,7 @@ pub async fn preview(State(state): State<AppState>, Json(scope): Json<Scope>) ->
         .es
         .search_index(
             &[ALERTS],
-            json!({"size": MOST_HELD, "track_total_hits": true, "sort": [{"LastSeen": {"order": "desc"}}], "query": {"range": {"LastSeen": {"gte": since.to_rfc3339()}}}}),
+            json!({"size": MOST_PREVIEWED, "track_total_hits": true, "sort": [{"LastSeen": {"order": "desc"}}], "query": {"range": {"LastSeen": {"gte": since.to_rfc3339()}}}}),
         )
         .await
         .map_err(bad_gateway)?;
@@ -532,7 +634,7 @@ pub async fn preview(State(state): State<AppState>, Json(scope): Json<Scope>) ->
     }
     let count = matching.len();
     matching.truncate(PREVIEW_NAMED);
-    let complete = found["hits"]["total"]["value"].as_u64().unwrap_or(0) <= MOST_HELD as u64;
+    let complete = found["hits"]["total"]["value"].as_u64().unwrap_or(0) <= MOST_PREVIEWED as u64;
     Ok(Json(json!({"since": since, "count": count, "complete": complete, "alerts": matching})))
 }
 

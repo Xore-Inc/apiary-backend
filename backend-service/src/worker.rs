@@ -585,12 +585,12 @@ impl Notifier {
             // and whether it is acknowledged stay as they are.
             let severity = if shown.severity.is_empty() { shown.kind.spec().severity } else { shown.severity.as_str() };
             let holder = if due { alert_windows::holder(&self.windows, chrono::Utc::now(), shown.kind, &shown.refs.sensors, severity) } else { None };
-            // Held before, and its window's summary is still to come. A summary
-            // that is an hour late no longer keeps the alert back.
-            let held = record["HeldBy"].as_str().is_some_and(|id| {
-                let recent = chrono::Utc::now() - chrono::Duration::hours(1);
-                self.windows.iter().any(|window| window.id == id && window.released_at.is_none() && window.ends_at > recent)
-            });
+            // Held before, and its window's summary is still to come. Only by a
+            // window that is for such an alert: any other mark is taken off.
+            let marked = record["HeldBy"].as_str().and_then(|id| self.windows.iter().find(|window| window.id == id));
+            let is_for = |window: &Window| window.covers(shown.kind, &shown.refs.sensors, severity);
+            let held = marked.is_some_and(|window| is_for(window) && window.keeps_back(chrono::Utc::now()));
+            let mistaken = marked.is_some_and(|window| !is_for(window));
             let last_sent = record["LastNotified"].clone();
             let notify = due && holder.is_none() && (!held || severity == "critical");
             if notify || (mark_only && last_notified.is_none() && !held) {
@@ -599,7 +599,7 @@ impl Notifier {
             if let Some(window) = holder {
                 record["HeldBy"] = json!(window.id);
                 record["HeldAt"] = json!(now);
-            } else if notify && !record["HeldBy"].is_null() {
+            } else if (notify || mistaken) && !record["HeldBy"].is_null() {
                 record["HeldBy"] = Value::Null;
             }
             let result = if existed {
@@ -1427,7 +1427,9 @@ impl Notifier {
             let holder = || alert_windows::holder(&self.windows, chrono::Utc::now(), message.kind, &message.sensors, &message.severity);
             if self.send(&message.text, || holder().is_some()).await.is_none() {
                 if let Some(window) = holder() {
-                    alert_windows::hold(&self.state.es, &message.key, &window.id, Some(&message.last_sent)).await;
+                    if let Err(error) = alert_windows::hold(&self.state.es, &message.key, &window.id, Some(&message.last_sent)).await {
+                        tracing::warn!(%error, key = message.key, "a held alert could not be marked");
+                    }
                 }
             }
         }
@@ -1440,7 +1442,7 @@ impl Notifier {
                     _ => "failed",
                 }
             };
-            alert_windows::settle(&self.state.es, &summary.window, outcome).await;
+            alert_windows::settle(&self.state.es, &summary.window, outcome, chrono::Utc::now()).await;
         }
     }
 

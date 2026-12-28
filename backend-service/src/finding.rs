@@ -970,6 +970,7 @@ pub fn alert_mapping() -> Value {
         // APIARY#4707: the maintenance window that holds the alert, if one does.
         "HeldBy": keyword,
         "HeldAt": {"type": "date"},
+        "LastHeldBy": keyword,
         "Title": {"type": "text"},
         "Reason": {"type": "text"},
         "Severity": keyword,
