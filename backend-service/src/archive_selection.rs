@@ -25,6 +25,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::Path as FsPath;
+use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
 use axum::extract::{Extension, Path, Query, State};
@@ -43,7 +44,7 @@ use crate::run_options::RunPrivacy;
 use crate::trust::VerifiedActor;
 use crate::workbench_api::require_actor;
 use crate::workbench_domain::{self, WorkbenchSelection};
-use crate::AppState;
+use crate::{upload_ledger, AppState};
 
 pub const INDEX: &str = "dashboard-archive-selections-v1";
 /// Part of the listing's revision: raise it when the listing is made differently.
@@ -130,9 +131,12 @@ pub struct Member {
     pub selectable: bool,
     /// Why it cannot be chosen.
     pub reason: Option<&'static str>,
+    /// What decides which analyzers take it.
+    #[serde(skip)]
+    classification: Option<PayloadClassification>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Listing {
     pub revision: String,
     pub total: usize,
@@ -192,6 +196,7 @@ fn listing(
                 analyzers: Vec::new(),
                 selectable: false,
                 reason: archive_zip::refusal(entry, max_member),
+                classification: None,
             };
             if member.reason.is_none() && unpacked + entry.size > MAX_UNPACKED {
                 member.reason = Some("past the most one listing unpacks");
@@ -210,7 +215,8 @@ fn listing(
                                 .entry(format!("{classification:?}"))
                                 .or_insert_with(|| analyzers(&classification))
                                 .clone();
-                            member.kind = Some(classification.label);
+                            member.kind = Some(classification.label.clone());
+                            member.classification = Some(classification);
                             member.selectable = true;
                         }
                         Err(_) => member.reason = Some("it could not be classified"),
@@ -252,6 +258,65 @@ async fn read_archive(parent: String) -> Result<(Vec<u8>, Listing), Refusal> {
     })
     .await
     .map_err(storage)?
+}
+
+/// Listings of the last archives, by digest and size limit: the file under a
+/// digest does not change, and reading a selection must not unpack it again.
+static KEPT: Mutex<Vec<(String, u64, Instant, Listing)>> = Mutex::new(Vec::new());
+const KEPT_MOST: usize = 16;
+const KEPT_FOR: std::time::Duration = std::time::Duration::from_secs(HOURS as u64 * 3600);
+/// Archives are read into memory one at a time for a listing.
+static ONE_LISTING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+fn kept(parent: &str, max_member: u64) -> Option<Listing> {
+    let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+    kept.retain(|(_, _, at, _)| at.elapsed() < KEPT_FOR);
+    kept.iter().find(|(digest, most, ..)| digest == parent && *most == max_member).map(|(.., listed)| listed.clone())
+}
+
+fn keep(parent: String, max_member: u64, listed: Listing) {
+    let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+    kept.retain(|(digest, ..)| *digest != parent);
+    if kept.len() >= KEPT_MOST {
+        kept.remove(0);
+    }
+    kept.push((parent, max_member, Instant::now(), listed));
+}
+
+/// The listing of a stored archive, for reading only: an approval reads the
+/// archive itself again. Which analyzers can take a member is asked now.
+async fn listed(parent: &str) -> Result<Listing, Refusal> {
+    let max_member = crate::payload_upload::sample_max_bytes();
+    let known = |parent: &str| {
+        crate::payload_paths::resolve_payload(parent).map_err(|_| refuse(StatusCode::NOT_FOUND, "the archive is not stored here"))?;
+        Ok::<_, Refusal>(kept(parent, max_member).map(|mut listed| {
+            let mut by_kind: HashMap<String, Vec<Analyzer>> = HashMap::new();
+            for member in &mut listed.members {
+                if let Some(classification) = &member.classification {
+                    member.analyzers = by_kind.entry(format!("{classification:?}")).or_insert_with(|| ready_analyzers(classification)).clone();
+                }
+            }
+            listed
+        }))
+    };
+    if let Some(listed) = known(parent)? {
+        return Ok(listed);
+    }
+    let _one = ONE_LISTING.acquire().await.map_err(storage)?;
+    // Another request may have listed it meanwhile.
+    if let Some(listed) = known(parent)? {
+        return Ok(listed);
+    }
+    let (_, listed) = read_archive(parent.to_string()).await?;
+    keep(parent.to_string(), max_member, listed.clone());
+    Ok(listed)
+}
+
+/// Gives a selection back when nothing was started from it.
+async fn reopen(es: &Es, record: &mut Selection) -> Result<(), Refusal> {
+    record.state = "awaiting".into();
+    record.chosen.clear();
+    es.index_doc_listed(INDEX, &record.id, json!(record)).await.map_err(storage)
 }
 
 fn time(at: DateTime<Utc>) -> String {
@@ -401,14 +466,39 @@ where
     record.state = "starting".into();
     claim(es, &record, seq_no, primary_term).await?;
 
+    // A receipt for every member before any of them is stored, as for an upload.
+    // It is named after the selection and the member, so approving once more
+    // after a failure finds the same one.
+    let mut receipts = Vec::new();
+    for (member, ..) in &picked {
+        let opened = json!({
+            "name": crate::upload_store::safe_name(&member.name), "origin": "uploaded", "parent_sha256": record.parent_sha256,
+            "selection_id": record.id, "uploaded_by": actor, "uploaded_at": time(now),
+        });
+        match upload_ledger::open(es, upload_ledger::Kind::Sample, &format!("archive:{}", record.id), &member.id, opened).await {
+            Ok(receipt) => receipts.push(receipt),
+            Err(error) => {
+                tracing::error!(selection = %record.id, ?error, "no receipt for an archive member; nothing stored");
+                reopen(es, &mut record).await?;
+                return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "uploads cannot be recorded now; nothing was stored"));
+            }
+        }
+    }
     let mut stored = Vec::new();
-    for (member, _, bytes) in &picked {
+    for ((member, _, bytes), receipt) in picked.iter().zip(&receipts) {
         match crate::upload_store::store_bytes(bytes, upload_dir, max_member).await {
-            Ok(part) => stored.push(part),
+            Ok(part) => {
+                let fields = json!({"sha256": part.sha256, "size": part.size, "kind": member.classification.as_ref().map(|c| &c.code), "new": part.created});
+                // Not completed, it stays pending, and the reconciliation read counts it.
+                match receipt.complete(es, fields).await {
+                    Ok(true) => {}
+                    other => tracing::warn!(selection = %record.id, receipt = %receipt.id, ?other, "receipt of an archive member not completed"),
+                }
+                stored.push(part);
+            }
             Err(error) => {
                 tracing::error!(selection = %record.id, %error, "archive member not stored");
-                record.state = "awaiting".into();
-                es.index_doc_listed(INDEX, &record.id, json!(record)).await.map_err(storage)?;
+                reopen(es, &mut record).await?;
                 return Err(refuse(StatusCode::INTERNAL_SERVER_ERROR, format!("member {} could not be stored", member.number)));
             }
         }
@@ -416,15 +506,6 @@ where
 
     let mut shares = Vec::new();
     for ((member, analyzers, _), part) in picked.into_iter().zip(stored) {
-        let upload = json!({
-            "sha256": part.sha256, "size": part.size, "name": crate::upload_store::safe_name(&member.name),
-            "origin": "uploaded", "parent_sha256": record.parent_sha256, "selection_id": record.id,
-            "uploaded_by": actor, "uploaded_at": time(now),
-        });
-        let upload_id = workbench_domain::random_id("upload");
-        if let Err(error) = es.index_doc_create(crate::payload_upload::UPLOADS_INDEX, &upload_id, upload).await {
-            tracing::warn!(selection = %record.id, %error, "upload record of an archive member not written");
-        }
         let mut chosen = Chosen {
             member: member.id,
             analyzers: analyzers.iter().map(|s| s.analyzer_id.clone()).collect(),
@@ -445,9 +526,7 @@ where
 
     if record.chosen.iter().all(|c| c.run_id.is_empty()) {
         let why = record.chosen.first().map(|c| c.error.clone()).unwrap_or_default();
-        record.state = "awaiting".into();
-        record.chosen.clear();
-        es.index_doc_listed(INDEX, &record.id, json!(record)).await.map_err(storage)?;
+        reopen(es, &mut record).await?;
         return Err(refuse(StatusCode::CONFLICT, format!("nothing was started: {why}")));
     }
     record.state = "approved".into();
@@ -520,7 +599,7 @@ pub async fn create(
         return Err(refuse(StatusCode::BAD_REQUEST, "sha256 takes a SHA-256"));
     }
     counted(&actor)?;
-    let (_, listed) = read_archive(parent.clone()).await?;
+    let listed = listed(&parent).await?;
     let now = Utc::now();
     let record = Selection {
         id: workbench_domain::random_id("archive"),
@@ -611,8 +690,8 @@ pub async fn read(
 ) -> Result<Json<Value>, Refusal> {
     let actor = require_actor(&headers)?;
     let (record, ..) = fetch(&state.es, &id, &actor).await?;
-    let listed = read_archive(record.parent_sha256.clone()).await;
-    let listed = listed.as_ref().map(|(_, listed)| listed).map_err(error_text);
+    let listed = listed(&record.parent_sha256).await;
+    let listed = listed.as_ref().map_err(error_text);
     Ok(Json(view(&record, listed, &query.q, Utc::now())))
 }
 
@@ -635,6 +714,7 @@ pub async fn read(
         (status = 415, description = "The body is not `application/json`.", body = String, content_type = "text/plain"),
         (status = 422, description = "The body or the archive is not readable.", body = String, content_type = "text/plain"),
         (status = 500, description = "A member could not be stored.", body = inline(serde_json::Value), content_type = "application/json"),
+        (status = 503, description = "The upload cannot be recorded; nothing was stored.", body = inline(serde_json::Value), content_type = "application/json"),
         (status = 403, description = "Not a verified administrator.", body = inline(serde_json::Value), content_type = "application/json"),
         (status = 429, description = "Upload rate limit reached.", body = inline(serde_json::Value), content_type = "application/json"),
         (status = 502, description = "Elasticsearch refused or failed.", body = inline(serde_json::Value), content_type = "application/json"),
@@ -755,6 +835,9 @@ mod tests {
 
     type Docs = Arc<Mutex<HashMap<String, (Value, i64)>>>;
 
+    /// The store whose receipts are refused.
+    static REFUSED: Mutex<Option<Docs>> = Mutex::new(None);
+
     /// Elasticsearch's document reads and writes, with create and
     /// compare-and-swap.
     async fn store() -> (Es, Docs) {
@@ -763,6 +846,7 @@ mod tests {
         async fn answer(State(docs): State<Docs>, method: Method, uri: Uri, body: String) -> (StatusCode, Json<Value>) {
             let path = uri.path().to_string();
             let query = uri.query().unwrap_or_default().to_string();
+            let store = docs.clone();
             let mut docs = docs.lock().unwrap();
             let held = docs.get(&path).cloned();
             if method == Method::GET {
@@ -770,6 +854,10 @@ mod tests {
                     Some((source, seq)) => (StatusCode::OK, Json(json!({"_source": source, "_seq_no": seq, "_primary_term": 1}))),
                     None => (StatusCode::NOT_FOUND, Json(json!({"found": false}))),
                 };
+            }
+            let refused = REFUSED.lock().unwrap().as_ref().is_some_and(|of| Arc::ptr_eq(of, &store));
+            if refused && path.contains(crate::payload_upload::UPLOADS_INDEX) {
+                return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({})));
             }
             let seq = held.map(|(_, seq)| seq);
             let expected = query.split('&').find_map(|p| p.strip_prefix("if_seq_no=")).and_then(|v| v.parse().ok());
@@ -1004,5 +1092,50 @@ mod tests {
         assert_eq!(refused.0, StatusCode::CONFLICT);
         let (record, ..) = fetch(&es, "s3", "ada").await.unwrap();
         assert_eq!((record.state.as_str(), record.chosen.len()), ("awaiting", 0));
+    }
+
+    /// The decision of 2026-12-27 for uploads holds for members too.
+    #[tokio::test]
+    async fn no_member_is_stored_without_its_receipt() {
+        let (es, docs) = store().await;
+        let data = archive();
+        let listed = selection(&es, &data, "s4", Utc::now() + Duration::hours(1)).await;
+        let dir = std::env::temp_dir().join(format!("apiary-archive-{}-s4", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let queued = Arc::new(Mutex::new(Vec::new()));
+        let first = listed.members[0].id.as_str();
+        let receipts = || -> Vec<Value> {
+            docs.lock().unwrap().iter().filter(|(path, _)| path.contains(crate::payload_upload::UPLOADS_INDEX)).map(|(_, (doc, _))| doc.clone()).collect()
+        };
+        let files = || std::fs::read_dir(&dir).unwrap().count();
+
+        // The receipts' index takes nothing: no file, no run, and the selection stays open.
+        *REFUSED.lock().unwrap() = Some(docs.clone());
+        let refused = approve_as(&es, "s4", "ada", &data, body(&listed.revision, &[first]), &queued).await;
+        *REFUSED.lock().unwrap() = None;
+        assert_eq!(refused.unwrap_err(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!((files(), receipts().len(), queued.lock().unwrap().len()), (0, 0, 0));
+        assert_eq!(fetch(&es, "s4", "ada").await.unwrap().0.state, "awaiting");
+
+        approve_as(&es, "s4", "ada", &data, body(&listed.revision, &[first]), &queued).await.unwrap();
+        let written = receipts();
+        assert_eq!((files(), written.len()), (1, 1));
+        assert_eq!((&written[0]["state"], &written[0]["sha256"], &written[0]["selection_id"]), (&json!("stored"), &json!(listed.members[0].sha256), &json!("s4")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_listing_is_kept_for_reading_and_only_so_many() {
+        let data = archive();
+        let parent = parent_of(&data);
+        keep(parent.clone(), 7, listed(&data));
+        assert_eq!(kept(&parent, 7).unwrap().revision, listed(&data).revision);
+        assert!(kept(&parent, 8).is_none(), "another size limit lists differently");
+        for n in 0..KEPT_MOST {
+            keep(format!("other-{n}"), 7, listed(&data));
+        }
+        assert!(kept(&parent, 7).is_none());
+        assert!(KEPT.lock().unwrap().len() <= KEPT_MOST);
     }
 }
