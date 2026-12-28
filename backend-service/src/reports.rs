@@ -8,9 +8,28 @@ use axum::{
     response::IntoResponse,
 };
 use base64::Engine;
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::AppState;
+
+/// One generated report's stored fields, under the rule for who may read it.
+pub(crate) async fn stored_report(state: &AppState, id: &str, excludes: &[&str]) -> Result<Value, (StatusCode, String)> {
+    let body = json!({"size": 1, "_source": {"excludes": excludes}, "query": {"term": {"id": id}}});
+    let result = state
+        .es
+        .search_index(&["dashboard-generated-reports-v1"], body)
+        .await
+        .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
+    let hit = result["hits"]["hits"]
+        .as_array()
+        .and_then(|hits| hits.first())
+        .ok_or((StatusCode::NOT_FOUND, "no such report".to_string()))?;
+    let source = &hit["_source"];
+    if crate::credential_view::accounts_only() && source["viewer_readable"] != true {
+        return Err((StatusCode::FORBIDDEN, "this report is for administrators".to_string()));
+    }
+    Ok(source.clone())
+}
 
 #[utoipa::path(
     get,
@@ -31,20 +50,7 @@ pub async fn pdf(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let body = json!({"size": 1, "query": {"term": {"id": id}}});
-    let result = state
-        .es
-        .search_index(&["dashboard-generated-reports-v1"], body)
-        .await
-        .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
-    let hit = result["hits"]["hits"]
-        .as_array()
-        .and_then(|hits| hits.first())
-        .ok_or((StatusCode::NOT_FOUND, "no such report".to_string()))?;
-    let source = &hit["_source"];
-    if crate::credential_view::accounts_only() && source["viewer_readable"] != true {
-        return Err((StatusCode::FORBIDDEN, "this report is for administrators".to_string()));
-    }
+    let source = stored_report(&state, &id, &[]).await?;
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(source["pdf_base64"].as_str().unwrap_or(""))
         .map_err(|error| (StatusCode::BAD_GATEWAY, format!("pdf decode: {error}")))?;
