@@ -264,18 +264,28 @@ pub fn assess(kind: Kind, value: &str, rep: &Rep, beside: &Beside, policy: &Poli
         say("not_readable", "Part of the stored evidence could not be read, so this is not a final answer.".into());
     }
     reasons.extend(withdrawn);
+    // Said, not weighed: the verdicts stay the sources' own.
+    let against: Vec<_> = rep.sources.iter().filter(|source| source.verdict == "benign" && source.state == "found").collect();
+    if !warnings.is_empty() && !against.is_empty() {
+        let sources: Vec<String> = against.iter().map(|source| source.source.clone()).collect();
+        reasons.push(Reason { code: "opposed", text: format!("{} {} it clean.", names(&sources), if sources.len() == 1 { "calls" } else { "call" }) });
+    }
 
     let mut evidence: Vec<Evidence> = warnings
         .iter()
+        .chain(if warnings.is_empty() { &[] } else { against.as_slice() })
         .map(|source| {
             let mut facts = Vec::new();
+            if source.verdict == "benign" {
+                facts.push("calls it clean".to_string());
+            }
             if let Some(at) = source.dates.seen {
                 facts.push(format!("seen {}", when(at)));
             }
             if let Some(at) = source.dates.published {
                 facts.push(format!("published {}", when(at)));
             }
-            if facts.is_empty() {
+            if source.dates.seen.is_none() && source.dates.published.is_none() {
                 facts.push("gives no date".into());
             }
             if let Some(at) = time(&json!(source.looked_up_at)) {
@@ -507,6 +517,24 @@ mod tests {
         assert_eq!((&after.seen_at, &after.seen_by), (&before.seen_at, &before.seen_by));
         // An own sighting does.
         assert_eq!(judge(&[old], &[], &seen_here("2026-12-27T00:00:00Z"), &policy(), now()).unwrap().seen_by, "own");
+    }
+
+    #[test]
+    fn a_current_clean_answer_is_named_beside_the_warning_and_changes_nothing() {
+        let warning = answer("abuseipdb", "2026-10-01T00:00:00Z", "2027-01-05T00:00:00Z");
+        let clean = |recheck: &str| {
+            let mut row = answer("greynoise", "2026-12-27T00:00:00Z", recheck);
+            row["verdict"] = json!("benign");
+            row
+        };
+        let out = judge(&[warning.clone(), clean("2027-01-05T00:00:00Z")], &[], &known(), &policy(), now()).unwrap();
+        assert_eq!(codes(&out), ("review_due", vec!["window_passed", "opposed"]));
+        assert_eq!(out.reasons[1].text, "greynoise calls it clean.");
+        assert_eq!(out.seen_by, "abuseipdb", "a clean answer's sighting renews no warning");
+        assert!(out.evidence.iter().any(|item| item.source == "greynoise" && item.text.starts_with("calls it clean, seen")));
+        // An outdated clean answer says nothing any more.
+        let old = judge(&[warning, clean("2026-12-01T00:00:00Z")], &[], &known(), &policy(), now()).unwrap();
+        assert_eq!(codes(&old), ("review_due", vec!["window_passed"]));
     }
 
     #[test]
