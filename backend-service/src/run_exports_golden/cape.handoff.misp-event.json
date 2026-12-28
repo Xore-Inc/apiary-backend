@@ -1,0 +1,113 @@
+{
+  "Event": {
+    "Attribute": [
+      {
+        "category": "Payload delivery",
+        "comment": "sample",
+        "disable_correlation": false,
+        "distribution": "5",
+        "timestamp": "1797124136",
+        "to_ids": true,
+        "type": "sha256",
+        "uuid": "9274716a-0fe0-5769-8e43-39ec4eaae27f",
+        "value": "ab6c0e2b8f4ad1e1c3b4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f7081920"
+      },
+      {
+        "category": "Artifacts dropped",
+        "comment": "dropped",
+        "disable_correlation": false,
+        "distribution": "5",
+        "timestamp": "1797124136",
+        "to_ids": true,
+        "type": "sha256",
+        "uuid": "b315a563-4f18-5790-b4f3-aeedac63adb3",
+        "value": "cd6c0e2b8f4ad1e1c3b4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f7081921"
+      },
+      {
+        "category": "Payload delivery",
+        "comment": "sample",
+        "disable_correlation": false,
+        "distribution": "5",
+        "timestamp": "1797124136",
+        "to_ids": true,
+        "type": "sha1",
+        "uuid": "8e09a382-7d81-5315-8252-3c6f30d55d50",
+        "value": "ab6c0e2b8f4ad1e1c3b4d5e6f708192a3b4c5d6e"
+      },
+      {
+        "category": "Payload delivery",
+        "comment": "sample",
+        "disable_correlation": false,
+        "distribution": "5",
+        "timestamp": "1797124136",
+        "to_ids": true,
+        "type": "md5",
+        "uuid": "0751de55-0210-5a29-8a85-fa73319a116d",
+        "value": "ab6c0e2b8f4ad1e1c3b4d5e6f708192a"
+      },
+      {
+        "category": "Network activity",
+        "comment": "contacted",
+        "disable_correlation": false,
+        "distribution": "5",
+        "timestamp": "1797124136",
+        "to_ids": true,
+        "type": "ip-dst",
+        "uuid": "237896b0-31ef-56f3-9aa8-b8753157bf74",
+        "value": "198.51.100.23"
+      },
+      {
+        "category": "Network activity",
+        "comment": "contacted",
+        "disable_correlation": false,
+        "distribution": "5",
+        "timestamp": "1797124136",
+        "to_ids": true,
+        "type": "ip-dst",
+        "uuid": "98c35066-c09a-5877-bdb4-ded2e45fbe90",
+        "value": "203.0.113.99"
+      },
+      {
+        "category": "Network activity",
+        "comment": "resolved",
+        "disable_correlation": false,
+        "distribution": "5",
+        "timestamp": "1797124136",
+        "to_ids": true,
+        "type": "domain",
+        "uuid": "12f03c6a-8b81-5168-8baf-70c768257e54",
+        "value": "beacon.example.net"
+      },
+      {
+        "category": "Network activity",
+        "comment": "resolved",
+        "disable_correlation": false,
+        "distribution": "5",
+        "timestamp": "1797124136",
+        "to_ids": true,
+        "type": "domain",
+        "uuid": "1faa8fec-3cac-5b08-80a7-147938a5d6d5",
+        "value": "www.msftconnecttest.com"
+      }
+    ],
+    "Tag": [
+      {
+        "name": "tlp:amber"
+      },
+      {
+        "name": "mitre-attack:T1071"
+      },
+      {
+        "name": "mitre-attack:T1547.001"
+      }
+    ],
+    "analysis": "2",
+    "date": "2026-12-13",
+    "distribution": "0",
+    "info": "CAPE sandbox run: sample ab6c0e2b8f4a (Malicious activity)",
+    "published": false,
+    "threat_level_id": "1",
+    "timestamp": "1797124136",
+    "uuid": "10679393-dd52-5c55-ac50-ad15f26c23a1"
+  }
+}
