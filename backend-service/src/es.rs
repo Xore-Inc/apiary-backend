@@ -382,7 +382,7 @@ impl Es {
     }
 
     /// `HEAD /<indices>`: false only on 404, as the crate's `exists` was read.
-    async fn indices_exist(&self, indices: &[&str]) -> reqwest::Result<bool> {
+    pub(crate) async fn indices_exist(&self, indices: &[&str]) -> reqwest::Result<bool> {
         let response = self.send(Method::HEAD, &[&indices.join(",")], &[], None).await?;
         Ok(response.status() != StatusCode::NOT_FOUND)
     }

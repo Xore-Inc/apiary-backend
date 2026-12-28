@@ -42,7 +42,7 @@ fn error(status: StatusCode, message: impl Into<String>) -> Failure {
 }
 
 /// Characters that are invisible or reorder the text around them.
-fn hidden(c: char) -> bool {
+pub(crate) fn hidden(c: char) -> bool {
     c.is_control() || matches!(c, '\u{00ad}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
 }
 
@@ -61,7 +61,7 @@ pub fn clean_label(raw: &str) -> Result<String, String> {
     Ok(label)
 }
 
-fn live(log: &[RunTag]) -> impl Iterator<Item = &RunTag> {
+pub(crate) fn live(log: &[RunTag]) -> impl Iterator<Item = &RunTag> {
     log.iter().filter(|tag| tag.removed_at.is_empty())
 }
 

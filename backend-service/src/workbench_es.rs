@@ -568,6 +568,9 @@ fn run_document(run: &WorkbenchRun) -> serde_json::Result<serde_json::Value> {
         if !run.tag_log.is_empty() {
             fields.insert("tag_log".into(), serde_json::to_value(&run.tag_log)?);
         }
+        if let Some(due) = &run.updates_due {
+            fields.insert("updates_due".into(), serde_json::to_value(due)?);
+        }
         if run.expires_at.is_empty() {
             fields.remove("expires_at");
         }
@@ -590,11 +593,17 @@ fn run_document(run: &WorkbenchRun) -> serde_json::Result<serde_json::Value> {
 /// and returned as reused=true.
 pub async fn create_or_reuse_run(
     es: &Es,
-    run: WorkbenchRun,
+    mut run: WorkbenchRun,
 ) -> anyhow::Result<(WorkbenchRun, bool)> {
+    let marked = crate::run_subscriptions::mark(&mut run, None);
     let doc = run_document(&run)?;
     match es.index_doc_create(RUNS_INDEX, &run.id, doc).await {
-        Ok(()) => Ok((run, false)),
+        Ok(()) => {
+            if marked {
+                crate::run_subscriptions::hand_over(&run.id);
+            }
+            Ok((run, false))
+        }
         Err(WriteError::Conflict) => {
             let existing = es.get_doc(RUNS_INDEX, &run.id).await?.ok_or_else(|| {
                 anyhow::anyhow!("workbench run creation conflict could not be resolved")
@@ -660,17 +669,24 @@ where
         if run.id != id || !scope.includes(&run.owner) {
             return Err(UpdateRunError::NotFound);
         }
+        let before = crate::run_subscriptions::standing(&run);
         let changed = mutate(&mut run).map_err(UpdateRunError::Mutate)?;
         if !changed {
             return Ok(run);
         }
+        let marked = crate::run_subscriptions::mark(&mut run, before);
         let body =
             run_document(&run).map_err(|error| UpdateRunError::Storage(error.into()))?;
         match es
             .index_doc_cas(RUNS_INDEX, id, body, seq_no, primary_term)
             .await
         {
-            Ok(()) => return Ok(run),
+            Ok(()) => {
+                if marked {
+                    crate::run_subscriptions::hand_over(id);
+                }
+                return Ok(run);
+            }
             Err(WriteError::Conflict) => continue,
             Err(WriteError::Other(error)) => return Err(UpdateRunError::Storage(error)),
         }
