@@ -52,9 +52,11 @@ keeps nothing.
 ## Audit trail
 
 `/state/dashboard-audit.jsonl`, on the `dashboard-state` volume, written by
-both services. It is rotated at 8 MiB; `DASHBOARD_AUDIT_KEEP_FILES` (1 to 100,
-default 1, the same value for both services) says how many rotated files are
-kept, and so how far back it goes. `oldest_record_at` below shows that span.
+both services. A record is deleted a year after it was written. The file is
+rotated at 8 MiB, and `DASHBOARD_AUDIT_KEEP_FILES` (1 to 100, the same value for
+both services) limits how many rotated files are kept. The stack sets 100, at
+most 808 MiB, so that the year decides and not the size; without the variable
+it is 1. `oldest_record_at` below shows how far back the records go.
 
 Every change writes one record after it was made and never waits on it or fails
 for it. Nothing forwards the file anywhere, so "written" means on this disk.
