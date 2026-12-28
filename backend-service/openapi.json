@@ -16648,6 +16648,94 @@
         ]
       }
     },
+    "/api/v1/sessions/{id}/transfers": {
+      "get": {
+        "operationId": "get_api_v1_sessions__id__transfers",
+        "parameters": [
+          {
+            "description": "The sensor's own session id, or the flow id (`session.id`) of a record.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The `next` of the page before.",
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Success: `{session, rows: [{id, at, session, sensor, direction, outcome, error, url, name, destination, sha256, capture, seen_before, late, session_closed_at}], next, totals: {attempts, completed, failed, late, with_content, distinct_content, replayed, terminal_logs}, truncated}`. `outcome` is what the sensor reported; `capture` is `stored`, `truncated`, `absent` (not in the inventory) or `no_digest`; `late` is true or null (not said)."
+          },
+          "400": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Rejected: not a session id or a `next` of this route."
+          },
+          "401": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          },
+          "404": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No such session."
+          },
+          "502": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Elasticsearch failed."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "Every download and upload the session's sensor reported, one row per attempt, oldest first (APIARY#4664).",
+        "tags": [
+          "investigate"
+        ]
+      }
+    },
     "/api/v1/settings/page": {
       "get": {
         "operationId": "get_api_v1_settings_page",

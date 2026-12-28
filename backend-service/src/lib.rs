@@ -173,6 +173,7 @@ pub mod services_control;
 pub mod session;
 pub mod session_class;
 pub mod session_scope;
+pub mod session_transfers;
 pub mod overview_page;
 pub mod page_compose;
 pub mod source_group;
@@ -1194,6 +1195,7 @@ pub fn api_router() -> ContractRouter {
         .routes(utoipa_axum::routes!(sensors::events))
         .routes(utoipa_axum::routes!(sensors::overview))
         .routes(utoipa_axum::routes!(session::detail))
+        .routes(utoipa_axum::routes!(session_transfers::transfers))
         .routes(utoipa_axum::routes!(search::search))
         .routes(utoipa_axum::routes!(topology::topology))
         .routes(utoipa_axum::routes!(health::storage))
