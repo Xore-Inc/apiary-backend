@@ -1418,6 +1418,9 @@ pub fn marker_body(route: &str, hash: &str, options: &RunOptions, run: &MarkerRu
         "sha256": hash,
         "options": options,
         "run_id": run.run_id,
+        // APIARY#4697: which attempt of the run this request is; the host
+        // repeats it in the result and the clean-up receipt.
+        "attempt": run.attempt,
         "recording_expires_at": run.recording_expires_at,
         "target": target,
         // #4223: operator tools placed into the guest before the run starts.
@@ -1441,11 +1444,13 @@ pub struct MarkerRun {
     /// Whose run it is, for the account's share of a queue. Not written to
     /// the marker.
     pub owner: String,
+    /// 1 for the first request of an analyzer in the run, one more per retry.
+    pub attempt: i64,
 }
 
 impl MarkerRun {
     pub fn new(run_id: &str, run_expires_at: &str, now: chrono::DateTime<chrono::Utc>) -> Self {
-        Self { run_id: run_id.to_string(), recording_expires_at: recording_expires_at(now, run_expires_at), url: None, tools: Vec::new(), owner: String::new() }
+        Self { run_id: run_id.to_string(), recording_expires_at: recording_expires_at(now, run_expires_at), url: None, tools: Vec::new(), owner: String::new(), attempt: 1 }
     }
 }
 
@@ -2070,6 +2075,8 @@ mod tests {
         assert_eq!(body["target"]["mode"], "download");
         assert_eq!(body["tools"][0]["name"], "procmon.exe");
         let file: Value = serde_json::from_str(&marker_body(LINUX_ROUTE, "abc", &RunOptions::default(), &MarkerRun::default())).unwrap();
+        let first: Value = serde_json::from_str(&marker_body(LINUX_ROUTE, "abc", &RunOptions::default(), &MarkerRun::new("run_a", "", chrono::Utc::now()))).unwrap();
+        assert_eq!(first["attempt"], 1);
         assert_eq!(file["target"]["kind"], "file");
     }
 
