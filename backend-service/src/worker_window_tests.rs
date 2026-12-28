@@ -267,3 +267,35 @@ async fn a_summary_counts_every_alert_it_stands_for() {
     assert_eq!(store.get(WINDOWS, "w1")["released_alerts"], 506);
     assert_eq!(store.get(ALERT_INDEX, &late)["LastHeldBy"], "w1");
 }
+
+/// APIARY#4709: the pass itself opens a resolved alert again and sends it as
+/// new; a condition that only lasts stays resolved.
+#[tokio::test]
+async fn a_resolved_alert_is_sent_again_only_for_something_new() {
+    let store = Store::start().await;
+    let (hook, got) = webhook(200).await;
+    let mut notifier = test_notifier(&state(&store.url), &hook);
+    notifier.watching_since = chrono::Utc::now() - chrono::Duration::days(1);
+    pass(&mut notifier, &[silent("alpha")]).await;
+    let key = silent("alpha").key();
+    let resolve = |seen_ago: chrono::Duration| {
+        let mut record = store.get(ALERT_INDEX, &key);
+        let ago = |minutes: i64| (chrono::Utc::now() - chrono::Duration::minutes(minutes)).to_rfc3339();
+        record["Acknowledged"] = json!(true);
+        record["LastSeen"] = json!((chrono::Utc::now() - seen_ago).to_rfc3339());
+        record["Review"] = json!({"state": "resolved", "owner": "alice", "occurrence": 1, "revision": 1, "since": ago(200)});
+        store.put(ALERT_INDEX, &key, record);
+    };
+
+    resolve(chrono::Duration::minutes(1));
+    pass(&mut notifier, &[silent("alpha")]).await;
+    assert_eq!(store.get(ALERT_INDEX, &key)["Review"]["state"], "resolved");
+    assert_eq!(got.lock().unwrap().len(), 1);
+
+    resolve(chrono::Duration::hours(2));
+    pass(&mut notifier, &[silent("alpha")]).await;
+    let record = store.get(ALERT_INDEX, &key);
+    assert_eq!((record["Review"]["state"].as_str(), record["Review"]["occurrence"].as_u64()), (Some("unassigned"), Some(2)));
+    assert_eq!(record["Acknowledged"], false);
+    assert_eq!(got.lock().unwrap().len(), 2);
+}

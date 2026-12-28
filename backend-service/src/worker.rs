@@ -30,6 +30,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::alert_findings as findings;
+use crate::alert_review;
 use crate::alert_windows::{self, Window};
 use crate::audit::AuditEvent;
 use crate::es::WriteError;
@@ -484,6 +485,8 @@ struct Notifier {
     messages: Vec<Pending>,
     /// The maintenance windows as this pass read them (APIARY#4707).
     windows: Vec<Window>,
+    /// Since when this worker has been checking, without a break (APIARY#4709).
+    watching_since: chrono::DateTime<chrono::Utc>,
     /// #1750's ingestion check aggregates a week of documents per index, so
     /// it runs on INGEST_CHECK_EVERY rather than on every 60s pass.
     last_ingest_check: Option<std::time::Instant>,
@@ -555,6 +558,9 @@ impl Notifier {
                     0,
                 )
             });
+            // APIARY#4709: a resolved alert with something new is open again. Not
+            // in the first pass, which sends nothing.
+            let reopened = existed && !mark_only && alert_review::reopen(&mut record, &finding, self.watching_since, chrono::Utc::now());
             let acknowledged = record["Acknowledged"].as_bool().unwrap_or(false);
             let last_notified = record["LastNotified"]
                 .as_str()
@@ -615,6 +621,16 @@ impl Notifier {
             };
             match result {
                 Ok(()) => {
+                    if reopened {
+                        self.state.audit.log(crate::audit::AuditEvent {
+                            actor_subject: "worker:alerts".into(),
+                            actor_username: "system".into(),
+                            action: "alert.review.new-evidence".into(),
+                            fields: vec![key.to_string()],
+                            result: "success".into(),
+                            ..Default::default()
+                        });
+                    }
                     if notify {
                         self.messages.push(Pending {
                             text: shown.message(),
@@ -1808,6 +1824,7 @@ async fn alert_notifier_loop(state: AppState) {
             .expect("reqwest client"),
         messages: Vec::new(),
         windows: Vec::new(),
+        watching_since: chrono::Utc::now(),
         last_ingest_check: None,
         fields_ready: false,
         to_look_up: Vec::new(),
@@ -1837,6 +1854,7 @@ fn test_notifier(state: &AppState, webhook: &str) -> Notifier {
         client: reqwest::Client::new(),
         messages: Vec::new(),
         windows: Vec::new(),
+        watching_since: chrono::Utc::now(),
         last_ingest_check: Some(std::time::Instant::now()),
         fields_ready: false,
         to_look_up: Vec::new(),
