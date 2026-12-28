@@ -140,9 +140,11 @@ services:
       # stays off until it is switched on in the dashboard.
       ALERTMANAGER_URL: http://alertmanager:9093
       DASHBOARD_LOG_FILE: /logs/dashboard-backend/app.jsonl
-      # APIARY#4694: how far back the audit trail goes, in rotated 8 MiB files
-      # (1 to 100). Both services write the one file, so both say the same.
-      DASHBOARD_AUDIT_KEEP_FILES: "1"
+      # APIARY#4694: records are deleted a year after they were written. This
+      # is the size limit beside that, in rotated 8 MiB files (1 to 100): high
+      # enough that the year decides. Both services write the one file, so both
+      # say the same.
+      DASHBOARD_AUDIT_KEEP_FILES: "100"
       TZ: Europe/Berlin
     secrets:
       - {<<: *secret, source: api_es_password, target: es_password}
@@ -235,7 +237,7 @@ services:
       SCRIPT_PAYLOAD_DIR: /state/script-payloads
       DASHBOARD_LOG_FILE: /logs/dashboard-backend-mounted/app.jsonl
       # The same as in `api` (APIARY#4694).
-      DASHBOARD_AUDIT_KEEP_FILES: "1"
+      DASHBOARD_AUDIT_KEEP_FILES: "100"
       TZ: Europe/Berlin
     secrets:
       - {<<: *secret, source: mounted_es_password, target: es_password}
