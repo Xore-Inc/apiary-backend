@@ -135,6 +135,10 @@ pub fn whole_words(text: &str) -> Result<&str, Refusal> {
 /// text: a fixed pattern of the backend's own, a comparison of numbers, or a
 /// first pass whose matches are all checked again as a whole. Elasticsearch
 /// does not know it; [`settle`] takes it off.
+///
+/// One clause with a viewer's text stands in it too: the filter of the list of
+/// sources (`source_rows::text_clause`), over the address and the provider. A
+/// viewer reads both in full in every row the filter can find.
 const DECIDES_NOTHING: &str = "decides_nothing_about_a_text";
 
 pub fn decides_nothing(clause: Value) -> Value {

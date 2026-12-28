@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration as Span;
 
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::{Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
@@ -25,6 +25,7 @@ struct Event {
     session: &'static str,
     login: bool,
     country: &'static str,
+    org: &'static str,
 }
 
 #[derive(Default)]
@@ -65,16 +66,52 @@ fn bucket(events: &[&Event]) -> Value {
         "logins": {"doc_count": events.iter().filter(|e| e.login).count()},
         "country": {"buckets": [{"key": events[0].country}]},
         "sensors": {"buckets": [{"key": "cowrie"}]},
-        "org": {"buckets": [{"key": "Example Net"}]}
+        "org": {"buckets": [{"key": events[0].org}]}
     })
+}
+
+fn number(ip: &str) -> u128 {
+    match ip.parse().unwrap() {
+        IpAddr::V4(ip) => ip.to_ipv6_mapped().into(),
+        IpAddr::V6(ip) => ip.into(),
+    }
+}
+
+/// `*part*` with its escapes, as Elasticsearch reads a wildcard.
+fn part_of(pattern: &str) -> String {
+    let inner = pattern.strip_prefix('*').and_then(|p| p.strip_suffix('*')).unwrap();
+    let mut part = String::new();
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        assert!(!matches!(c, '*' | '?'), "an open wildcard in {pattern}");
+        part.push(if c == '\\' { chars.next().unwrap() } else { c });
+    }
+    part
+}
+
+fn holds(doc: &Value, clause: &Value) -> bool {
+    let (kind, inner) = clause.as_object().unwrap().iter().next().unwrap();
+    let only = || inner.as_object().unwrap().iter().next().unwrap();
+    match kind.as_str() {
+        "term" => doc[only().0] == *only().1,
+        "terms" => only().1.as_array().unwrap().contains(&doc[only().0]),
+        "wildcard" => doc[only().0].as_str().unwrap().contains(&part_of(only().1["value"].as_str().unwrap())),
+        "bool" => inner["should"].as_array().unwrap().iter().any(|clause| holds(doc, clause)),
+        "match_none" => false,
+        other => panic!("{other}"),
+    }
 }
 
 impl Fake {
     fn events(&mut self, body: &Value) -> Value {
+        if !body["aggs"]["ips"].is_object() && !body["aggs"]["source_events"].is_object() {
+            return json!({"timed_out": false, "_shards": {"failed": 0, "total": 1, "successful": 1}, "aggregations": {"points": {"doc_count": 0, "by_place": {"buckets": []}}}});
+        }
         let filter = body["query"]["bool"]["filter"].as_array().unwrap();
         let range = &filter[0]["range"]["@timestamp"];
-        let edge = |name: &str| DateTime::parse_from_rfc3339(range[name].as_str().unwrap()).unwrap().with_timezone(&Utc);
-        let (from, to) = (edge("gte"), edge("lte"));
+        let edge = |name: &str| range[name].as_str().map(|at| DateTime::parse_from_rfc3339(at).unwrap().with_timezone(&Utc));
+        // A live read has no end.
+        let (from, to) = (edge("gte").unwrap(), edge("lte").unwrap_or_else(Utc::now));
         let events: Vec<&Event> = self.events.iter().filter(|e| e.at >= from && e.at <= to).collect();
         let mut by_ip: BTreeMap<IpAddr, Vec<&Event>> = BTreeMap::new();
         for event in &events {
@@ -97,8 +134,9 @@ impl Fake {
             }).collect();
             aggregations["ips"] = json!({"after_key": page.last().map(|last| last["key"].clone()), "buckets": page});
         } else if ips["terms"].is_object() {
-            let wanted: Vec<String> = serde_json::from_value(filter[1]["terms"]["source.ip"].clone()).unwrap();
-            assert_eq!(ips["terms"]["size"], wanted.len());
+            let everyone = || by_ip.keys().map(IpAddr::to_string).collect();
+            let wanted: Vec<String> = filter.get(1).map_or_else(everyone, |named| serde_json::from_value(named["terms"]["source.ip"].clone()).unwrap());
+            aggregations["unique"] = json!({"value": by_ip.len()});
             aggregations["ips"] = json!({"sum_other_doc_count": 0, "doc_count_error_upper_bound": 0,
                 "buckets": by_ip.iter().filter(|(ip, _)| wanted.contains(&ip.to_string())).map(|(ip, events)| {
                     let mut bucket = bucket(events);
@@ -108,6 +146,26 @@ impl Fake {
             self.counted.push(wanted);
         }
         json!({"timed_out": false, "_shards": {"failed": u8::from(self.partial)}, "aggregations": aggregations})
+    }
+
+    /// The readers' search over the visible rows.
+    fn read(&self, body: &Value) -> Value {
+        let query = &body["query"]["bool"];
+        let mut found: Vec<&Value> = self.visible.values()
+            .filter(|doc| query["filter"].as_array().unwrap().iter().all(|clause| holds(doc, clause)))
+            .filter(|doc| !query["must_not"].as_array().unwrap().iter().any(|clause| holds(doc, clause)))
+            .collect();
+        assert_eq!(body["sort"], json!([{"events": "desc"}, {"ip": "asc"}]));
+        found.sort_by_key(|doc| (std::cmp::Reverse(doc["events"].as_u64()), number(doc["ip"].as_str().unwrap())));
+        let (from, size) = (body["from"].as_u64().unwrap() as usize, body["size"].as_u64().unwrap() as usize);
+        let hits: Vec<_> = found.iter().skip(from).take(size).map(|doc| json!({"_source": doc})).collect();
+        let all: Vec<_> = self.visible.values().filter(|doc| doc["kind"] == "source").collect();
+        let sum = |name: &str| json!({"value": all.iter().map(|doc| doc[name].as_f64().unwrap()).sum::<f64>()});
+        let summary: Vec<_> = self.visible.get(SUMMARY).into_iter().map(|doc| json!({"_source": doc})).collect();
+        json!({"timed_out": false, "_shards": {"failed": 0},
+            "hits": {"total": {"value": found.len()}, "hits": hits},
+            "aggregations": {"all": {"rows": {"doc_count": all.len(), "sessions": sum("sessions"), "logins": sum("logins")},
+                "summary": {"newest": {"hits": {"hits": summary}}}}}})
     }
 
     fn bulk(&mut self, body: &str) -> Response {
@@ -156,8 +214,13 @@ async fn answer(State(fake): State<Shared>, method: Method, uri: Uri, body: Byte
         let hits: Vec<_> = fake.visible.values().filter(|doc| doc["kind"] == "source").map(|doc| json!({"_source": doc, "sort": [1]})).collect();
         return Json(json!({"hits": {"hits": hits}})).into_response();
     }
-    assert!(path.starts_with("/honeypot-v2-") && path.ends_with("/_search"), "{method} {path}");
-    Json(fake.events(&parsed())).into_response()
+    if path == format!("/{INDEX}/_search") {
+        return Json(fake.read(&parsed())).into_response();
+    }
+    if path.starts_with("/honeypot-v2-") && path.ends_with("/_search") {
+        return Json(fake.events(&parsed())).into_response();
+    }
+    StatusCode::NOT_FOUND.into_response()
 }
 
 async fn start(events: Vec<Event>) -> (AppState, Shared) {
@@ -174,7 +237,7 @@ fn now() -> DateTime<Utc> {
 }
 
 fn event(ip: &'static str, ago: Duration, session: &'static str) -> Event {
-    Event { ip, at: now() - ago, session, login: false, country: "NL" }
+    Event { ip, at: now() - ago, session, login: false, country: "NL", org: "Example Net" }
 }
 
 fn row(fake: &Shared, ip: &str) -> Option<Value> {
@@ -319,6 +382,123 @@ async fn rows_counted_another_way_are_counted_again() {
     matches_a_full_count(&fake, now()).await;
 }
 
+fn query<T: serde::de::DeserializeOwned>(value: Value) -> Query<T> {
+    Query(serde_json::from_value(value).unwrap())
+}
+
+async fn page(state: &AppState, q: Value) -> Value {
+    crate::sources_list::page(State(state.clone()), None, query(q)).await.unwrap().0
+}
+
+async fn csv(state: &AppState, q: Value) -> (String, Vec<String>) {
+    let response = crate::exports::ips_csv(State(state.clone()), query(q)).await.unwrap().into_response();
+    let coverage = response.headers()["x-export-state"].to_str().unwrap().to_string();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    let mut lines = std::str::from_utf8(&bytes).unwrap().lines().map(str::to_string);
+    assert_eq!(lines.next().unwrap(), "ip,country,events,logins,sessions_estimated,sensors,first,last");
+    (coverage, lines.map(|line| line.split(',').next().unwrap().to_string()).collect())
+}
+
+fn addresses(page: &Value) -> Vec<String> {
+    page["rows"].as_array().unwrap().iter().map(|row| row["ip"].as_str().unwrap().to_string()).collect()
+}
+
+fn recent(ip: &'static str, session: &'static str) -> Event {
+    Event { at: Utc::now() - Duration::hours(1), ..event(ip, Duration::zero(), session) }
+}
+
+#[tokio::test]
+async fn page_api_and_csv_list_the_same_rows() {
+    // 1003 addresses: the first 1000 with two events, the rest with one.
+    let mut events: Vec<Event> = (0..1000).flat_map(|i| {
+        let ip: &'static str = format!("192.0.{}.{}", 2 + i / 256, i % 256).leak();
+        [recent(ip, "a"), recent(ip, "b")]
+    }).collect();
+    events.extend(["203.0.113.1", "203.0.113.2", "203.0.113.3"].map(|ip| Event { country: "DE", org: "Rare + Co*", ..recent(ip, "c") }));
+    let (state, _fake) = start(events).await;
+    source_rows::refresh(&state, Utc::now()).await.unwrap();
+
+    for (q, expected) in [
+        ("", 1003), ("203.0.113.", 3), ("  rArE + co ", 3), ("co*", 3), ("r*e", 0), ("?", 0), ("de", 3), ("d", 0), ("  ", 1003),
+    ] {
+        let size = if expected > 3 { 200 } else { 2 };
+        let mut paged = Vec::new();
+        for number in 1..=6 {
+            let answer = page(&state, json!({"q": q, "page": number, "size": size})).await;
+            assert_eq!(answer["total"], expected, "{q:?}");
+            assert_eq!((&answer["truncated"], &answer["stats"]["unique"]), (&json!(false), &json!(1003)));
+            assert_eq!(answer["stats"]["sessions"], 2003);
+            paged.extend(addresses(&answer));
+            if answer["pages"] == number { break; }
+        }
+        assert_eq!(paged.len(), expected, "{q:?}");
+        let ask = json!({"q": q, "size": size});
+        let viewer = crate::credential_view::scope(true, page(&state, ask.clone())).await;
+        let admin = page(&state, ask).await;
+        assert_eq!((&viewer["rows"], &viewer["total"]), (&admin["rows"], &admin["total"]), "{q:?}: a viewer sees every row in full");
+        assert_eq!(csv(&state, json!({"q": q})).await, ("complete".to_string(), paged), "{q:?}");
+    }
+    let last = page(&state, json!({"page": 99, "size": 200})).await;
+    assert_eq!((&last["page"], addresses(&last).len()), (&json!(6), 3), "past the end is the last page");
+    assert_eq!(last["range_text"], "1,001\u{2013}1,003 of 1,003");
+
+    let api = crate::aggregates::sources(State(state.clone()), query(json!({"offset": 1000, "size": 10}))).await.unwrap().0;
+    assert_eq!((api.rows.len(), api.total_unique, api.truncated), (3, 1003, false));
+    let named = ["203.0.113.3", "192.0.2.0", "198.51.100.1"].map(String::from);
+    let profiles = crate::aggregates::profiles(&state, &named).await.unwrap();
+    assert_eq!(profiles.iter().map(|row| row.ip.as_str()).collect::<Vec<_>>(), ["203.0.113.3", "192.0.2.0"]);
+}
+
+#[tokio::test]
+async fn equal_counts_are_sorted_by_address() {
+    let ips = ["198.51.100.20", "198.51.100.3", "2001:db8::1", "9.0.0.1"];
+    let (state, _fake) = start(ips.iter().map(|ip| recent(ip, "a")).collect()).await;
+    source_rows::refresh(&state, Utc::now()).await.unwrap();
+    assert_eq!(addresses(&page(&state, json!({})).await), ["9.0.0.1", "198.51.100.3", "198.51.100.20", "2001:db8::1"]);
+}
+
+#[tokio::test]
+async fn an_unfinished_or_old_list_says_so() {
+    let (state, fake) = start(vec![recent("192.0.2.1", "a")]).await;
+    // No cycle has run: the busiest are read live.
+    let live = page(&state, json!({"q": "nl"})).await;
+    assert_eq!((addresses(&live), &live["total"]), (vec!["192.0.2.1".to_string()], &json!(1)));
+
+    source_rows::refresh(&state, Utc::now()).await.unwrap();
+    let summary = |name: &str, value: Value| fake.lock().unwrap().visible.get_mut(SUMMARY).unwrap()[name] = value;
+    summary("complete", json!(false));
+    summary("sources", json!(5000));
+    let filling = page(&state, json!({})).await;
+    assert_eq!(filling["truncated"], true);
+    assert!(filling["listed_note"].as_str().unwrap().contains("The list is being filled: 1 of 5,000 sources"));
+    assert_eq!(csv(&state, json!({})).await.0, "limited");
+    let wanted = || source_rows::Wanted { size: 1, ..Default::default() };
+    assert!(crate::sources_list::recent(&state, &wanted()).await.is_none());
+
+    // More sources than the list holds: the busiest are listed, and that is said.
+    summary("complete", json!(true));
+    summary("sources", json!(1));
+    summary("found", json!(300_000));
+    let cut = page(&state, json!({})).await;
+    assert_eq!((&cut["truncated"], &cut["stats"]["unique"], &cut["total"]), (&json!(true), &json!(300_000), &json!(1)));
+    assert!(cut["listed_note"].as_str().unwrap().contains("The busiest 1 of 300,000 sources are listed"));
+    assert_eq!(csv(&state, json!({})).await.0, "limited");
+    let api = crate::aggregates::sources(State(state.clone()), query(json!({"offset": 0, "size": 10}))).await.unwrap().0;
+    assert_eq!((api.total_unique, api.truncated), (300_000, true));
+    summary("found", json!(1));
+    assert!(crate::sources_list::recent(&state, &wanted()).await.is_some());
+    summary("as_of", json!(stamp(Utc::now() - Duration::hours(3))));
+    let old = page(&state, json!({})).await;
+    assert!(old["listed_note"].as_str().unwrap().contains("The list is 3 hours old"));
+    assert!(old["snapshot_age_seconds"].as_i64().unwrap() >= 3 * 3600);
+    assert!(crate::sources_list::recent(&state, &wanted()).await.is_none(), "the API promises recent rows");
+    assert!(state.observability.metrics.render().contains("apiary_backend_page_expired_reads_total{page=\"sources\"} 2"));
+
+    summary("as_of", json!(stamp(Utc::now() - Duration::hours(25))));
+    let live = page(&state, json!({})).await;
+    assert!(live["snapshot_age_seconds"].as_i64().unwrap() < 60, "too old: read live");
+}
+
 /// Anybody can make up source addresses: the list keeps the busiest, says how
 /// many there are, and stays the same while nothing changes.
 #[tokio::test]
@@ -359,4 +539,26 @@ async fn a_walk_over_many_pages_is_bounded_in_time() {
     source_rows::refresh_within(&state, now(), limits).await.unwrap();
     let summary = row(&fake, SUMMARY).unwrap();
     assert_eq!((&summary["sources"], &summary["found"]), (&json!(5), &json!(60_001)));
+}
+
+/// The relay's own address is always one of ours ([`crate::dashboard::self_networks`]).
+#[tokio::test]
+async fn a_viewer_is_not_shown_our_own_addresses_as_a_source() {
+    let ours: &'static str = crate::dashboard::self_networks()[0].clone().leak();
+    let (state, _fake) = start(vec![recent(ours, "a"), recent("192.0.2.1", "b")]).await;
+    let api = async || {
+        let rows = crate::aggregates::sources(State(state.clone()), query(json!({"offset": 0, "size": 10}))).await.unwrap().0.rows;
+        rows.into_iter().map(|row| row.ip).collect::<Vec<_>>()
+    };
+    // First read live, then from the rows.
+    for stored in [false, true] {
+        if stored {
+            source_rows::refresh(&state, Utc::now()).await.unwrap();
+        }
+        let viewer = crate::credential_view::scope(true, async { (addresses(&page(&state, json!({})).await), api().await) }).await;
+        assert_eq!(viewer, (vec!["192.0.2.1".to_string()], vec!["192.0.2.1".to_string()]), "stored: {stored}");
+        let found = crate::credential_view::scope(true, page(&state, json!({"q": ours}))).await;
+        assert_eq!(found["total"], 0);
+        assert_eq!((addresses(&page(&state, json!({})).await).len(), api().await.len()), (2, 2), "stored: {stored}");
+    }
 }
