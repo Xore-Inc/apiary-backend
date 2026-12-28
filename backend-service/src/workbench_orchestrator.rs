@@ -821,6 +821,9 @@ pub async fn create_run(
         // #4227: the same for the guest image of a route with several.
         crate::run_options::check_guest_image_live(&selection.analyzer_id, &selection.run, readiness.as_ref(), chrono::Utc::now())
             .map_err(CreateRunError::Validation)?;
+        // APIARY#4673: and a subfolder or working directory only with scripts that take them.
+        crate::run_options::check_run_layout_live(&selection.analyzer_id, &selection.run, readiness.as_ref(), chrono::Utc::now())
+            .map_err(CreateRunError::Validation)?;
     }
     // #4221/#4224: the browser, locale and software set must be on the chosen
     // image (its build-time inventory); "default" browser becomes the image's.
