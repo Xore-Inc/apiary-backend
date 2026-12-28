@@ -488,6 +488,11 @@ pub fn url_classification() -> crate::payload_kind::PayloadClassification {
 
 const URL_NOT_FILE: &str = "a URL is not a file; this analyzer reads a sample's bytes";
 
+/// The name of a registered analyzer.
+pub fn analyzer_name(id: &str) -> Option<String> {
+    registry_base(&url_classification()).into_iter().find(|analyzer| analyzer.id == id).map(|analyzer| analyzer.display_name)
+}
+
 fn registry_base(
     classification: &crate::payload_kind::PayloadClassification,
 ) -> Vec<WorkbenchAnalyzer> {

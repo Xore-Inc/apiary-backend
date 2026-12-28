@@ -68,7 +68,12 @@ pub struct SessionScope {
     /// The flow ids of the session's records.
     pub flows: Vec<String>,
     /// First and last event of the sensor, for a session with a name of its own.
+    /// Events marked late are not its last (APIARY#4664).
     pub span: Option<(String, String)>,
+    /// The sensor's newest event, late ones included, and the sensors its own
+    /// events come from: the rule matches of a late event are still its own.
+    pub newest: String,
+    pub sensors: Vec<String>,
     /// The id stands for several sessions.
     pub several: bool,
     /// What a reader has to know about the id; empty for most.
@@ -147,7 +152,14 @@ impl SessionScope {
         }
         let named = json!({"terms": {"session.id": ids}});
         match &self.span {
-            Some((first, last)) if !self.several => json!({"bool": {"filter": [named, window(first, last)]}}),
+            Some((first, last)) if !self.several => {
+                let mut times = vec![window(first, last)];
+                if self.newest > *last {
+                    // Only the sensor's own matches, not the network's.
+                    times.push(json!({"bool": {"filter": [{"terms": {"event.sensor": self.sensors}}, window(first, &self.newest)]}}));
+                }
+                json!({"bool": {"filter": [named, {"bool": {"should": times, "minimum_should_match": 1}}]}})
+            }
             _ => named,
         }
     }
@@ -156,8 +168,11 @@ impl SessionScope {
 /// The hints read the few matching records instead of loading every value of a
 /// field: 0.35 s instead of 0.9 s over the live indices.
 fn lookup_body(id: &str) -> Value {
+    // A session ends with its last event that is not marked late: a download
+    // that finished after the attacker left is reported with `late`.
+    let end = || json!({"filter": {"bool": {"must_not": [{"term": {"honeypot.late": true}}]}}, "aggs": {"at": {"max": {"field": "@timestamp"}}}});
     let count = |field: &str| json!({"cardinality": {"field": field, "execution_hint": "direct"}});
-    let times = json!({"first": {"min": {"field": "@timestamp"}}, "last": {"max": {"field": "@timestamp"}}, "sensors": {"terms": {"field": "event.sensor", "size": 1, "execution_hint": "map"}}, "ips": {"terms": {"field": "source.ip", "size": 1}}});
+    let times = json!({"first": {"min": {"field": "@timestamp"}}, "last": {"max": {"field": "@timestamp"}}, "end": end(), "sensors": {"terms": {"field": "event.sensor", "size": 1, "execution_hint": "map"}}, "ips": {"terms": {"field": "source.ip", "size": 1}}});
     let listed = |field: &str| json!({"terms": {"field": field, "size": LISTED, "order": {"last": "desc"}, "execution_hint": "map"}, "aggs": times});
     json!({
         "size": 0,
@@ -166,7 +181,7 @@ fn lookup_body(id: &str) -> Value {
         "query": any_of(SESSION_FIELDS, id),
         "aggs": {
             "own": {"filter": any_of(OWN_FIELDS, id), "aggs": {
-                "first": {"min": {"field": "@timestamp"}}, "last": {"max": {"field": "@timestamp"}},
+                "first": {"min": {"field": "@timestamp"}}, "last": {"max": {"field": "@timestamp"}}, "end": end(),
                 "sensors": {"terms": {"field": "event.sensor", "size": 5, "execution_hint": "map"}},
                 "ips": {"terms": {"field": "source.ip", "size": 10}},
                 "flows": listed("session.id"), "flow_count": count("session.id")
@@ -189,9 +204,14 @@ fn listed(asked: &str, bucket: &Value) -> Listed {
         sensor: text(&bucket["sensors"]["buckets"][0]["key"]).into(),
         ip: if is_fleet_address(ip) { String::new() } else { ip.into() },
         first: text(&bucket["first"]["value_as_string"]).into(),
-        last: text(&bucket["last"]["value_as_string"]).into(),
+        last: ended(bucket).into(),
         events: bucket["doc_count"].as_u64().unwrap_or(0),
     }
+}
+
+/// When a session's events end: by those not marked late, else by all.
+fn ended(times: &Value) -> &str {
+    Some(text(&times["end"]["at"]["value_as_string"])).filter(|at| !at.is_empty()).unwrap_or_else(|| text(&times["last"]["value_as_string"]))
 }
 
 fn page(id: &str) -> String {
@@ -234,7 +254,8 @@ fn read(id: &str, answer: &Value) -> SessionScope {
     }
     scope.own = vec![id.into()];
     scope.flows = keys(&own["flows"]).into_iter().take(FLOWS).collect();
-    let reused = keys(&own["sensors"]).iter().any(|sensor| REUSED_IDS.contains(&sensor.as_str()));
+    scope.sensors = keys(&own["sensors"]);
+    let reused = scope.sensors.iter().any(|sensor| REUSED_IDS.contains(&sensor.as_str()));
     let attackers = keys(&own["ips"]).iter().filter(|ip| !is_fleet_address(ip)).count();
     let flow_count = own["flow_count"]["value"].as_u64().unwrap_or(0).max(scope.flows.len() as u64);
     if (reused && flow_count > 1) || attackers > 1 {
@@ -248,7 +269,8 @@ fn read(id: &str, answer: &Value) -> SessionScope {
         scope.note = NO_CONNECTION_ID;
     }
     let at = |name: &str| text(&own[name]["value_as_string"]).to_string();
-    scope.span = Some((at("first"), at("last"))).filter(|(first, last)| !first.is_empty() && !last.is_empty());
+    scope.newest = at("last");
+    scope.span = Some((at("first"), ended(own).to_string())).filter(|(first, last)| !first.is_empty() && !last.is_empty());
     scope
 }
 
