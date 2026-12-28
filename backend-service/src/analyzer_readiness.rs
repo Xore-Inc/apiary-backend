@@ -90,6 +90,10 @@ pub struct ReadinessReport {
     /// for an image whose build wrote no inventory.
     #[serde(default)]
     pub image_inventory: HashMap<String, HashMap<String, ImageInventory>>,
+    /// Per route (APIARY#4673): whether the installed sandbox scripts take a
+    /// run's subfolder and working directory.
+    #[serde(default)]
+    pub run_layout: HashMap<String, RouteProbe>,
 }
 
 /// One application installed in a golden image.
@@ -229,6 +233,7 @@ mod tests {
             network_modes: HashMap::new(),
             guest_images: HashMap::new(),
             image_inventory: HashMap::new(),
+            run_layout: HashMap::new(),
             probed_at: probed_at.into(),
             routes: routes
                 .iter()

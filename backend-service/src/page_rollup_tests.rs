@@ -79,18 +79,11 @@ async fn answer(
         stub.seen.lock().unwrap().prunes.push(query);
         return axum::Json(json!({"deleted": 1})).into_response();
     }
+    if let Some(rows) = path.strip_suffix("/_search").and_then(|index| stub.docs.get(index.trim_start_matches('/'))) {
+        return axum::Json(rows.clone()).into_response();
+    }
     if path.ends_with("/_search") {
         stub.seen.lock().unwrap().searches.push(path);
-        if let Some(next) = stub.docs.get("source_tail") {
-            let query: Value = serde_json::from_slice(&body).unwrap();
-            let ips = &query["aggs"]["ips"];
-            assert_eq!(ips["composite"]["size"], 1000);
-            assert_eq!(ips["aggs"]["org"]["terms"]["field"], "source.as.organization_name");
-            if let Some(after) = ips["composite"].get("after") {
-                assert_eq!(after["ip"], "192.0.5.231");
-                return axum::Json(next.clone()).into_response();
-            }
-        }
         return axum::Json(stub.answer.clone()).into_response();
     }
     (
@@ -381,24 +374,11 @@ async fn page_refresh_precedes_bucket_work_and_coverage_consumes_the_budget() {
 
 #[tokio::test]
 async fn the_worker_stores_complete_answers_and_skips_partial_ones() {
-    let mut result = es_answer(json!({"ips": {"buckets": []}, "source_events": {
-        "doc_count": 0,
-        "countries": {"buckets": [], "sum_other_doc_count": 0, "doc_count_error_upper_bound": 0}
-    }}));
-    let (state, stub) = state_with(HashMap::new(), result.clone()).await;
+    let (state, stub) = state_with(HashMap::new(), es_answer(json!({"x": {"value": 1}}))).await;
     page_rollup::write_cycle(&state).await;
     let pages = stub.seen.lock().unwrap().writes.len();
     assert_eq!(pages, searches(&stub).len(), "one write per page searched");
-    assert!(pages >= 17);
-
-    result["aggregations"]["source_events"]["countries"]["sum_other_doc_count"] = json!(1);
-    let (state, stub) = state_with(HashMap::new(), result).await;
-    page_rollup::write_cycle(&state).await;
-    {
-        let seen = stub.seen.lock().unwrap();
-        assert_eq!(seen.writes.len(), pages - 1);
-        assert!(!seen.writes.iter().any(|id| id == page_rollup::SOURCES));
-    }
+    assert!(pages >= 16);
 
     let mut partial = es_answer(json!({"x": {"value": 1}}));
     partial["_shards"]["failed"] = json!(1);
@@ -457,30 +437,6 @@ async fn kpis_without_rollup_coverage_read_the_fallback_snapshot() {
 }
 
 #[tokio::test]
-async fn source_page_reuses_the_snapshot_even_when_the_map_is_empty() {
-    let mut source = es_answer(json!({"ips": {"buckets": []}, "source_events": {
-        "doc_count": 3,
-        "countries": {
-            "buckets": [{"key":"DE","doc_count":2},{"key":"-","doc_count":1}],
-            "sum_other_doc_count": 0, "doc_count_error_upper_bound": 0
-        }
-    }}));
-    source["rows"] = json!([]);
-    let (id, doc) = fresh(page_rollup::SOURCES, &source);
-    let generated = doc["generated_at"].clone();
-    let (state, _) = state_with(HashMap::from([(id, doc)]), es_answer(json!({
-        "points": {"doc_count": 0, "by_place": {"buckets": []}}
-    }))).await;
-    let page = crate::sources_list::page(State(state), None, axum::extract::Query(Default::default())).await.unwrap().0;
-    assert_eq!(page["country_coverage"]["as_of"], generated);
-    assert_eq!(page["country_coverage"]["unknown_events"], 1);
-    assert_eq!(page["map_window_hours"], 48);
-    assert_eq!(page["map_points"], json!([]));
-    assert_eq!(page["stats"]["countries"], 1);
-    assert_eq!(page["by_country"][0]["events"], 2);
-}
-
-#[tokio::test]
 async fn a_quiet_geo_snapshot_skips_the_live_search_and_partial_live_results_fail() {
     let end = Utc::now() - Duration::seconds(60);
     let doc = json!({
@@ -505,121 +461,6 @@ async fn a_quiet_geo_snapshot_skips_the_live_search_and_partial_live_results_fai
     assert!(state.observability.metrics.render().contains("apiary_backend_geo_live_fallbacks_total 1"));
 }
 
-#[tokio::test]
-async fn source_export_matches_all_filtered_pages_including_the_second_batch() {
-    use crate::{exports, sources_list};
-    let first: Vec<_> = (0..1000).map(|i| json!({
-        "key": {"ip": format!("192.0.{}.{}", 2 + i / 256, i % 256)}, "doc_count": 2,
-        "country": {"buckets": [{"key":"FR"}]},
-    })).collect();
-    let tail: Vec<_> = (1..=3).map(|i| json!({
-        "key": {"ip": format!("203.0.113.{i}")}, "doc_count": 1,
-        "country": {"buckets": [{"key":"DE"}]}, "org": {"buckets": [{"key":"Rare + Co"}]},
-    })).collect();
-    let first = es_answer(json!({"ips": {"buckets": first, "after_key": {"ip":"192.0.5.231"}}}));
-    let tail = es_answer(json!({"ips": {"buckets": tail}}));
-    let (state, stub) = state_with(HashMap::from([("source_tail".into(), tail)]), first).await;
-    let snapshot = sources_list::population(&state, Utc::now()).await.unwrap();
-    assert_eq!(searches(&stub).len(), 2);
-    // #4951: past the cap the busiest stay and the total still counts all.
-    let capped = sources_list::walk(&state, Utc::now(), 400, std::time::Duration::from_secs(60)).await.unwrap();
-    assert_eq!(capped["rows"].as_array().unwrap().len(), 400);
-    assert_eq!(capped["rows"][0]["events"], 2);
-    assert_eq!(capped["aggregations"]["unique"]["value"], 1003);
-    assert!(sources_list::walk(&state, Utc::now(), 400, std::time::Duration::ZERO).await.is_err(), "the walk has a time limit");
-    let docs = HashMap::from([fresh(page_rollup::SOURCES, &snapshot)]);
-    let (state, _) = state_with(docs, es_answer(json!({"points": {"doc_count": 0, "by_place": {"buckets": []}}}))).await;
-    for (q, expected, cap) in [
-        (None, 1003, 5000), (Some("203.0.113."), 3, 3), (Some("  rArE + co "), 3, 2),
-        (Some("de"), 3, 5000), (Some("d"), 0, 5000), (Some("  "), 1003, 2),
-    ] {
-        let mut addresses = Vec::new();
-        for page in 1..=6 {
-            let query = sources_list::PageQuery {
-                q: q.map(str::to_owned), page: Some(page), size: Some(if expected > 3 { 200 } else { 2 }), ..Default::default()
-            };
-            let answer = sources_list::page(State(state.clone()), None, Query(query)).await.unwrap().0;
-            addresses.extend(answer["rows"].as_array().unwrap().iter().map(|r| r["ip"].as_str().unwrap().to_string()));
-            if answer["pages"] == page { break; }
-        }
-        assert_eq!(addresses.len(), expected, "{q:?}");
-        let snapshot = sources_list::sources(&state).await.unwrap();
-        let response = exports::source_response(&snapshot.listed, q, cap);
-        assert_eq!(response.headers()["x-export-state"], if expected > cap { "limited" } else { "complete" });
-        assert_eq!(response.headers()["x-export-limit"], cap.to_string());
-        assert_eq!(response.headers()["x-export-rows"], expected.min(cap).to_string());
-        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
-        let mut lines = std::str::from_utf8(&bytes).unwrap().lines();
-        assert_eq!(lines.next(), Some("ip,country,events,logins,sessions,sensors,first,last"));
-        assert!(lines.map(|line| line.split(',').next().unwrap()).eq(addresses.iter().take(cap)));
-    }
-}
-
-fn no_map() -> Value {
-    es_answer(json!({"points": {"doc_count": 0, "by_place": {"buckets": []}}}))
-}
-
-fn source_rows(events: u64) -> Value {
-    json!([{"ip": "192.0.2.1", "country": "NL", "events": events, "logins": 0, "sessions": 1,
-        "sensors": ["cowrie"], "first": "2026-12-20T00:00:00.000Z", "last": "2026-12-21T00:00:00.000Z", "org": "Example"}])
-}
-
-/// #4951: when the worker stops renewing the snapshot, a request serves the
-/// last one and says how old it is. It searches nothing for the list.
-#[tokio::test]
-async fn an_old_source_snapshot_is_served_with_its_age() {
-    let mut source = es_answer(json!({"unique": {"value": 1}, "source_events": {"doc_count": 0, "countries": {
-        "buckets": [], "sum_other_doc_count": 0, "doc_count_error_upper_bound": 0
-    }}}));
-    source["rows"] = source_rows(7);
-    let doc = snapshot_doc(page_rollup::SOURCES, Utc::now() - Duration::hours(3), &source);
-    let (state, stub) = state_with(HashMap::from([(page_rollup::SOURCES.to_string(), doc)]), no_map()).await;
-    let load = || crate::sources_list::page(State(state.clone()), None, Query(Default::default()));
-    let page = load().await.unwrap().0;
-    assert_eq!(page["rows"][0]["ip"], "192.0.2.1");
-    assert!(page["snapshot_age_seconds"].as_i64().unwrap() >= 3 * 3600);
-    assert!(page["listed_note"].as_str().unwrap().contains("The list is 3 hours old"));
-    let fleet = searches(&stub).iter().filter(|path| path.contains("suricata-v2")).count();
-    assert_eq!(fleet, 1, "the map's search only: {:?}", searches(&stub));
-    let metrics = state.observability.metrics.render();
-    assert!(metrics.contains("apiary_backend_page_expired_reads_total{page=\"sources\"} 1"), "{metrics}");
-    // `/api/v1/sources` promises recent data, so it does not take the old one.
-    assert!(crate::sources_list::recent(&state).await.is_none());
-}
-
-/// #4951: with no usable snapshot (none, too old, or in the layout before
-/// this one) a request reads the busiest addresses in one search.
-#[tokio::test]
-async fn without_a_snapshot_the_source_page_reads_the_busiest_and_says_so() {
-    let live = es_answer(json!({
-        "unique": {"value": 53_577},
-        "ips": {"buckets": [{"key": "192.0.2.9", "doc_count": 12, "org": {"buckets": [{"key": "Example"}]}}]},
-        "source_events": {"doc_count": 12, "countries": {
-            "buckets": [{"key": "NL", "doc_count": 12}], "sum_other_doc_count": 0, "doc_count_error_upper_bound": 0
-        }},
-        "points": {"doc_count": 0, "by_place": {"buckets": []}}
-    }));
-    let mut old = es_answer(json!({"unique": {"value": 1}}));
-    old["rows"] = source_rows(7);
-    let too_old = snapshot_doc(page_rollup::SOURCES, Utc::now() - Duration::hours(25), &old);
-    let mut buckets = snapshot_doc(page_rollup::SOURCES, Utc::now(), &live);
-    buckets["request"] = json!("the fingerprint of the bucket layout");
-    for doc in [None, Some(too_old), Some(buckets)] {
-        let docs = doc.into_iter().map(|doc| (page_rollup::SOURCES.to_string(), doc)).collect();
-        let (state, stub) = state_with(docs, live.clone()).await;
-        let page = crate::sources_list::page(State(state.clone()), None, Query(Default::default())).await.unwrap().0;
-        assert_eq!(page["rows"][0]["ip"], "192.0.2.9");
-        assert_eq!(page["truncated"], true);
-        assert_eq!(page["stats"]["unique"], 53_577);
-        assert!(page["listed_note"].as_str().unwrap().contains("The busiest 1 of 53,577 sources are listed."));
-        let fleet = searches(&stub).iter().filter(|path| path.contains("suricata-v2")).count();
-        assert!(fleet <= 2, "one search for the list, one for the map: {:?}", searches(&stub));
-        let response = crate::exports::ips_csv(State(state), Query(serde_json::from_value(json!({"q": "NL"})).unwrap()))
-            .await.unwrap().into_response();
-        assert_eq!(response.headers()["x-export-state"], "limited", "a truncated list may lack matches");
-    }
-}
-
 /// A stored map: `places` cities of one event each, `age` old.
 fn stored_map(places: usize, age: Duration, coverage: Value) -> Value {
     let end = Utc::now() - age;
@@ -632,13 +473,20 @@ fn stored_map(places: usize, age: Duration, coverage: Value) -> Value {
     })
 }
 
+/// The list of sources as its index answers: one row and the country totals.
 fn stored_sources() -> (String, Value) {
-    let mut source = es_answer(json!({"unique": {"value": 1}, "source_events": {"doc_count": 30, "countries": {
+    let row = json!({"kind": "source", "ip": "192.0.2.1", "country": "NL", "events": 7, "logins": 0, "sessions": 1,
+        "sensors": ["cowrie"], "first": "2026-12-20T00:00:00.000Z", "last": "2026-12-21T00:00:00.000Z", "org": "Example"});
+    let summary = json!({"as_of": Utc::now(), "complete": true, "sources": 1, "found": 1, "countries": {"doc_count": 30, "countries": {
         "buckets": (0..9).map(|i| json!({"key": format!("A{}", (b'A' + i) as char), "doc_count": 3})).chain([json!({"key": "-", "doc_count": 3})]).collect::<Vec<_>>(),
         "sum_other_doc_count": 0, "doc_count_error_upper_bound": 0
-    }}}));
-    source["rows"] = source_rows(7);
-    fresh(page_rollup::SOURCES, &source)
+    }}});
+    let mut answer = es_answer(json!({"all": {
+        "rows": {"doc_count": 1, "sessions": {"value": 1.0}, "logins": {"value": 0.0}},
+        "summary": {"newest": {"hits": {"hits": [{"_source": summary}]}}}
+    }}));
+    answer["hits"] = json!({"total": {"value": 1}, "hits": [{"_source": row}]});
+    (crate::source_rows::INDEX.to_string(), answer)
 }
 
 async fn geography(state: &AppState, tz: Option<&str>) -> Result<Value, StatusCode> {

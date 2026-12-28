@@ -135,6 +135,10 @@ pub fn whole_words(text: &str) -> Result<&str, Refusal> {
 /// text: a fixed pattern of the backend's own, a comparison of numbers, or a
 /// first pass whose matches are all checked again as a whole. Elasticsearch
 /// does not know it; [`settle`] takes it off.
+///
+/// One clause with a viewer's text stands in it too: the filter of the list of
+/// sources (`source_rows::text_clause`), over the address and the provider. A
+/// viewer reads both in full in every row the filter can find.
 const DECIDES_NOTHING: &str = "decides_nothing_about_a_text";
 
 pub fn decides_nothing(clause: Value) -> Value {
@@ -770,17 +774,20 @@ const FIXED_KEY_SENSORS: &[&str] = &[
 const TELLING_KEYS: &[&str] = &[
     "honeypot.password", "honeypot.canonical_pass", "honeypot.pass", "honeypot.passwd", "honeypot.data.password", "honeypot.credentials.password",
     "honeypot.pwd", "honeypot.user_password", "honeypot.data.pass", "honeypot.data.passwd", "honeypot.credentials.pass", "honeypot.credential_status",
-    "honeypot.token", "honeypot.token_type", "zeek.password", "zeek.passwd", "portbridge.password", "huginn.password",
+    "honeypot.token_type", "zeek.password", "zeek.passwd", "portbridge.password", "huginn.password",
     // dionaea's SIP calls: their parameter names are the caller's.
     "honeypot.data.call_id", "honeypot.data.method", "honeypot.data.from.uri.host", "honeypot.data.to.uri.host", "honeypot.data.contact.uri.host",
     // Messages and captured access values (#90) that these sensors write; HL7's
     // message is in `data`, which `plain` leaves out by its protocol.
-    "honeypot.content", "honeypot.sip_message", "honeypot.payload", "zeek.payload", "zeek.cookie",
+    "honeypot.payload", "zeek.payload",
 ];
 
 /// Documents whose every value a viewer reads as it is stored.
 fn plain() -> Value {
-    let mut telling: Vec<Value> = TELLING_KEYS.iter().map(|key| json!({"exists": {"field": key}})).collect();
+    // The names a record's values are hidden by, whether or not one of these sensors writes them today.
+    let hidden = ACCESS_NAMES.iter().chain(MESSAGE_NAMES).flat_map(|name| ["honeypot", "zeek"].map(|root| format!("{root}.{name}")));
+    let mut telling: Vec<Value> =
+        TELLING_KEYS.iter().map(|key| key.to_string()).chain(hidden).map(|key| json!({"exists": {"field": key}})).collect();
     telling.push(json!({"term": {"honeypot.proto": "hl7"}}));
     json!({"bool": {"filter": [{"terms": {"event.sensor": FIXED_KEY_SENSORS}}], "must_not": telling}})
 }
@@ -872,7 +879,8 @@ fn define(body: &mut Value) {
         params["needles"] = if needles.iter().any(String::is_empty) { json!([]) } else { json!(needles) };
         if params["holds"] == "words" || params["holds"] == NO_PASSWORD {
             params["login"] = json!(LOGIN_OPEN);
-            params["names"] = json!(PASSWORD_LETTERS);
+            params["names"] = json!(typed_password::NAME_ENDINGS);
+            params["commands"] = json!(typed_password::command_words());
             params["line_end"] = json!("\n");
             body["runtime_mappings"][format!("{VALUE_FIELD}{n}")] = json!({"type": "keyword", "script": {"source": SHOWN_WORDS, "params": params}});
             continue;
@@ -952,9 +960,6 @@ emit('login attempt [' + user + '/[redacted]] ' + (id.value == 'cowrie.login.suc
 
 const NO_PASSWORD: &str = "no password";
 
-/// Letters every name of a parameter that `typed_password` reads has in it.
-const PASSWORD_LETTERS: &[&str] = &["pass", "pwd", "pw", "psw", "key", "token", "secret", "auth", "cookie", "sig"];
-
 /// The words of analysed fields, line by line. A line is left out whole when
 /// it can hold a typed password: wider than `typed_password`, never narrower.
 /// The tests have `risky` in Rust; keep the two alike.
@@ -978,19 +983,62 @@ String decoded(String t) {
   return b.toString();
 }
 boolean named(char c) { return (c >= (char)'a' && c <= (char)'z') || (c >= (char)'0' && c <= (char)'9') || c == (char)'-' || c == (char)'_'; }
+boolean ends(String line, int at, List names) {
+  for (def name : names) { int from = at - name.length(); if (from >= 0 && line.startsWith(name, from)) { return true; } } return false;
+}
+boolean gap(char c) { return c <= (char)32 || c == (char)'"' || c == (char)39 || c == (char)'`' || c == (char)'<' || c == (char)'>' || Character.isWhitespace(c) || Character.isISOControl(c) || Character.isSpaceChar(c); }
+boolean stops(char c) { return gap(c) || c == (char)'|' || c == (char)';' || c == (char)'&' || c == (char)'(' || c == (char)')'; }
+boolean word(String line, String name) {
+  int at = line.indexOf(name);
+  while (at >= 0) {
+    int to = at + name.length();
+    if ((at == 0 || !Character.isLetterOrDigit(line.charAt(at - 1))) && (to == line.length() || !Character.isLetterOrDigit(line.charAt(to)))) { return true; }
+    at = line.indexOf(name, at + 1);
+  }
+  return false;
+}
+boolean forms(String line, Map p) {
+  int n = line.length(); boolean ask = line.indexOf('?') >= 0;
+  for (int i = 0; i < n; i++) {
+    char c = line.charAt(i);
+    if (c >= (char)65281 && c <= (char)65374) { return true; }
+    if (c != (char)':' && c != (char)'=') { continue; }
+    int at = i; while (at > 0 && !named(line.charAt(at - 1))) { at--; if (i - at > 16) { return true; } }
+    if (ends(line, at, p.names)) { return true; }
+    if (ask && at > 0 && line.charAt(at - 1) == (char)'p' && (at == 1 || !named(line.charAt(at - 2)))) { return true; }
+  }
+  if (line.indexOf('-') >= 0 || line.indexOf('/p:') >= 0) { for (def name : p.commands) { if (word(line, name)) { return true; } } }
+  if ((line.indexOf('|') >= 0 && (line.indexOf('echo') >= 0 || line.indexOf('printf') >= 0)) || line.indexOf('<<<') >= 0) {
+    if (line.indexOf('passwd') >= 0 || word(line, 'su') || word(line, 'sudo')) { return true; }
+  }
+  int use = line.indexOf('use');
+  while (use >= 0) {
+    int at = use; while (at > 0 && gap(line.charAt(at - 1))) { at--; }
+    if (at < use && (line.startsWith('net', at - 3) || line.startsWith('net1', at - 4) || line.startsWith('.exe', at - 4))) { return true; }
+    use = line.indexOf('use', use + 1);
+  }
+  int from = 0; int to = 0; boolean digit = false;
+  do {
+    from = to; while (from < n && gap(line.charAt(from))) { from++; }
+    to = from; digit = false; while (to < n && !stops(line.charAt(to))) { if (line.charAt(to) >= (char)'0' && line.charAt(to) <= (char)'9') { digit = true; } to++; }
+  } while (to > from && line.charAt(to - 1) == (char)':');
+  String first = line.substring(from, to);
+  if (first == 'pass' || first == 'auth') { return true; }
+  while (to < n && gap(line.charAt(to))) { to++; }
+  return digit && line.startsWith('login', to);
+}
 boolean risky(String line, Map p) {
   if (line.indexOf(p.login) >= 0) { return true; }
   for (int n = 0; n < 3 && (line.indexOf('%') >= 0 || line.indexOf('\\') >= 0); n++) { line = decoded(line); }
+  if (line.indexOf('&#') >= 0 || line.indexOf('&commat') >= 0 || line.indexOf('&colon') >= 0 || forms(line, p)) { return true; }
   int colon = line.indexOf(':'); int last = line.lastIndexOf(':');
   if (colon >= 0 && line.lastIndexOf('@') > colon) { return true; }
-  int ask = line.indexOf('?');
-  if (ask >= 0 && line.lastIndexOf('=') > ask) { for (def name : p.names) { if (line.indexOf(name, ask) >= 0) { return true; } } }
   int i = 0; int n = line.length();
   while (i < n) {
     if (line.charAt(i) != (char)'-' || (i > 0 && (named(line.charAt(i - 1)) || line.charAt(i - 1) == (char)'.' || line.charAt(i - 1) == (char)'/'))) { i++; continue; }
     int from = i; while (i < n && named(line.charAt(i))) { i++; }
     String name = line.substring(from, i);
-    if (name.startsWith('--') && (name.contains('pass') || name.contains('pwd'))) { return true; }
+    if (name.startsWith('--') && ends(name, name.length(), p.names)) { return true; }
     if (last >= from && (name.endsWith('u') || name.startsWith('-u') || name.endsWith('user'))) { return true; }
   }
   return false;
@@ -1037,6 +1085,14 @@ for (def w : out) { emit(w); }
 const SHOWN_VALUES: &str = r#"
 boolean secretKey(String k) {
   return k == 'pass' || k == 'passwd' || k == 'pwd' || k.endsWith('password') || k.endsWith('passwords') || k.endsWith('_pass') || k.endsWith('_pwd') || k.endsWith('_passwd');
+}
+String words(String k) {
+  StringBuilder b = new StringBuilder(); boolean small = false;
+  for (int i = 0; i < k.length(); i++) {
+    char c = k.charAt(i); boolean big = c >= (char)'A' && c <= (char)'Z'; if (small && big) { b.append('_'); }
+    small = (c >= (char)'a' && c <= (char)'z') || (c >= (char)'0' && c <= (char)'9'); b.append(c);
+  }
+  return b.toString().toLowerCase();
 }
 boolean accessName(String k, List names) {
   k = k.replace('-', '_'); if (k.endsWith('_b64')) { k = k.substring(0, k.length() - 4); }
@@ -1136,8 +1192,8 @@ void walk(def node, String path, String key, int depth, boolean pairs, boolean h
       String name = e.getKey(); String low = name.toLowerCase(); def child = e.getValue(); boolean plain = false;
       if (secretKey(low)) { continue; }
       if (s.record && !p.marker.equals(child)) {
-        if (accessName(low, p.access)) { continue; }
-        if (child instanceof String && (p.messages.contains(name) || name == 'payload' || (name == 'data' && 'hl7'.equals(node.get('proto'))))) { continue; }
+        if (accessName(low, p.access) || accessName(words(name), p.access)) { continue; }
+        if (child instanceof String && (p.messages.contains(low) || low == 'payload' || (name == 'data' && 'hl7'.equals(node.get('proto'))))) { continue; }
       }
       if (p.hidden_kinds.contains(low) && (child instanceof Map || child instanceof List)) { continue; }
       if (s.token && depth == 0 && !p.firing_keys.contains(name)) { continue; }
@@ -1681,11 +1737,75 @@ mod tests {
             "amber:P@h1.example/a?next=http://192.0.2.2/", "http://192.0.2.1/,ftp://amber:P@h2.example/", "CLIENT -u amber:P http://192.0.2.1/", "CLIENT -sku 'amber:P x' http://192.0.2.1/",
             "CLIENT -uamber:P http://192.0.2.1/", "CLIENT --proxy-user=amber:P http://192.0.2.1/", "wget --http-password=P http://192.0.2.1/", "http://192.0.2.1/a?n=1&key=P", "/login?user=a&passwd=P",
             "CLIENT %2Du amber:P http://192.0.2.1/", "http:\\/\\/amber:P\\u0040192.0.2.1/", "wget \"http://amber:P P@h1.example/\"", "sip:100:P@h1.example", "http://192.0.2.1/a?p%61ssword=P",
+            "http://192.0.2.1/a?jwt=P", "http://192.0.2.1/a?n=1&bearer=P", "http://192.0.2.1/a?Bearer=P&x=1", "http://192.0.2.1/a?accessToken=P",
+            // Commands, headers, lines of a protocol and variables; `~` is the password and `§` a `P`.
+            "echo root:~ | chpasswd", "echo -e \"~\\n~\"|passwd root", "echo ~ | sudo -S id", "sshpass -p ~ ssh h1.example", "mysql -uroot -p~ birch", "unzip -§ ~ a.zip", "smbclient //h1.example/a -U amber%~",
+            "CLIENT -H \"Authorization: Basic ~\" h1.example", "Cookie: a=~", "{\"password\": \"~\"}", "§ASS ~", "AUTH §LAIN ~", "a1 LOGIN amber ~", "export §G§ASSWORD=~", "CLIENT -d password=~ h1.example",
+            "/a?token=~", "/a?user=amber&p=~", "/a;jsessionid=~", "amber&#58;~&#64;h1.example", "amber：~＠h1.example", "https://k1k2k3k4k5k6k7k8k9k0~@h1.example/a", "net use x: \\\\h1.example\\a ~",
         ]
         .iter()
         .enumerate()
-        .map(|(n, text)| text.replace('P', &format!("hush{}", 50 + n)).replace("CLIENT", &["cu", "rl"].concat()))
+        .map(|(n, text)| text.replace(['P', '~'], &format!("hush{}", 50 + n)).replace('§', "P").replace("CLIENT", &["cu", "rl"].concat()))
         .collect()
+    }
+
+    /// `forms` of [`SHOWN_WORDS`].
+    fn forms(line: &str) -> bool {
+        use typed_password::NAME_ENDINGS;
+        let line: Vec<char> = line.chars().collect();
+        let n = line.len();
+        let named = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_');
+        let gap = |c: char| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '`' | '<' | '>');
+        let stops = |c: char| gap(c) || matches!(c, '|' | ';' | '&' | '(' | ')');
+        let starts = |at: usize, name: &str| name.chars().enumerate().all(|(n, c)| line.get(at + n) == Some(&c));
+        let ends = |at: usize, name: &str| at.checked_sub(name.len()).is_some_and(|from| starts(from, name));
+        let has = |name: &str| (0..n).any(|at| starts(at, name));
+        let word = |name: &str| (0..n).any(|at| starts(at, name) && (at == 0 || !line[at - 1].is_alphanumeric()) && !line.get(at + name.len()).is_some_and(|c| c.is_alphanumeric()));
+        for at in 0..n {
+            if ('\u{ff01}'..='\u{ff5e}').contains(&line[at]) {
+                return true;
+            }
+            if !matches!(line[at], ':' | '=') {
+                continue;
+            }
+            let mut to = at;
+            while to > 0 && !named(line[to - 1]) {
+                to -= 1;
+                if at - to > 16 {
+                    return true;
+                }
+            }
+            if NAME_ENDINGS.iter().any(|name| ends(to, name)) || (line.contains(&'?') && at > 0 && line[at - 1] == 'p' && (at == 1 || !named(line[at - 2]))) {
+                return true;
+            }
+        }
+        if (line.contains(&'-') || has("/p:")) && typed_password::command_words().iter().any(|name| word(name)) {
+            return true;
+        }
+        if ((line.contains(&'|') && (has("echo") || has("printf"))) || has("<<<")) && (has("passwd") || word("su") || word("sudo")) {
+            return true;
+        }
+        let net = |mut at: usize| {
+            let from = at;
+            while at > 0 && gap(line[at - 1]) {
+                at -= 1;
+            }
+            at < from && ["net", "net1", ".exe"].iter().any(|name| ends(at, name))
+        };
+        if (0..n).any(|at| starts(at, "use") && net(at)) {
+            return true;
+        }
+        let (mut from, mut to) = (0, 0);
+        while to == 0 || (to > from && line[to - 1] == ':') {
+            from = (to..n).find(|at| !gap(line[*at])).unwrap_or(n);
+            to = (from..n).find(|at| stops(line[*at])).unwrap_or(n);
+            if to == from {
+                break;
+            }
+        }
+        let first: String = line[from..to].iter().collect();
+        let second = (to..n).find(|at| !gap(line[*at])).unwrap_or(n);
+        first == "pass" || first == "auth" || (first.contains(|c: char| c.is_ascii_digit()) && starts(second, "login"))
     }
 
     /// `risky` of [`SHOWN_WORDS`].
@@ -1719,10 +1839,10 @@ mod tests {
             }
             line = read;
         }
-        if line.find(':').is_some_and(|colon| line.rfind('@').is_some_and(|at| at > colon)) {
+        if line.contains("&#") || line.contains("&commat") || line.contains("&colon") || forms(&line) {
             return true;
         }
-        if line.find('?').is_some_and(|ask| line[ask..].contains('=') && PASSWORD_LETTERS.iter().any(|name| line[ask..].contains(name))) {
+        if line.find(':').is_some_and(|colon| line.rfind('@').is_some_and(|at| at > colon)) {
             return true;
         }
         let named = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_');
@@ -1734,7 +1854,7 @@ mod tests {
                 continue;
             }
             let name = line[at..].split(|c| !named(c)).next().unwrap_or("");
-            if name.starts_with("--") && (name.contains("pass") || name.contains("pwd")) {
+            if name.starts_with("--") && typed_password::NAME_ENDINGS.iter().any(|ending| name.ends_with(ending)) {
                 return true;
             }
             if line[at..].contains(':') && (name.ends_with('u') || name.starts_with("-u") || name.ends_with("user")) {
@@ -1744,19 +1864,29 @@ mod tests {
         false
     }
 
+    /// A name the page hides a value under is one the search looks for.
+    #[test]
+    fn the_two_lists_of_names_cannot_part() {
+        for name in crate::credential_view::ACCESS_NAMES {
+            assert!(typed_password::NAME_ENDINGS.iter().any(|ending| name.ends_with(ending)), "{name}");
+        }
+    }
+
     /// The lines left out of a search are more than those a viewer reads changed.
     #[test]
     fn a_line_with_a_typed_password_is_never_read() {
         let parts = [
-            "http://", "ftp:/", "a", "u1", "pw", ":", "@", "/", "?", "&", "=", "#", " ", " -u ", "-U", "--user", "--password", "=", "key", "token", "password", "%40", "%3A", "%2F", "%2D", "%253a",
+            "http://", "ftp:/", "a", "u1", "pw", ":", "@", "/", "?", "&", "=", "#", " ", " -u ", "-U", "--user", "--password", "=", "key", "token", "password", "jwt", "Bearer", "accessToken", "userPwd", "%40", "%3A", "%2F", "%2D", "%253a",
             "\\u0040", "\\/", "\\", "\"", "'", "`", "80", ",", ";", "<", "\t", "%20", "[", "]", "-", "é",
+            "echo ", "printf ", " | ", "|", "chpasswd", "passwd", " sudo", " -S ", " su ", "<<< ", "mysql ", "sshpass", "net", " use", " user ", "htpasswd", " -b ", " -p", " -P ", "zip", " -U ", "%", "openssl", " -k ", "pass:", "xfreerdp",
+            "/p:", "PASS ", "AUTH ", "PLAIN ", "a1", " LOGIN ", "Authorization", "Cookie", ": ", "Basic ", "p=", "user=", "sid", "&#64;", "&#58;", "&commat;", "＠", "：", "k1k2k3k4k5k6k7k8k9k0", "PGPASSWORD", "contrasena", "_b64", "$", "(", ")", ".",
         ];
         let (mut seed, mut changed) = (7_u64, 0);
         let mut pick = |most: usize| {
             seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
             (seed >> 33) as usize % most
         };
-        for _ in 0..200_000 {
+        for _ in 0..600_000 {
             let text: String = (0..2 + pick(9)).map(|_| parts[pick(parts.len())]).collect();
             if typed_password::without(&text).is_some() {
                 changed += 1;
@@ -2160,6 +2290,8 @@ mod tests {
                 "form": {"session_id": "hush16", "comment": "quince"}, "body": "user=nettle&password=hush17"})),
         ];
         docs.push(record("another-decoy", json!({"content": "hush30 walnut", "session_token": "hush31", "headers": {"cookie": "hush32", "x-api-key": "hush33"}, "queue": "yew"})));
+        docs.push(record("another-decoy", json!({"Content": "hush38 aspen", "accessToken": "hush39", "data": {"clientSecret": "hush40", "X-Jwt": "hush41"}, "tokenType": "alder"})));
+        docs.push(record("multipot", json!({"cookie": "hush42", "secret": "hush43", "proto": "other"})));
         docs.push(record("syslog", json!({"event": "message", "format": "rfc5424", "content": "<134>1 - host.example app - - - hush44 rowan", "content_bytes": 44})));
         docs.push(record("multipot", json!({"proto": "hl7", "event": "message", "data": "hush34"})));
         docs.push(record("zeek", json!({"note": "plain"})));

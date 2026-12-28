@@ -78,6 +78,7 @@ read -rs v; printf %s "$v" | docker secret create backend-api_<name>_v1 -; unset
 | `api_es_password` | `BACKEND_ES_PASSWORD` |
 | `mounted_es_password` | `BACKEND_MOUNTED_ES_PASSWORD` |
 | `self_ips` | `HONEYPOT_SELF_IPS` |
+| `self_domains` | `HONEYPOT_SELF_DOMAINS`: the content of `/etc/apiary/feeds-own-domains` on the homeserver |
 | `service_token` | `DASHBOARD_SERVICE_TOKEN` |
 | `actor_assertion_public_key` | `ACTOR_ASSERTION_PUBLIC_KEY` |
 | `dev_service_token` | `DEV_SERVICE_TOKEN` |
@@ -89,9 +90,11 @@ read -rs v; printf %s "$v" | docker secret create backend-api_<name>_v1 -; unset
 The values are in the essentials backup.
 
 The internal handoff bundle of a run never carries our own addresses or domain names. It needs
-both lists: `self_ips`, and our domain names in `HONEYPOT_SELF_DOMAINS` (or `_FILE`, commas or one
-per line; every name under a listed one counts). `stack.yml` does not set the second one yet;
-until it is set, the bundle leaves every domain name out. To replace one, create `_v2` the same way, bump the name
+both lists: `self_ips`, and our domain names in `self_domains` (commas or one per line; every name
+under a listed one counts). A list without a usable name leaves every domain name out. When
+`feeds-own-domains` changes, `self_domains` needs a new version too.
+
+To replace one, create `_v2` the same way, bump the name
 in `stack.yml` and deploy.
 
 ## Rollback
