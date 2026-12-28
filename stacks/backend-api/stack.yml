@@ -127,6 +127,8 @@ services:
       SHARE_LINK_SECRET_FILE: /run/secrets/share_link_secret
       CANARYTOKENS_API_URL: http://10.8.0.2:19426
       CANARYTOKENS_ADAPTER_WEBHOOK_URL: http://canarytokens-adapter:8090/
+      # APIARY#4476: add CANARYTOKENS_KUBECONFIG: "true" only once the token
+      # service's kubeconfig channel is on; without it that type is not offered.
       HONEYFS_IMPLANT_URL: http://10.8.0.2:19428
       SERVICES_ADAPTER_SOCKET: /run/services-adapter/control.sock
       WORKER_LOOPS: user-retention-sweep,reports-scheduler
