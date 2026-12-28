@@ -78,6 +78,7 @@ pub mod display;
 pub mod display_regions;
 pub mod events;
 pub mod facets;
+pub mod file_disposition;
 pub mod finding;
 pub mod fleet;
 pub mod exports;
