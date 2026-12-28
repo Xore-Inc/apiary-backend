@@ -596,9 +596,6 @@ fn history_budget(interval: Span, elapsed: Span) -> Span {
 
 pub(crate) async fn run_cycle(state: &AppState, interval: Span) {
     let started = Instant::now();
-    if let Err(error) = crate::source_rows::refresh(state, Utc::now()).await {
-        tracing::warn!(%error, "source rows not written; the last state stays");
-    }
     crate::page_rollup::write_cycle(state).await;
     let rollups = Instant::now();
     let now = Utc::now();
@@ -670,10 +667,25 @@ pub(crate) async fn backfill(state: &AppState, now: DateTime<Utc>, always: &[Dat
 
 pub async fn dashboard_rollups_loop(state: AppState) {
     let interval = Span::from_secs(env_duration_seconds("ROLLUP_RUN_INTERVAL_SECS", 300));
+    // The rows per source take minutes in a first fill or with very many
+    // addresses, so they have a clock of their own.
+    tokio::join!(
+        every(interval, || run_cycle(&state, interval)),
+        every(interval, || write_source_rows(&state)),
+    );
+}
+
+async fn every<Cycle: std::future::Future<Output = ()>>(interval: Span, cycle: impl Fn() -> Cycle) {
     loop {
         let start = Instant::now();
-        run_cycle(&state, interval).await;
+        cycle().await;
         tokio::time::sleep(cycle_pause(interval, start.elapsed())).await;
+    }
+}
+
+async fn write_source_rows(state: &AppState) {
+    if let Err(error) = crate::source_rows::refresh(state, Utc::now()).await {
+        tracing::warn!(%error, "source rows not written; the last state stays");
     }
 }
 

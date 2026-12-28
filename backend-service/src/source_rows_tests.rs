@@ -15,7 +15,7 @@ use axum::{Json, Router};
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use serde_json::{json, Value};
 
-use crate::source_rows::{self, INDEX, SUMMARY};
+use crate::source_rows::{self, Limits, INDEX, LIMITS, SUMMARY};
 use crate::AppState;
 
 #[derive(Clone)]
@@ -88,11 +88,14 @@ impl Fake {
         }
         let ips = &body["aggs"]["ips"];
         if ips["composite"].is_object() {
-            aggregations["ips"] = json!({"buckets": by_ip.iter().map(|(ip, events)| {
+            let size = ips["composite"]["size"].as_u64().unwrap() as usize;
+            let after = ips["composite"]["after"]["ip"].as_str().map(|ip| ip.parse::<IpAddr>().unwrap());
+            let page: Vec<_> = by_ip.iter().filter(|(ip, _)| after.is_none_or(|after| **ip > after)).take(size).map(|(ip, events)| {
                 let mut bucket = bucket(events);
                 bucket["key"] = json!({"ip": ip.to_string()});
                 bucket
-            }).collect::<Vec<_>>()});
+            }).collect();
+            aggregations["ips"] = json!({"after_key": page.last().map(|last| last["key"].clone()), "buckets": page});
         } else if ips["terms"].is_object() {
             let wanted: Vec<String> = serde_json::from_value(filter[1]["terms"]["source.ip"].clone()).unwrap();
             assert_eq!(ips["terms"]["size"], wanted.len());
@@ -291,12 +294,12 @@ async fn a_failed_cycle_changes_nothing_that_is_seen_and_the_next_one_repairs_it
 async fn a_long_count_is_marked_incomplete_and_goes_on() {
     let ips: Vec<&'static str> = (0..1500).map(|i| &*format!("198.18.{}.{}", i / 250, i % 250).leak()).collect();
     let (state, fake) = start(ips.iter().map(|ip| event(ip, Duration::hours(1), "a")).collect()).await;
-    source_rows::refresh_within(&state, now(), Span::ZERO).await.unwrap();
+    source_rows::refresh_within(&state, now(), Limits { count: Span::ZERO, ..LIMITS }).await.unwrap();
     let summary = row(&fake, SUMMARY).unwrap();
     assert_eq!((&summary["complete"], &summary["sources"]), (&json!(false), &json!(1500)));
     assert_eq!(fake.lock().unwrap().visible.len(), 1001);
 
-    source_rows::refresh_within(&state, now(), Span::ZERO).await.unwrap();
+    source_rows::refresh_within(&state, now(), Limits { count: Span::ZERO, ..LIMITS }).await.unwrap();
     assert_eq!(last_counted(&fake).len(), 500);
     assert_eq!(row(&fake, SUMMARY).unwrap()["complete"], true);
     matches_a_full_count(&fake, now()).await;
@@ -314,4 +317,46 @@ async fn rows_counted_another_way_are_counted_again() {
     source_rows::refresh(&state, now()).await.unwrap();
     assert_eq!(fake.lock().unwrap().counted.len(), 2);
     matches_a_full_count(&fake, now()).await;
+}
+
+/// Anybody can make up source addresses: the list keeps the busiest, says how
+/// many there are, and stays the same while nothing changes.
+#[tokio::test]
+async fn more_addresses_than_the_ceiling_leave_the_busiest_and_say_so() {
+    let ips: Vec<&'static str> = (0..40).map(|i| &*format!("198.18.0.{i}").leak()).collect();
+    let mut events: Vec<_> = ips.iter().map(|ip| event(ip, Duration::hours(1), "a")).collect();
+    events.extend([event("203.0.113.5", Duration::hours(1), "b"), event("203.0.113.5", Duration::hours(2), "b")]);
+    let (state, fake) = start(events).await;
+    let limits = Limits { keep: 10, ..LIMITS };
+    source_rows::refresh_within(&state, now(), limits).await.unwrap();
+    let first = fake.lock().unwrap().visible.clone();
+    assert_eq!(first.len(), 11, "ten rows and the summary");
+    assert_eq!(first["203.0.113.5"]["events"], 2, "the busiest stays");
+    let summary = &first[SUMMARY];
+    assert_eq!((&summary["sources"], &summary["found"], &summary["complete"]), (&json!(10), &json!(41), &json!(true)));
+
+    let searches = fake.lock().unwrap().counted.len();
+    source_rows::refresh_within(&state, now(), limits).await.unwrap();
+    assert_eq!(fake.lock().unwrap().counted.len(), searches);
+    assert_eq!(fake.lock().unwrap().visible, first);
+
+    // One of the others grows: it comes in, the last of the equal ones goes.
+    fake.lock().unwrap().events.push(event("198.18.0.39", Duration::minutes(5), "c"));
+    source_rows::refresh_within(&state, now(), limits).await.unwrap();
+    assert_eq!(fake.lock().unwrap().visible.len(), 11);
+    assert_eq!(row(&fake, "198.18.0.39").unwrap()["events"], 2);
+}
+
+/// The walk goes page by page and ends the cycle when its time is over.
+#[tokio::test]
+async fn a_walk_over_many_pages_is_bounded_in_time() {
+    let ips: Vec<&'static str> = (0..60_001).map(|i| &*format!("10.{}.{}.{}", i / 62_500, i / 250 % 250, i % 250).leak()).collect();
+    let (state, fake) = start(ips.iter().map(|ip| event(ip, Duration::hours(1), "a")).collect()).await;
+    let limits = Limits { keep: 5, ..LIMITS };
+    let stopped = source_rows::refresh_within(&state, now(), Limits { walk: Span::ZERO, ..limits }).await;
+    assert!(stopped.unwrap_err().to_string().contains("after 60000 addresses"));
+    assert!(fake.lock().unwrap().visible.is_empty(), "nothing half is shown");
+    source_rows::refresh_within(&state, now(), limits).await.unwrap();
+    let summary = row(&fake, SUMMARY).unwrap();
+    assert_eq!((&summary["sources"], &summary["found"]), (&json!(5), &json!(60_001)));
 }
