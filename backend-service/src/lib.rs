@@ -149,6 +149,7 @@ pub mod record_fields;
 pub mod replay;
 pub mod report_pdf;
 pub mod readings;
+pub mod report_evidence;
 pub mod reports;
 pub mod reports_api;
 pub mod reports_data;
@@ -1242,6 +1243,7 @@ pub fn api_router() -> ContractRouter {
         .routes(utoipa_axum::routes!(detail::ml_anomaly_stats))
         .routes(utoipa_axum::routes!(detail::ml_anomaly_disposition))
         .routes(utoipa_axum::routes!(reports::pdf))
+        .routes(utoipa_axum::routes!(report_evidence::evidence))
         // #1612 phase 4: Reports studio — template/element catalog,
         // definitions CRUD, and on-demand generate. See reports_store.rs's
         // module doc comment for the sandbox/payload/ghidra scope decision.

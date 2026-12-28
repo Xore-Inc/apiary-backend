@@ -1087,7 +1087,7 @@ pub(crate) fn store_config(name: &str) -> Option<StoreConfig> {
         "github-analysis" => ("github-analysis-v1", "@timestamp", "date", &[]),
         // APIARY#4399: the tags' history is served by `run_tags`, live ones only.
         "workbench-runs" => ("dashboard-workbench-runs-v1", "created_at", "date", &["tag_log"]),
-        "generated-reports" => ("dashboard-generated-reports-v1", "created_at", "date", &["pdf_base64"]),
+        "generated-reports" => ("dashboard-generated-reports-v1", "created_at", "date", &["pdf_base64", "evidence_json"]),
         "report-definitions" => ("dashboard-reports-definitions-v1", "updated", "date", &[]),
         "intelligence" => ("dashboard-intelligence-archive-v1", "generated", "date", &[]),
         _ => return None,
