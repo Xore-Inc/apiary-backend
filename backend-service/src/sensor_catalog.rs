@@ -192,6 +192,54 @@ pub fn reading(sensor: &str) -> Value {
     reading
 }
 
+/// A log the enrichment worker reads because the add-on's manifest says so.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Watched {
+    pub sensor: String,
+    pub dir: String,
+    pub file: String,
+}
+
+/// The pinned add-ons whose log goes through the generic enrichment. Only the
+/// pinned list decides which files are read, never a stored row.
+pub fn watched() -> Vec<Watched> {
+    let mut all: Vec<Watched> = CATALOG.iter().filter_map(|(sensor, row)| watched_in(sensor, row)).collect();
+    all.sort_by(|a, b| a.sensor.cmp(&b.sensor));
+    all
+}
+
+fn watched_in(sensor: &str, row: &Value) -> Option<Watched> {
+    let plain = |name: &str| !name.is_empty() && !name.starts_with('.') && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b));
+    let how = &row["enrichment"];
+    let (dir, file) = (how["dir"].as_str()?, how["file"].as_str()?);
+    (how["roster"] == "enrich_line" && row["active"] == true && [sensor, dir, file].into_iter().all(plain))
+        .then(|| Watched { sensor: sensor.into(), dir: dir.into(), file: file.into() })
+}
+
+/// The transport and homeserver port the relay dials for the port a
+/// generically enriched sensor names in its line, when exactly one of its
+/// manifest's ports fits.
+pub fn dialled(sensor: &str, logged_port: i64) -> Option<(String, i64)> {
+    dialled_in(CATALOG.get(sensor)?, logged_port)
+}
+
+fn dialled_in(row: &Value, logged_port: i64) -> Option<(String, i64)> {
+    if row["enrichment"]["roster"] != "enrich_line" {
+        return None;
+    }
+    let mut fits = row["enrichment"]["dials"].as_array()?.iter().filter(|dial| dial["port"].as_i64() == Some(logged_port));
+    let only = fits.next().filter(|_| fits.next().is_none())?;
+    Some((only["proto"].as_str()?.to_string(), only["host"].as_i64()?))
+}
+
+/// The active add-ons with a public port whose visitor only the relay's own
+/// log names.
+#[cfg(test)]
+pub fn joined_through_the_relay() -> Vec<String> {
+    let joined = |row: &Value| row["active"] == true && row["attribution"].as_array().is_some_and(|all| all.iter().any(|how| how == "tunnel-join"));
+    CATALOG.iter().filter(|(_, row)| joined(row)).map(|(sensor, _)| sensor.clone()).collect()
+}
+
 /// The document fields the event table needs: every column and the first
 /// artefact, the one the table shows.
 pub fn table_fields(sensor: &str) -> Vec<String> {
@@ -312,6 +360,41 @@ mod tests {
                 assert_eq!(value, &pinned[key], "{id} {key}");
             }
         }
+    }
+
+    #[test]
+    fn a_manifest_names_the_log_to_enrich_and_the_ports_the_relay_dials() {
+        let row = json!({"active": true, "enrichment": {"roster": "enrich_line", "dir": "example", "file": "example.json", "dials": [
+            {"proto": "udp", "port": 99, "host": 19099},
+            {"proto": "tcp", "port": 98, "host": 19098}, {"proto": "udp", "port": 98, "host": 19198},
+        ]}});
+        let watched = watched_in("example", &row).unwrap();
+        assert_eq!((watched.dir.as_str(), watched.file.as_str()), ("example", "example.json"));
+        assert_eq!(dialled_in(&row, 99), Some(("udp".into(), 19099)));
+        assert_eq!(dialled_in(&row, 98), None, "two ports fit, the line has to say which");
+        assert_eq!(dialled_in(&row, 19099), None, "the host port is not a logged port");
+        assert_eq!(dialled_in(&json!({}), 99), None);
+        let mut own_way = row.clone();
+        own_way["enrichment"]["roster"] = json!("enrich_other_line");
+        assert_eq!(dialled_in(&own_way, 99), None, "it joins its own way");
+
+        for (key, value) in [
+            ("roster", json!("none")),
+            ("roster", json!("enrich_other_line")),
+            ("dir", json!("../secrets")),
+            ("dir", json!("")),
+            ("file", json!("a/b.json")),
+            ("file", json!("..")),
+            ("file", Value::Null),
+        ] {
+            let mut bad = row.clone();
+            bad["enrichment"][key] = value.clone();
+            assert_eq!(watched_in("example", &bad), None, "{key}: {value}");
+        }
+        let mut off = row.clone();
+        off["active"] = json!(false);
+        assert_eq!(watched_in("example", &off), None);
+        assert_eq!(watched_in("example", &json!({"active": true})), None);
     }
 
     #[test]
