@@ -354,7 +354,7 @@ fn upstream_answer(method: &str, path: &str) -> (StatusCode, serde_json::Value) 
         ("GET", "/dashboard-users-v1/_doc/users") => (StatusCode::OK, doc(users_doc())),
         ("GET", "/dashboard-config-v1/_doc/config") => (
             StatusCode::OK,
-            doc(json!({"schema_version": 4, "revision": 1, "payload": {"behavior": {"show_problem_report_button": true}}})),
+            doc(json!({"schema_version": 4, "revision": 1, "payload": {"behavior": {"show_problem_report_button": true}, "honeypot": {"yara_max_bytes": 5}}})),
         ),
         ("GET", "/dashboard-credentials-v1/_doc/cred-1") => (
             StatusCode::OK,
@@ -1387,4 +1387,60 @@ async fn the_network_activity_export_is_recorded_with_its_account() {
     assert_eq!((entry["actor_subject"].as_str(), entry["actor_username"].as_str()), (Some("sub-alice"), Some("alice")), "{entry}");
     let fields = entry["fields"].to_string();
     assert!(fields.contains("since") && fields.contains("port") && fields.contains("written=0") && !fields.contains("22\""), "{fields}");
+    // What is ours is left out by the search, so its answer does not tell it apart.
+    let seen = b.upstream.seen.lock().unwrap();
+    let search = seen.iter().map(|(_, _, body)| body).find(|body| body["pit"].is_object()).unwrap();
+    let left_out = search["query"]["bool"]["must_not"][0]["terms"]["source.ip"].as_array().unwrap();
+    assert!(left_out.contains(&serde_json::json!("10.0.0.0/8")) && left_out.len() > 9, "{left_out:?}");
+}
+
+/// The audit writer's counts include the canarytoken actions (APIARY#4694).
+#[tokio::test]
+async fn the_audit_health_is_for_administrators() {
+    let b = bound(AssertionMode::Enforce, "4694").await;
+    for (role, shown) in [("viewer", false), ("admin", true)] {
+        let assertion = b.signer.mint(role, "GET", "/api/v1/audit", now());
+        let (status, body) = call(b.app.clone(), "GET", "/api/v1/audit", &[("x-service-token", BFF), ("x-actor-assertion", &assertion)]).await;
+        assert!(!shown || status == StatusCode::OK, "{role}: {body}");
+        assert_eq!(body.contains("counted_since"), shown, "{role}: {body}");
+    }
+}
+
+/// apiary-dashboard#714: the administration page's reads, its composed one and
+/// each part, take the administrator role.
+#[tokio::test]
+async fn a_viewer_reads_nothing_of_the_administration_page() {
+    let signer = Signer::generate();
+    let app = crate::router(state(trust(&signer, AssertionMode::Enforce), audit_path("714")));
+    for uri in [
+        "/api/v1/settings/page",
+        "/api/v1/settings/storage",
+        "/api/v1/users",
+        "/api/v1/audit",
+        "/api/v1/services",
+        "/api/v1/services/cowrie/logs",
+        "/api/v1/config/history",
+    ] {
+        for (role, refused) in [("viewer", true), ("admin", false)] {
+            let assertion = signer.mint(role, "GET", uri, now());
+            let (status, body) = call(app.clone(), "GET", uri, &[("x-service-token", BFF), ("x-actor-assertion", &assertion)]).await;
+            assert_eq!(status == StatusCode::FORBIDDEN, refused, "{role} {uri}: {status} {body}");
+            assert_ne!(status, StatusCode::UNAUTHORIZED, "{role} {uri}");
+        }
+    }
+}
+
+/// The shell reads the config for every account; only the administration
+/// page's sections depend on the role (apiary-dashboard#714).
+#[tokio::test]
+async fn the_config_gives_a_viewer_the_shared_sections_only() {
+    let b = bound(AssertionMode::Enforce, "714-config").await;
+    for (role, administration) in [("viewer", false), ("admin", true)] {
+        let assertion = b.signer.mint(role, "GET", "/api/v1/config", now());
+        let (status, body) = call(b.app.clone(), "GET", "/api/v1/config", &[("x-service-token", BFF), ("x-actor-assertion", &assertion)]).await;
+        assert_eq!(status, StatusCode::OK, "{role}: {body}");
+        let payload = serde_json::from_str::<serde_json::Value>(&body).expect("json")["payload"].clone();
+        assert_eq!(payload["behavior"]["show_problem_report_button"], true, "{role}: {body}");
+        assert_eq!(payload.get("honeypot").is_some(), administration, "{role}: {body}");
+    }
 }

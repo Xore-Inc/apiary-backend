@@ -68,12 +68,25 @@ impl NetworkQuery {
     }
 }
 
+/// Networks no visitor comes from: loopback, private, shared and link-local ones.
+const INSIDE: [&str; 9] = [
+    "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16", "::1/128", "fc00::/7", "fe80::/10",
+];
+
+/// Everything of ours, so that the file names visitors only. The search leaves it out too: an
+/// address of ours gives the same answer as one that was never seen.
+fn ours() -> Vec<String> {
+    let mut networks = crate::dashboard::self_networks();
+    networks.extend(INSIDE.map(String::from));
+    networks
+}
+
 fn port(value: &Value) -> Option<u16> {
     value.as_u64().and_then(|port| u16::try_from(port).ok()).filter(|port| *port > 0)
 }
 
 /// One search hit as one event, or why not.
-fn observation(hit: &Value) -> Result<Value, &'static str> {
+fn observation(hit: &Value, ours: &[String]) -> Result<Value, &'static str> {
     let uid = hit["_id"].as_str().ok_or("no_event_id")?;
     let record = &hit["_source"]["portbridge"];
     // connect: the relay accepted a TCP connection, or saw the first datagram of a UDP session
@@ -92,8 +105,8 @@ fn observation(hit: &Value) -> Result<Value, &'static str> {
     let time = chrono::DateTime::parse_from_rfc3339(original).map_err(|_| "no_time")?.timestamp_millis();
     let source = record["src_ip"].as_str().and_then(|text| text.parse::<IpAddr>().ok()).ok_or("no_source")?.to_canonical();
     let written = source.to_string();
-    if crate::dashboard::mask_own_addresses(&written) != written {
-        return Err("own_address");
+    if crate::dashboard::listed(ours, &written) {
+        return Err("no_source");
     }
 
     let mut source_endpoint = json!({"ip": written});
@@ -139,11 +152,12 @@ fn convert(hits: &[Value]) -> (Vec<Value>, BTreeMap<&'static str, usize>) {
     let mut events = Vec::with_capacity(hits.len());
     let mut skipped = BTreeMap::new();
     let mut seen = HashSet::new();
+    let ours = ours();
     for hit in hits {
         let record = &hit["_source"]["portbridge"];
         // A line shipped twice has two document ids but one content.
         let content = ["time", "event", "proto", "port", "src_ip", "src_port", "via_port"].map(|key| record[key].to_string()).join("|");
-        match observation(hit) {
+        match observation(hit, &ours) {
             Ok(_) if !seen.insert(content) => *skipped.entry("duplicate").or_default() += 1,
             Ok(event) => events.push(event),
             Err(reason) => *skipped.entry(reason).or_default() += 1,
@@ -200,7 +214,7 @@ pub async fn network_activity(
         "sort": [{"@timestamp": {"order": "asc"}}],
         "_source": ["portbridge.time", "portbridge.event", "portbridge.proto", "portbridge.port", "portbridge.src_ip",
                     "portbridge.src_port", "portbridge.via_port"],
-        "query": {"bool": {"filter": filters}}
+        "query": {"bool": {"filter": filters, "must_not": [{"terms": {"source.ip": ours()}}]}}
     });
     let after = q.after.as_deref().filter(|cursor| !cursor.is_empty());
     let page = match state.es.search_cursor_whole(&["portbridge-v2-*"], body, cap as u64, after).await {
@@ -304,10 +318,15 @@ mod tests {
             hit("f", record("connect", "tcp", "198.51.100.7")),
             hit("g", record("connect", "tcp", "198.51.100.7")),
             hit("h", no_port),
+            hit("i", record("connect", "tcp", "10.8.0.2")),
+            hit("j", record("connect", "tcp", "::ffff:192.168.1.9")),
+            hit("k", record("connect", "tcp", "127.0.0.1")),
+            hit("l", record("connect", "tcp", "fe80::1")),
+            hit("m", record("connect", "tcp", "100.64.0.9")),
         ]);
         assert_eq!(
             skipped,
-            BTreeMap::from([("duplicate", 1), ("no_source", 1), ("no_time", 1), ("not_a_connection", 1), ("own_address", 1), ("unknown_protocol", 1)])
+            BTreeMap::from([("duplicate", 1), ("no_source", 7), ("no_time", 1), ("not_a_connection", 1), ("unknown_protocol", 1)])
         );
         events.iter().for_each(assert_required);
         assert_eq!(events.len(), 2);
@@ -344,5 +363,28 @@ mod tests {
         assert!(filters.contains("portbridge.port") && filters.contains("portbridge.proto"), "{filters}");
         assert_eq!(q.named(), ["since", "port", "proto"]);
         assert!(parse("from=noon").unwrap().filters().is_err());
+    }
+
+    /// A search that fails leaves no snapshot open behind it.
+    #[tokio::test]
+    async fn a_failed_page_closes_its_snapshot() {
+        use axum::http::{Method, Uri};
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let app = axum::Router::new().fallback(move |method: Method, uri: Uri, body: String| {
+            seen.lock().unwrap().push(format!("{method} {} {body}", uri.path()));
+            async move {
+                match uri.path() {
+                    "/_search" => (StatusCode::BAD_REQUEST, axum::Json(json!({"error": "made up"}))),
+                    _ => (StatusCode::OK, axum::Json(json!({"id": "snapshot-1"}))),
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let state = crate::page_rollup_tests::state_at(&format!("http://{}", listener.local_addr().unwrap()));
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        assert!(state.es.search_cursor_whole(&["portbridge-v2-*"], json!({"sort": []}), 5, None).await.is_err());
+        let asked = asked.lock().unwrap();
+        assert!(asked.last().unwrap().starts_with("DELETE /_pit") && asked.last().unwrap().contains("snapshot-1"), "{asked:?}");
     }
 }

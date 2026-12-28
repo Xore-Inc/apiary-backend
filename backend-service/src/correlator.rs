@@ -73,7 +73,7 @@ pub(crate) fn valid_credential_pair(user: &str, pass: &str) -> bool {
     true
 }
 
-fn is_routable(addr: &IpAddr) -> bool {
+pub(crate) fn is_routable(addr: &IpAddr) -> bool {
     // Rust stable has no direct IsGlobalUnicast(); global-unicast-and-not-
     // private-or-loopback-or-link-local is equivalent to "not unspecified,
     // not loopback, not link-local, not private, not multicast" for the
