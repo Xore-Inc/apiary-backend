@@ -38,6 +38,7 @@ pub mod alertmanager;
 pub mod alert_detail;
 pub mod alert_findings;
 pub mod alert_refs;
+pub mod alert_review;
 pub mod analysis_runs;
 pub mod attackers_page;
 pub mod deciding;
@@ -1210,6 +1211,7 @@ pub fn api_router() -> ContractRouter {
         .routes(utoipa_axum::routes!(alert_windows::list))
         .routes(utoipa_axum::routes!(alert_windows::create, alert_windows::cancel))
         .routes(utoipa_axum::routes!(alert_windows::preview))
+        .routes(utoipa_axum::routes!(alert_review::change))
         .routes(utoipa_axum::routes!(event_page::get))
         // #2047: materialized cross-sensor correlations — the event page's
         // same-flow summary and the re-used-wordlist edges.

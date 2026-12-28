@@ -16,7 +16,9 @@
 
 use crate::viewer_search;
 use crate::contract;
+use crate::trust::VerifiedActor;
 use axum::{
+    Extension,
     extract::{Query, State},
     http::StatusCode,
     Json,
@@ -570,6 +572,10 @@ pub struct AlertFilters {
     /// `new` (not acknowledged) or `acknowledged`; unset or `all` is both.
     #[serde(default)]
     pub state: Option<String>,
+    /// `unassigned`, `in_review`, `resolved` or `mine` (APIARY#4709); unset or
+    /// `all` is every one.
+    #[serde(default)]
+    pub review: Option<String>,
 }
 
 /// The most characters of `text` an alert search reads.
@@ -661,12 +667,15 @@ fn all_of(clauses: Vec<Value>) -> Value {
 
 /// One search that counts the window's alerts by state: `counts` over the
 /// whole window, `matching` over those the text also finds.
-fn alert_counts_body(window: Option<Value>, text: Option<Value>) -> Value {
+fn alert_counts_body(window: Option<Value>, text: Option<Value>, subject: Option<&str>) -> Value {
     let by_state = json!({
         "new": {"filter": acknowledged_clause(false)},
         "acknowledged": {"filter": acknowledged_clause(true)}
     });
     let mut aggs = by_state.clone();
+    for (name, agg) in crate::alert_review::count_aggs(subject).as_object().into_iter().flatten() {
+        aggs[name] = agg.clone();
+    }
     if let Some(text) = &text {
         aggs["matching"] = json!({"filter": text, "aggs": by_state});
     }
@@ -694,6 +703,7 @@ fn alert_counts(aggs: &Value) -> Value {
         ("q" = inline(Option<String>), Query, description = "Free-text Lucene query string. A viewer's text finds whole words and values; parts of words need administrator rights."),
         ("text" = inline(Option<String>), Query, description = "Keeps the alerts whose message or key contains this text, in any case. Plain text, not a Lucene query; the first 120 characters count. A viewer's text is the whole message or key."),
         ("state" = inline(Option<String>), Query, description = "`new` (not acknowledged), `acknowledged`, or `all` (the default)."),
+        ("review" = inline(Option<String>), Query, description = "`unassigned`, `in_review`, `resolved`, `mine` (what the caller holds), or `all` (the default). Each row carries `Review`; with `aggs=counts` the answer also has `review_counts` and `unassigned_by_severity` ([{severity, count, oldest}], unacknowledged alerts only)."),
         ("ip" = inline(Option<String>), Query, description = "Narrow to one source address."),
         ("aggs" = inline(Option<String>), Query, description = "`counts` adds the counts by state over the whole window; anything else is ignored."),
         ("since" = inline(Option<String>), Query, description = "Window of a store sorted by a date: `all`, or a duration such as `24h` or `7d`. from/to replace it. Unset, the store is unbounded."),
@@ -714,11 +724,14 @@ fn alert_counts(aggs: &Value) -> Value {
 )]
 pub async fn alerts(
     State(state): State<AppState>,
+    verified: Option<Extension<VerifiedActor>>,
     Query(q): Query<StoreQuery>,
     Query(filters): Query<AlertFilters>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     check_store_query(&q, "LastSeen")?;
     let by_state = alert_state_clause(filters.state.as_deref()).map_err(bad_request)?;
+    let subject = verified.as_ref().map(|Extension(actor)| actor.subject.as_str());
+    let by_review = crate::alert_review::filter(filters.review.as_deref(), subject).map_err(bad_request)?;
     if crate::credential_view::accounts_only() {
         viewer_search::whole_words(filters.text.as_deref().unwrap_or_default())?;
     }
@@ -728,31 +741,35 @@ pub async fn alerts(
     let clauses: Vec<Value> = lucene
         .into_iter()
         .chain(by_state)
+        .chain(by_review)
         .chain(text.clone())
         .collect();
     let mut body = store_search_body("LastSeen", "date", &q, Some(all_of(window.clone().into_iter().chain(clauses).collect())), &[]);
     if text.is_some() {
         body["runtime_mappings"] = alert_runtime();
     }
-    let page = async { store_answer(&state, &[ALERT_INDEX], body, &q).await.map(with_kind_labels) };
+    let viewer = crate::credential_view::accounts_only();
+    let page = async { store_answer(&state, &[ALERT_INDEX], body, &q).await.map(|page| with_kind_labels(page, viewer)) };
     if q.aggs.as_deref() != Some("counts") {
         return page.await.map(Json).map_err(store_error);
     }
-    let counted = state.es.search_index(&[ALERT_INDEX], alert_counts_body(window, text));
+    let counted = state.es.search_index(&[ALERT_INDEX], alert_counts_body(window, text, subject));
     let (page, counted) = tokio::join!(page, counted);
     let (mut page, counted) = (page.map_err(store_error)?, counted.map_err(bad_gateway)?);
     let aggs = &counted["aggregations"];
     page["counts"] = alert_counts(aggs);
     page["matching"] = if aggs["matching"].is_object() { alert_counts(&aggs["matching"]) } else { page["counts"].clone() };
+    (page["review_counts"], page["unassigned_by_severity"]) = crate::alert_review::counts(aggs);
     Ok(Json(page))
 }
 
 /// Adds `KindLabel`, the kind of each alert in words. The key names the kind,
 /// so alerts from before kinds were stored have one too.
-fn with_kind_labels(mut page: Value) -> Value {
+fn with_kind_labels(mut page: Value, viewer: bool) -> Value {
     for row in page["rows"].as_array_mut().into_iter().flatten() {
         let label = row["Key"].as_str().and_then(crate::finding::AlertKind::of_key).map_or("Alert", |(kind, _)| kind.spec().label);
         row["KindLabel"] = json!(label);
+        crate::alert_review::row_view(row, viewer);
         if row["Link"].as_str().is_some_and(|link| crate::finding::link_for_reader(link).is_empty()) {
             row["Link"] = json!("");
         }
@@ -938,15 +955,38 @@ pub struct AckBody {
 /// alertManager.acknowledge.
 pub async fn acknowledge(
     State(state): State<AppState>,
+    verified: Option<Extension<VerifiedActor>>,
     axum::extract::Path(key): axum::extract::Path<String>,
     Json(body): Json<AckBody>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
-    state
-        .es
-        .update_doc(ALERT_INDEX, &key, json!({"Acknowledged": body.ack}))
-        .await
-        .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
+    let actor = verified.map(|Extension(actor)| actor);
+    // Acknowledging leaves whoever holds the alert holding it; that it was
+    // somebody else is part of the log.
+    let holder = match state.es.get_doc(ALERT_INDEX, &key).await {
+        Ok(Some(record)) => {
+            let review = crate::alert_review::Review::of(&record);
+            let mine = actor.as_ref().is_some_and(|actor| actor.subject == review.owner_subject);
+            (review.state == crate::alert_review::IN_REVIEW && !mine).then_some(review.owner)
+        }
+        _ => None,
+    };
+    let done = state.es.update_doc(ALERT_INDEX, &key, json!({"Acknowledged": body.ack})).await;
+    let mut fields = vec![key.clone()];
+    fields.extend(holder.map(|holder| format!("held_by:{holder}")));
+    log_ack(&state, actor.as_ref(), if body.ack { "alert.ack" } else { "alert.unack" }, fields, done.is_ok());
+    done.map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
     Ok(Json(json!({"ok": true, "key": key, "ack": body.ack})))
+}
+
+fn log_ack(state: &AppState, actor: Option<&VerifiedActor>, action: &str, fields: Vec<String>, done: bool) {
+    state.audit.log(crate::audit::AuditEvent {
+        actor_subject: actor.map(|actor| actor.subject.clone()).unwrap_or_default(),
+        actor_username: actor.map(|actor| actor.username.clone()).unwrap_or_default(),
+        action: action.to_string(),
+        fields,
+        result: if done { "success" } else { "error" }.to_string(),
+        ..Default::default()
+    });
 }
 
 /// How many alerts one step of the bulk acknowledge changes, and how long the
@@ -992,6 +1032,7 @@ pub struct AckAllBody {
 /// and repeating the call goes on with them.
 pub async fn acknowledge_all(
     State(state): State<AppState>,
+    verified: Option<Extension<VerifiedActor>>,
     Json(body): Json<AckAllBody>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     let now = chrono::Utc::now().to_rfc3339();
@@ -1006,19 +1047,35 @@ pub async fn acknowledge_all(
     if body.as_of.is_none() {
         return Ok(Json(json!({"matching": matching, "as_of": as_of})));
     }
+    let actor = verified.map(|Extension(actor)| actor);
+    let subject = actor.as_ref().map(|actor| actor.subject.as_str()).unwrap_or_default();
+    let others = json!({"bool": {
+        "filter": [query.clone(), {"term": {"Review.state": crate::alert_review::IN_REVIEW}}],
+        "must_not": [{"term": {"Review.owner_subject": subject}}]
+    }});
+    let held = state.es.search_index(&[ALERT_INDEX], json!({"size": 0, "track_total_hits": true, "query": others})).await.map_err(bad_gateway)?;
+    let held = held["hits"]["total"]["value"].as_u64().unwrap_or(0);
     let started = std::time::Instant::now();
     let mut acknowledged = 0;
     while started.elapsed() < ACK_ALL_BUDGET {
-        let changed = state
+        let changed = match state
             .es
             .update_by_query(&[ALERT_INDEX], query.clone(), "ctx._source.Acknowledged = true", json!({}), Some(ACK_ALL_BATCH))
             .await
-            .map_err(bad_gateway)?;
+        {
+            Ok(changed) => changed,
+            Err(error) => {
+                log_ack(&state, actor.as_ref(), "alert.ack_all", vec![format!("acknowledged:{acknowledged}")], false);
+                return Err(bad_gateway(error));
+            }
+        };
         if changed == 0 {
             break;
         }
         acknowledged += changed;
     }
+    let fields = vec![format!("acknowledged:{acknowledged}"), format!("held_by_others:{held}")];
+    log_ack(&state, actor.as_ref(), "alert.ack_all", fields, true);
     Ok(Json(json!({"acknowledged": acknowledged, "remaining": matching.saturating_sub(acknowledged)})))
 }
 
@@ -1417,7 +1474,7 @@ mod alert_list_tests {
 
     #[test]
     fn a_row_says_its_kind_in_words() {
-        let page = with_kind_labels(json!({"rows": [{"Key": "yara:x"}, {"Key": "pipeline:something-retired"}], "total": 2}));
+        let page = with_kind_labels(json!({"rows": [{"Key": "yara:x"}, {"Key": "pipeline:something-retired"}], "total": 2}), false);
         assert_eq!((&page["rows"][0]["KindLabel"], &page["rows"][1]["KindLabel"]), (&json!("YARA match"), &json!("Alert")));
     }
 
@@ -1462,12 +1519,12 @@ mod alert_list_tests {
     #[test]
     fn the_counts_cover_the_window_and_the_matches_the_text() {
         let window = json!({"range": {"LastSeen": {"gte": "now-7d"}}});
-        let plain = alert_counts_body(Some(window.clone()), None);
+        let plain = alert_counts_body(Some(window.clone()), None, None);
         assert_eq!(plain["query"], json!({"bool": {"filter": [window]}}));
         assert_eq!(plain["size"], 0);
         assert!(plain.get("runtime_mappings").is_none() && plain["aggs"].get("matching").is_none());
         let text = alert_text_filter(Some("ghidra"));
-        let both = alert_counts_body(None, text.clone());
+        let both = alert_counts_body(None, text.clone(), None);
         assert_eq!(both["query"], json!({"match_all": {}}), "the text narrows the matches, never the counts");
         assert_eq!(Some(both["aggs"]["matching"]["filter"].clone()), text);
         assert!(both["runtime_mappings"][MESSAGE_WHOLE].is_object());

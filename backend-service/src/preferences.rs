@@ -49,6 +49,19 @@ async fn current_users(state: &AppState) -> anyhow::Result<Option<UsersVersion>>
     }))
 }
 
+/// The accounts that may hold an alert (APIARY#4709): `(subject, username)` of
+/// the roster's administrators.
+pub(crate) async fn administrators(state: &AppState) -> anyhow::Result<Vec<(String, String)>> {
+    let doc = load_users_doc(state).await?.doc;
+    Ok(doc["payload"]["users"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|user| user["role_snapshot"] == "admin")
+        .filter_map(|user| Some((user["subject"].as_str()?.to_string(), user["last_username"].as_str()?.to_string())))
+        .collect())
+}
+
 async fn load_users_doc(state: &AppState) -> anyhow::Result<UsersVersion> {
     if let Some(version) = current_users(state).await? {
         return Ok(version);

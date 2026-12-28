@@ -428,7 +428,7 @@ async fn a_view_only_account_gets_no_link_to_a_page_it_cannot_open() {
 
     let list = |viewer: bool| {
         let (state, query, filters) = (state.clone(), serde_json::from_value(json!({})).unwrap(), serde_json::from_value(json!({})).unwrap());
-        crate::credential_view::scope(viewer, crate::stores::alerts(State(state), axum::extract::Query(query), axum::extract::Query(filters)))
+        crate::credential_view::scope(viewer, crate::stores::alerts(State(state), None, axum::extract::Query(query), axum::extract::Query(filters)))
     };
     assert_eq!(list(false).await.unwrap().0["rows"][0]["Link"], "/dead-letters");
     assert_eq!(list(true).await.unwrap().0["rows"][0]["Link"], "");
