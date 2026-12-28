@@ -106,14 +106,16 @@ fn storage(err: impl std::fmt::Display) -> Failure {
     error(StatusCode::BAD_GATEWAY, "the notes could not be read or written")
 }
 
+/// A character that is not seen, or that changes the order of the others.
+pub(crate) fn unseen(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+}
+
 /// The text as it is stored: trimmed, 1 to [`MAX_CHARS`] characters, lines
 /// allowed, no other invisible or reordering characters.
 fn clean(raw: &str) -> Result<String, Failure> {
     let text = raw.replace("\r\n", "\n").trim().to_string();
-    let hidden = |c: char| {
-        (c.is_control() && c != '\n' && c != '\t')
-            || matches!(c, '\u{00ad}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
-    };
+    let hidden = |c: char| unseen(c) && c != '\n' && c != '\t';
     if text.is_empty() || text.chars().count() > MAX_CHARS || text.chars().any(hidden) {
         return Err(error(StatusCode::BAD_REQUEST, format!("a note has 1 to {MAX_CHARS} visible characters")));
     }
