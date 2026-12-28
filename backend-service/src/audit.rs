@@ -2,6 +2,8 @@
 //! settings_audit.go: actor, action, dotted field names, revision, and
 //! result; values are never written to the log. JSONL, rotated by size;
 //! how many rotated files are kept is DASHBOARD_AUDIT_KEEP_FILES (default 1).
+//! A record is deleted a year after it was written ([`AuditLogger::prune`]),
+//! by whichever process on the volume gets to it first.
 //!
 //! APIARY#4694: a failed write never blocks the change that made the event,
 //! so the writer says how it is doing: [`AuditLogger::health`] and the
@@ -26,6 +28,10 @@ use crate::AppState;
 
 const AUDIT_MAX_BYTES: u64 = 8 << 20;
 const MAX_KEEP_FILES: usize = 100;
+/// How long a record is kept.
+const KEEP_DAYS: i64 = 365;
+/// How often each process looks for records past that.
+const PRUNE_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 /// The longest a change waits for another process's hold on the files.
 const LOCK_WAIT: Duration = Duration::from_millis(500);
 /// What can stop a record from reaching the disk. Fixed, so they can label a
@@ -63,6 +69,7 @@ struct Health {
     rotation_failures: u64,
     rotation_failing: bool,
     lock_timeouts: u64,
+    pruned: u64,
     last_written: Option<String>,
     last_failed: Option<String>,
 }
@@ -73,6 +80,14 @@ pub struct AuditLogger {
     keep: usize,
     started: String,
     health: Mutex<Health>,
+}
+
+/// What one append met on the way, for the counters.
+#[derive(Default)]
+struct Appended {
+    lock_timeout: bool,
+    /// None when no rotation was tried.
+    rotation: Option<std::io::Result<bool>>,
 }
 
 /// DASHBOARD_AUDIT_KEEP_FILES: rotated files kept, 1 to 100. Anything else
@@ -132,7 +147,12 @@ impl AuditLogger {
     /// Whether a record could be written now: a few bytes go to the volume and
     /// the live file is opened for appending.
     fn writable(&self) -> bool {
-        let probe = self.beside(&format!(".probe-{}", std::process::id()));
+        // As an append would: a new volume has no directory yet.
+        if let Some(parent) = self.path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        // Both services are process 1 of their container, on one volume.
+        let probe = self.beside(&format!(".probe-{:016x}", rand::random::<u64>()));
         let written = std::fs::File::create(&probe).and_then(|mut file| file.write_all(b"audit\n").and_then(|()| file.sync_data()));
         let _ = std::fs::remove_file(&probe);
         let appendable = match std::fs::OpenOptions::new().append(true).open(&self.path) {
@@ -145,15 +165,34 @@ impl AuditLogger {
     /// Append one event. Audit failures never block the mutation that
     /// produced the event; they show in [`Self::health`].
     pub fn log(&self, mut event: AuditEvent) {
-        let mut health = self.health_lock();
-        health.accepted += 1;
+        self.health_lock().accepted += 1;
         if event.time.is_empty() {
             event.time = chrono::Utc::now().to_rfc3339();
         }
-        match self.append(&event, &mut health) {
+        // The file work is done without the counters: nobody who reads them
+        // waits for the disk or for the other process.
+        let (met, result) = self.append(&event);
+        let now = chrono::Utc::now().to_rfc3339();
+        let mut health = self.health_lock();
+        health.lock_timeouts += u64::from(met.lock_timeout);
+        match met.rotation {
+            None => {}
+            Some(Ok(rotated)) => {
+                health.rotations += u64::from(rotated);
+                health.rotation_failing = false;
+            }
+            // The record still went into the file that could not be moved.
+            Some(Err(error)) => {
+                health.rotation_failures += 1;
+                if !std::mem::replace(&mut health.rotation_failing, true) {
+                    tracing::warn!(%error, "[E-AUDIT] the audit file was not rotated");
+                }
+            }
+        }
+        match result {
             Ok(()) => {
                 health.written += 1;
-                health.last_written = Some(chrono::Utc::now().to_rfc3339());
+                health.last_written = Some(now);
                 // Said on the change only, so a long outage is two lines.
                 if std::mem::take(&mut health.degraded) {
                     tracing::warn!("[E-AUDIT] audit records are being written again");
@@ -161,7 +200,7 @@ impl AuditLogger {
             }
             Err((cause, error)) => {
                 health.failed[cause] += 1;
-                health.last_failed = Some(chrono::Utc::now().to_rfc3339());
+                health.last_failed = Some(now);
                 if !std::mem::replace(&mut health.degraded, true) {
                     health.outages += 1;
                     tracing::error!(cause = CAUSES[cause], %error, "[E-AUDIT] an audit record was not written; further ones are only counted");
@@ -170,34 +209,96 @@ impl AuditLogger {
         }
     }
 
-    fn append(&self, event: &AuditEvent, health: &mut Health) -> Result<(), (usize, std::io::Error)> {
+    fn append(&self, event: &AuditEvent) -> (Appended, Result<(), (usize, std::io::Error)>) {
         let [directory, encode, open, write] = [0, 1, 2, 3];
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| (directory, error))?;
+        let mut met = Appended::default();
+        if let Some(Err(error)) = self.path.parent().map(std::fs::create_dir_all) {
+            return (met, Err((directory, error)));
         }
-        let mut line = serde_json::to_string(event).map_err(|error| (encode, error.into()))?;
+        let mut line = match serde_json::to_string(event) {
+            Ok(line) => line,
+            Err(error) => return (met, Err((encode, error.into()))),
+        };
         line.push('\n');
         let files = self.file_lock();
         if files.is_err() {
             // Rotating now could move the holder's files; appending is safe.
-            health.lock_timeouts += 1;
+            met.lock_timeout = true;
         } else {
-            match rotate(&self.path, self.max_bytes, self.keep) {
-                Ok(rotated) => {
-                    health.rotations += u64::from(rotated);
-                    health.rotation_failing = false;
+            met.rotation = Some(rotate(&self.path, self.max_bytes, self.keep));
+        }
+        let result = std::fs::OpenOptions::new().create(true).append(true).open(&self.path).map_err(|error| (open, error)).and_then(|mut file| {
+            file.write_all(line.as_bytes()).and_then(|()| file.sync_data()).map_err(|error| (write, error))
+        });
+        (met, result)
+    }
+
+    /// Deletes the records written before `cutoff`, from the live file and
+    /// every rotated one, also those a higher retention left behind. A file
+    /// with nothing left goes; the live one stays, empty. Under the same lock
+    /// as rotating and appending, so both services on the volume may call it.
+    /// None when the other process held the files, or when they could not be
+    /// read or replaced: the next round tries again and no record is lost.
+    fn prune_before(&self, cutoff: chrono::DateTime<chrono::Utc>) -> Option<u64> {
+        let _files = self.file_lock().ok()?;
+        let mut removed = 0;
+        let mut failed = false;
+        let rotated = (1..=MAX_KEEP_FILES).map(|n| generation(&self.path, n));
+        for path in std::iter::once(self.path.clone()).chain(rotated).filter(|path| path.exists()) {
+            let pruned = (|| -> std::io::Result<u64> {
+                let written = std::fs::metadata(&path)?;
+                let raw = std::fs::read(&path)?;
+                let (kept, removed) = split_records(&raw, written.modified()?.into(), cutoff);
+                if removed == 0 {
+                    return Ok(0);
                 }
-                // The record still goes into the file that could not be moved.
+                if kept.is_empty() && path != self.path {
+                    std::fs::remove_file(&path)?;
+                    return Ok(removed);
+                }
+                // The old records leave through a second file, so a crash in the
+                // middle leaves the log as it was.
+                let scratch = self.beside(".prune");
+                let _ = std::fs::remove_file(&scratch);
+                let mut new = std::fs::OpenOptions::new().create_new(true).append(true).open(&scratch)?;
+                new.set_permissions(written.permissions())?;
+                new.write_all(&kept)?;
+                // A writer that gave up waiting for the lock appends without it: take
+                // over what it added since the file was read.
+                let late = std::fs::read(&path)?;
+                new.write_all(late.get(raw.len()..).unwrap_or_default())?;
+                new.sync_data()?;
+                std::fs::rename(&scratch, &path)?;
+                Ok(removed)
+            })();
+            match pruned {
+                Ok(count) => removed += count,
                 Err(error) => {
-                    health.rotation_failures += 1;
-                    if !std::mem::replace(&mut health.rotation_failing, true) {
-                        tracing::warn!(%error, "[E-AUDIT] the audit file was not rotated");
-                    }
+                    failed = true;
+                    tracing::warn!(%error, "[E-AUDIT] records past their year could not be deleted");
                 }
             }
         }
-        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&self.path).map_err(|error| (open, error))?;
-        file.write_all(line.as_bytes()).and_then(|()| file.sync_data()).map_err(|error| (write, error))
+        self.health_lock().pruned += removed;
+        (!failed).then_some(removed)
+    }
+
+    /// Deletes what is older than a year.
+    pub fn prune(&self) -> Option<u64> {
+        let removed = self.prune_before(chrono::Utc::now() - chrono::Duration::days(KEEP_DAYS))?;
+        if removed > 0 {
+            tracing::info!(removed, days = KEEP_DAYS, actor = "system", action = "audit.prune", "audit records past their year deleted");
+        }
+        Some(removed)
+    }
+
+    /// Prunes now and then every few hours, off the request threads.
+    pub async fn prune_forever(self: std::sync::Arc<Self>) {
+        loop {
+            let logger = self.clone();
+            let _ = tokio::task::spawn_blocking(move || logger.prune()).await;
+            tokio::time::sleep(PRUNE_EVERY).await;
+        }
     }
 
     /// The live file and the kept rotated ones, newest first.
@@ -231,7 +332,8 @@ impl AuditLogger {
     /// and `degraded`. Counts are this process's; the files, and so
     /// `writable`, are everyone's.
     pub fn health(&self) -> Value {
-        let health = self.health_lock();
+        // The disk first, the counters after: a slow volume never holds up a
+        // record that is being written.
         let writable = self.writable();
         let _files = self.file_lock();
         let kept: Vec<PathBuf> = self.files().filter(|path| path.exists()).collect();
@@ -240,6 +342,8 @@ impl AuditLogger {
             std::io::BufReader::new(std::fs::File::open(path).ok()?).read_line(&mut first).ok()?;
             serde_json::from_str::<Value>(&first).ok()?["time"].as_str().map(str::to_string)
         });
+        drop(_files);
+        let health = self.health_lock();
         json!({
             "degraded": health.degraded || !writable,
             "writable": writable,
@@ -256,6 +360,8 @@ impl AuditLogger {
             "lock_timeouts": health.lock_timeouts,
             "file_max_bytes": self.max_bytes,
             "keep_files": self.keep,
+            "keep_days": KEEP_DAYS,
+            "pruned": health.pruned,
             "files_present": kept.len(),
             "oldest_record_at": oldest,
         })
@@ -282,6 +388,32 @@ impl AuditLogger {
         series("lock_timeouts_total", "counter", &plain(health.lock_timeouts));
         out
     }
+}
+
+fn written_at(line: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    let record: Value = serde_json::from_str(line.trim()).ok()?;
+    chrono::DateTime::parse_from_rfc3339(record["time"].as_str()?).ok().map(|time| time.to_utc())
+}
+
+/// The records of one file that were written at `cutoff` or later, and how
+/// many were not. A line without a readable time shares the fate of the
+/// record before it (at the start of a file: after it); a file with no
+/// readable time at all is judged by when it was last written.
+fn split_records(raw: &[u8], last_written: chrono::DateTime<chrono::Utc>, cutoff: chrono::DateTime<chrono::Utc>) -> (Vec<u8>, u64) {
+    let lines: Vec<&[u8]> = raw.split_inclusive(|byte| *byte == b'\n').collect();
+    let times: Vec<_> = lines.iter().map(|line| written_at(&String::from_utf8_lossy(line))).collect();
+    let mut last = times.iter().flatten().next().copied().unwrap_or(last_written);
+    let mut kept = Vec::with_capacity(raw.len());
+    let mut removed = 0;
+    for (line, time) in lines.iter().zip(times) {
+        last = time.unwrap_or(last);
+        if last < cutoff {
+            removed += 1;
+        } else {
+            kept.extend_from_slice(line);
+        }
+    }
+    (kept, removed)
 }
 
 /// Moves a file over `max_bytes` to `.1`, `.1` to `.2` and so on, keeping
@@ -349,9 +481,11 @@ pub struct AuditQuery {
 /// serveSettingsAudit.
 pub async fn list(State(state): State<AppState>, Query(query): Query<AuditQuery>) -> Json<Value> {
     let limit = query.limit.unwrap_or(100).clamp(1, 500);
-    let events = state.audit.read(500);
     // What was done with the canarytokens is an administrator's to read.
     let viewer = crate::credential_view::accounts_only();
+    // File work and a wait for the other process: not on a request thread.
+    let audit = state.audit.clone();
+    let (events, health) = tokio::task::spawn_blocking(move || (audit.read(500), (!viewer).then(|| audit.health()))).await.unwrap_or_default();
     let filtered: Vec<Value> = events
         .into_iter()
         .filter(|event| !viewer || !event["action"].as_str().is_some_and(|action| action.starts_with("canarytokens.")))
@@ -363,8 +497,8 @@ pub async fn list(State(state): State<AppState>, Query(query): Query<AuditQuery>
         .collect();
     let mut body = json!({"events": filtered});
     // The counts include the canarytoken actions, so they are not a viewer's.
-    if !viewer {
-        body["health"] = state.audit.health();
+    if let Some(health) = health {
+        body["health"] = health;
     }
     Json(body)
 }
@@ -498,5 +632,68 @@ mod tests {
         for (raw, keep) in [(None, 1), (Some(""), 1), (Some("12"), 12), (Some("0"), 1), (Some("101"), 1), (Some("many"), 1)] {
             assert_eq!(keep_files(raw), keep, "{raw:?}");
         }
+    }
+
+    fn stored(logger: &AuditLogger) -> Vec<String> {
+        logger.read(1000).iter().map(|event| event["action"].as_str().unwrap_or("").to_string()).collect()
+    }
+
+    fn at(days_ago: i64, action: &str) -> String {
+        format!("{}\n", json!({"time": (chrono::Utc::now() - chrono::Duration::days(days_ago)).to_rfc3339(), "action": action}))
+    }
+
+    #[test]
+    fn a_record_goes_a_year_after_it_was_written_in_every_file() {
+        let path = dir("prune").join("audit.jsonl");
+        let logger = AuditLogger::bounded(&path, AUDIT_MAX_BYTES, 2);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(generation(&path, 2), at(800, "a") + &at(700, "b")).unwrap();
+        std::fs::write(generation(&path, 1), at(400, "c") + "cut off\n" + &at(364, "d") + "also cut off\n").unwrap();
+        std::fs::write(&path, at(366, "e") + &at(1, "f")).unwrap();
+        assert_eq!(logger.prune(), Some(5));
+        assert!(!generation(&path, 2).exists(), "nothing left in it");
+        assert_eq!(std::fs::read_to_string(generation(&path, 1)).unwrap().lines().count(), 2, "a broken line goes with the record before it");
+        assert_eq!(stored(&logger), ["f", "d"]);
+        assert_eq!(logger.prune(), Some(0), "a second round finds nothing");
+        assert_eq!((logger.health()["pruned"].as_u64(), logger.health()["keep_days"].as_i64()), (Some(5), Some(365)));
+        logger.log(event(1));
+        assert_eq!(stored(&logger).len(), 3);
+    }
+
+    #[test]
+    fn two_services_prune_and_write_one_file_without_losing_a_record() {
+        let path = dir("prune-two").join("audit.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, (0..200).map(|_| at(400, "old")).collect::<String>()).unwrap();
+        let services: Vec<_> = (0..2).map(|_| AuditLogger::bounded(&path, AUDIT_MAX_BYTES, 1)).collect();
+        std::thread::scope(|scope| {
+            for service in &services {
+                scope.spawn(move || (0..40).for_each(|n| service.log(event(n))));
+                scope.spawn(move || (0..10).for_each(|_| { service.prune(); }));
+            }
+        });
+        services[0].prune();
+        let left = stored(&services[0]);
+        assert_eq!((left.len(), left.iter().filter(|action| *action == "old").count()), (80, 0));
+        assert_eq!(services.iter().map(|service| service.health()["pruned"].as_u64().unwrap()).sum::<u64>(), 200);
+    }
+
+    #[test]
+    fn nothing_is_deleted_while_the_other_service_holds_the_files() {
+        let path = dir("prune-held").join("audit.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, at(400, "old")).unwrap();
+        let (one, two) = (AuditLogger::bounded(&path, AUDIT_MAX_BYTES, 1), AuditLogger::bounded(&path, AUDIT_MAX_BYTES, 1));
+        let held = two.file_lock().unwrap();
+        assert_eq!(one.prune(), None);
+        assert_eq!(stored(&two).len(), 1);
+        drop(held);
+        assert_eq!(one.prune(), Some(1));
+    }
+
+    #[test]
+    fn a_new_volume_is_not_a_fault() {
+        let logger = AuditLogger::bounded(dir("new-volume").join("not-there-yet").join("audit.jsonl"), AUDIT_MAX_BYTES, 1);
+        assert_eq!((logger.health()["writable"].as_bool(), logger.health()["degraded"].as_bool()), (Some(true), Some(false)));
     }
 }
