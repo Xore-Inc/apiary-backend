@@ -406,14 +406,22 @@ pub mod local {
         if real.parent() != Some(base.as_path()) {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "path leaves its root"));
         }
+        if !std::fs::metadata(&real)?.is_file() {
+            return Err(invalid("not a regular file"));
+        }
         Ok(real)
     }
 
-    /// Opens the file `path` names itself: a link that stands there by now,
-    /// put there after the path was looked up, is not followed.
+    /// Opens the regular file `path` names itself: a link that stands there by
+    /// now, put there after the path was looked up, is not followed, and a pipe
+    /// holds nobody up.
     pub fn open_plain(path: &Path) -> io::Result<std::fs::File> {
         use std::os::unix::fs::OpenOptionsExt as _;
-        std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path)
+        let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(invalid("not a regular file"));
+        }
+        Ok(file)
     }
 
     pub fn read_path(path: &Path, cap: u64) -> io::Result<(Vec<u8>, u64)> {
@@ -952,6 +960,11 @@ mod tests {
         std::os::unix::fs::symlink(&other, &capture).unwrap();
         assert!(local::read_path(&capture, 64).is_err());
         assert_eq!(local::read_path(&other, 64).unwrap().0, b"not a capture");
+        // A pipe nobody writes to is refused at once.
+        let pipe = dir.join("pipe");
+        std::fs::remove_file(&pipe).ok();
+        assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+        assert!(local::open_plain(&pipe).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

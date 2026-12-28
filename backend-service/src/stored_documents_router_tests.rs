@@ -95,6 +95,10 @@ fn planted() -> Vec<Value> {
         login,
         event("request", "http-honeypot", request),
         event("declared", "another-decoy", declared),
+        event("log-line", "syslog", json!({
+            "event": "message", "content": "<134>1 2026-12-01T10:00:00Z host.example app 1 ID1 - user marigold, word hush-q", "content_bytes": 76,
+            "format": "rfc5424", "framing": "octet counting", "port": 514, "size": 76, "src_port": 40011, "persona_id": "marigold",
+        })),
         transport,
         event("sip", "dionaea", json!({"credentials": {"username": "marigold", "password": "hush-i"}, "data": {"from": {"uri": {"user": "marigold", "password": "hush-j"}}}})),
         event("firing", "canarytokens", json!({

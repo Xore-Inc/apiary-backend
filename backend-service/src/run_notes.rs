@@ -166,7 +166,9 @@ const MAX_DIGESTS: usize = 256;
 /// stays as it is.
 pub(crate) async fn revision_of(path: PathBuf) -> Result<String, String> {
     tokio::task::spawn_blocking(move || {
-        let meta = std::fs::metadata(&path).map_err(|err| err.to_string())?;
+        use std::io::Read as _;
+        let mut file = crate::host_fs::local::open_plain(&path).map_err(|err| err.to_string())?;
+        let meta = file.metadata().map_err(|err| err.to_string())?;
         let stamp = (meta.len(), meta.modified().map_err(|err| err.to_string())?);
         if stamp.0 > FEED_CAP {
             return Err("the recorded file is over the read limit".to_string());
@@ -177,7 +179,9 @@ pub(crate) async fn revision_of(path: PathBuf) -> Result<String, String> {
                 return Ok(held.clone());
             }
         }
-        let held = digest(&std::fs::read(&path).map_err(|err| err.to_string())?);
+        let mut bytes = Vec::with_capacity(stamp.0 as usize);
+        std::io::Read::take(&mut file, FEED_CAP).read_to_end(&mut bytes).map_err(|err| err.to_string())?;
+        let held = digest(&bytes);
         let mut cache = cache();
         if cache.len() >= MAX_DIGESTS {
             cache.clear();
@@ -223,7 +227,7 @@ async fn feed_of(run: &WorkbenchRun, analyzer_id: &str) -> Result<Option<Feed>, 
     tokio::task::spawn_blocking(move || {
         use std::io::Read;
         let mut bytes = Vec::new();
-        std::fs::File::open(path)?.take(FEED_CAP + 1).read_to_end(&mut bytes)?;
+        crate::host_fs::local::open_plain(&path)?.take(FEED_CAP + 1).read_to_end(&mut bytes)?;
         if bytes.len() as u64 > FEED_CAP {
             return Err(std::io::Error::other("the recording is over the read limit"));
         }
