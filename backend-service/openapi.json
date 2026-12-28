@@ -20114,6 +20114,99 @@
         ]
       }
     },
+    "/api/v1/workbench/placement": {
+      "get": {
+        "operationId": "get_api_v1_workbench_placement",
+        "parameters": [
+          {
+            "description": "The analyzer: the Linux or the Windows sandbox.",
+            "in": "query",
+            "name": "route",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Guest image id; blank is the route's default.",
+            "in": "query",
+            "name": "guest_image",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Start location id; blank is the route's default.",
+            "in": "query",
+            "name": "start_location",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Folder below the start location, as typed.",
+            "in": "query",
+            "name": "start_subfolder",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Working directory id; blank is the folder the sample lies in.",
+            "in": "query",
+            "name": "working_directory",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "`{sample_folder, working_directory}` in the guest's own notation; account names are left symbolic."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Rejected: what was asked for is not allowed, with the reason."
+          },
+          "401": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "Where a file run would put the sample and start it (APIARY#4673).",
+        "tags": [
+          "reports"
+        ]
+      }
+    },
     "/api/v1/workbench/preset-prefs": {
       "put": {
         "operationId": "put_api_v1_workbench_preset_prefs",
