@@ -1151,8 +1151,15 @@ pub type ContractRouter = utoipa_axum::router::OpenApiRouter<AppState>;
 /// `state` is not a parameter because nothing here needs it: the token
 /// middleware is layered on by [`router`] below, so the same table serves
 /// the process and the contract generator.
+///
+/// In parts: an unoptimised build keeps the whole router on the stack once
+/// for every call of a chain, and one chain of them all needs 2 MB.
 pub fn api_router() -> ContractRouter {
-    ContractRouter::default()
+    routes_of_the_records(routes_of_the_charts(routes_of_the_views(first_routes(ContractRouter::default()))))
+}
+
+fn first_routes(routes: ContractRouter) -> ContractRouter {
+    routes
         .routes(utoipa_axum::routes!(overview::kpis))
         // apiary-dashboard#578: the overview's live view, one region per call, composed and written out here.
         .routes(utoipa_axum::routes!(overview_page::page))
@@ -1216,6 +1223,10 @@ pub fn api_router() -> ContractRouter {
         .routes(utoipa_axum::routes!(session::detail))
         .routes(utoipa_axum::routes!(session_transfers::transfers))
         .routes(utoipa_axum::routes!(search::search))
+}
+
+fn routes_of_the_views(routes: ContractRouter) -> ContractRouter {
+    routes
         .routes(utoipa_axum::routes!(topology::topology))
         .routes(utoipa_axum::routes!(health::storage))
         .routes(utoipa_axum::routes!(config::get_config))
@@ -1297,6 +1308,10 @@ pub fn api_router() -> ContractRouter {
         .routes(utoipa_axum::routes!(kill_chain::campaign_timeline))
         // apiary-dashboard#578: the kill-chain page, its three charts composed and shaped here.
         .routes(utoipa_axum::routes!(kill_chain::page))
+}
+
+fn routes_of_the_charts(routes: ContractRouter) -> ContractRouter {
+    routes
         .routes(utoipa_axum::routes!(charts::ml_backlog))
         .routes(utoipa_axum::routes!(charts::netflow_bytes))
         .routes(utoipa_axum::routes!(charts::netflow_packets))
@@ -1386,6 +1401,10 @@ pub fn api_router() -> ContractRouter {
         .routes(utoipa_axum::routes!(reports_api::generate_payload_report))
         .routes(utoipa_axum::routes!(stores::generic, stores::generic_delete))
         .routes(utoipa_axum::routes!(entity_details::store_detail))
+}
+
+fn routes_of_the_records(routes: ContractRouter) -> ContractRouter {
+    routes
         .routes(utoipa_axum::routes!(entity_details::source_events))
         .routes(utoipa_axum::routes!(entity_details::source_sessions))
         .routes(utoipa_axum::routes!(entity_details::source_timeline))
