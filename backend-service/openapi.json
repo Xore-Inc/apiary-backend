@@ -15929,7 +15929,7 @@
             }
           },
           {
-            "description": "Comma-separated domain names, at most 100.",
+            "description": "Comma-separated domain names, at most 100. One that is no host name is not looked up and is named in `not_asked`; the others are answered.",
             "in": "query",
             "name": "domains",
             "required": false,
@@ -15972,7 +15972,7 @@
                 "schema": {}
               }
             },
-            "description": "{checked_at, rows: {<indicator>: {level (malicious|suspicious|benign|unknown), flagged, sources: [{source, kind (feed|lookup), verdict, score, summary, version, looked_up_at, reference, malware, tags, pulses: [{id, name, url}], ports, cves, details, other_references?}], relevance: null or {state (active|review_due|expired|unknown), label, reasons: [{code, text}], seen_at, seen_by, next_review_at, next_review, policy, window_days, evidence: [{source, seen_at, published_at, looked_up_at, recheck_at, withdrawn_at, text}]}}}}. The verdicts are the sources' own; relevance says whether a warning still matters now and is null when no source warns or warned (APIARY#4706). An indicator no source knows is absent."
+            "description": "{checked_at, rows: {<indicator>: {level (malicious|suspicious|benign|unknown), flagged, sources: [{source, kind (feed|lookup), verdict, score, summary, version, looked_up_at, reference, malware, tags, pulses: [{id, name, url}], ports, cves, details, other_references?}], relevance: null or {state (active|review_due|expired|unknown), label, reasons: [{code, text}], seen_at, seen_by, next_review_at, next_review, policy, window_days, evidence: [{source, seen_at, published_at, looked_up_at, recheck_at, withdrawn_at, text}]}}}}. The verdicts are the sources' own; relevance says whether a warning still matters now and is null when no source warns or warned (APIARY#4706). An indicator no source knows is absent. not_asked: [{value, kind (dns_name|address|malformed), reason}] are the domains that were not looked up (APIARY#4735)."
           },
           "400": {
             "content": {
@@ -15982,7 +15982,7 @@
                 }
               }
             },
-            "description": "A value is not an address, hash, domain or AS number, or a list or the URL is too long."
+            "description": "A value is not an address, hash or AS number, or a list or the URL is too long."
           },
           "401": {
             "content": {

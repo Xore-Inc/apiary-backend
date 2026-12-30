@@ -43,6 +43,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::dns_name::{classify, Name};
 use crate::relevance::{self, Dates};
 use crate::trust::VerifiedActor;
 use crate::AppState;
@@ -497,13 +498,46 @@ pub fn parse_list(kind: Kind, raw: &str) -> Result<Vec<String>, String> {
                 if v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()) { v } else { return Err("hashes: not a SHA-256".into()) }
             }
             Kind::Domain => {
-                let v = entry.trim_end_matches('.').to_lowercase();
-                if v.len() <= 253 && v.contains('.') && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') { v } else { return Err("domains: not a domain name".into()) }
+                let Name::Host(key) = classify(entry) else { return Err("domains: not a domain name".into()) };
+                key
             }
         };
         out.push(value);
     }
     Ok(dedupe(out.into_iter()))
+}
+
+/// A value of the list no source is asked about, and why.
+#[derive(Serialize, Debug, PartialEq)]
+pub struct NotAsked {
+    pub value: String,
+    /// `dns_name`, `address` or `malformed`.
+    pub kind: &'static str,
+    pub reason: &'static str,
+}
+
+/// The hosts of a list, and what else was in it: names a run recorded come as
+/// they are, and one that is no host must not cost its neighbours the answer
+/// (APIARY#4735).
+fn parse_domains(raw: &str) -> Result<(Vec<String>, Vec<NotAsked>), String> {
+    let entries: Vec<&str> = raw.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+    if entries.len() > MAX_VALUES {
+        return Err(format!("at most {MAX_VALUES} values per kind"));
+    }
+    let (mut hosts, mut rest) = (Vec::new(), Vec::new());
+    for entry in entries {
+        let (kind, reason) = match classify(entry) {
+            Name::Host(key) => {
+                hosts.push(key);
+                continue;
+            }
+            Name::Owner(_, reason) => ("dns_name", reason),
+            Name::Address(_) => ("address", "an address, not a domain name"),
+            Name::Malformed(reason) => ("malformed", reason),
+        };
+        rest.push(NotAsked { value: entry.chars().take(300).collect(), kind, reason });
+    }
+    Ok((dedupe(hosts.into_iter()), rest))
 }
 
 #[derive(Deserialize, Default)]
@@ -520,14 +554,14 @@ pub struct ReputationQuery {
     params(
         ("ips" = inline(Option<String>), Query, description = "Comma-separated IP addresses, at most 100."),
         ("hashes" = inline(Option<String>), Query, description = "Comma-separated SHA-256 hashes, at most 100."),
-        ("domains" = inline(Option<String>), Query, description = "Comma-separated domain names, at most 100."),
+        ("domains" = inline(Option<String>), Query, description = "Comma-separated domain names, at most 100. One that is no host name is not looked up and is named in `not_asked`; the others are answered."),
         ("url" = inline(Option<String>), Query, description = "One captured URL, matched exactly against the downloaded URL lists."),
         ("asns" = inline(Option<String>), Query, description = "Comma-separated AS numbers (digits only), at most 100."),
         ("tz" = inline(Option<String>), Query, description = "The browser's time zone, for the times in the texts; a zone set in the preferences wins.")
     ),
     responses(
-        (status = 200, description = "{checked_at, rows: {<indicator>: {level (malicious|suspicious|benign|unknown), flagged, sources: [{source, kind (feed|lookup), verdict, score, summary, version, looked_up_at, reference, malware, tags, pulses: [{id, name, url}], ports, cves, details, other_references?}], relevance: null or {state (active|review_due|expired|unknown), label, reasons: [{code, text}], seen_at, seen_by, next_review_at, next_review, policy, window_days, evidence: [{source, seen_at, published_at, looked_up_at, recheck_at, withdrawn_at, text}]}}}}. The verdicts are the sources' own; relevance says whether a warning still matters now and is null when no source warns or warned (APIARY#4706). An indicator no source knows is absent.", body = inline(serde_json::Value), content_type = "application/json"),
-        (status = 400, description = "A value is not an address, hash, domain or AS number, or a list or the URL is too long.", body = String),
+        (status = 200, description = "{checked_at, rows: {<indicator>: {level (malicious|suspicious|benign|unknown), flagged, sources: [{source, kind (feed|lookup), verdict, score, summary, version, looked_up_at, reference, malware, tags, pulses: [{id, name, url}], ports, cves, details, other_references?}], relevance: null or {state (active|review_due|expired|unknown), label, reasons: [{code, text}], seen_at, seen_by, next_review_at, next_review, policy, window_days, evidence: [{source, seen_at, published_at, looked_up_at, recheck_at, withdrawn_at, text}]}}}}. The verdicts are the sources' own; relevance says whether a warning still matters now and is null when no source warns or warned (APIARY#4706). An indicator no source knows is absent. not_asked: [{value, kind (dns_name|address|malformed), reason}] are the domains that were not looked up (APIARY#4735).", body = inline(serde_json::Value), content_type = "application/json"),
+        (status = 400, description = "A value is not an address, hash or AS number, or a list or the URL is too long.", body = String),
     ), security(("serviceToken" = [])))]
 pub async fn reputation(State(state): State<AppState>, verified: Option<Extension<VerifiedActor>>, Query(query): Query<ReputationQuery>) -> Result<Json<Value>, (StatusCode, String)> {
     let subject = verified.as_ref().map(|Extension(actor)| actor.subject.as_str());
@@ -547,8 +581,18 @@ pub async fn reputation(State(state): State<AppState>, verified: Option<Extensio
         vec![]
     });
     let mut rows = serde_json::Map::new();
+    let mut not_asked = Vec::new();
     for (kind, raw) in [(Kind::Ip, &query.ips), (Kind::Sha256, &query.hashes), (Kind::Domain, &query.domains), (Kind::Url, &query.url), (Kind::Asn, &query.asns)] {
-        let values = parse_list(kind, raw.as_deref().unwrap_or("")).map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+        let raw = raw.as_deref().unwrap_or("");
+        let values = if kind == Kind::Domain {
+            parse_domains(raw).map(|(hosts, rest)| {
+                not_asked = rest;
+                hosts
+            })
+        } else {
+            parse_list(kind, raw)
+        };
+        let values = values.map_err(|message| (StatusCode::BAD_REQUEST, message))?;
         if values.is_empty() {
             continue;
         }
@@ -568,7 +612,7 @@ pub async fn reputation(State(state): State<AppState>, verified: Option<Extensio
             rows.insert(value, row);
         }
     }
-    Ok(Json(json!({"checked_at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true), "rows": rows})))
+    Ok(Json(json!({"checked_at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true), "rows": rows, "not_asked": not_asked})))
 }
 
 #[cfg(test)]
@@ -675,6 +719,18 @@ mod tests {
         assert!(parse_list(Kind::Domain, "bad domain.com").is_err());
         let many = (0..=MAX_VALUES).map(|i| format!("10.0.0.{i}")).collect::<Vec<_>>().join(",");
         assert!(parse_list(Kind::Ip, &many).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_recorded_name_that_is_no_host_does_not_cost_the_others_their_answer() {
+        let docs = vec![(IOC_INDEX, "1", json!({"source": "urlhaus", "type": "domain", "value": "bad.example.org", "domain": "bad.example.org", "verdict": "malicious"}))];
+        let state = crate::caller_limits_router_tests::state(&crate::test_store::serve(docs).await);
+        let query = ReputationQuery { domains: Some("_service._tcp.example.org,Bad.example.org.,bad.example.org,bad.example.org..,192.0.2.1".into()), ..Default::default() };
+        let Json(out) = reputation(State(state), None, axum::extract::Query(query)).await.unwrap();
+        assert_eq!(out["rows"].as_object().unwrap().keys().collect::<Vec<_>>(), ["bad.example.org"]);
+        let rest: Vec<_> = out["not_asked"].as_array().unwrap().iter().map(|one| (one["value"].as_str().unwrap(), one["kind"].as_str().unwrap())).collect();
+        assert_eq!(rest, [("_service._tcp.example.org", "dns_name"), ("bad.example.org..", "malformed"), ("192.0.2.1", "address")]);
+        assert!(parse_domains(&vec!["a.example"; MAX_VALUES + 1].join(",")).is_err());
     }
 
     #[tokio::test]
