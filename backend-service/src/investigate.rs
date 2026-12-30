@@ -81,6 +81,17 @@ pub struct PortbridgeProfile {
     pub ports_touched: Vec<Kv>,
 }
 
+/// One network as the events named it: number and organization of the same
+/// events. A part they did not carry is null, not filled in from others.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct ObservedNetwork {
+    pub as_number: Option<u64>,
+    pub organization: Option<String>,
+    pub count: u64,
+    pub first: String,
+    pub last: String,
+}
+
 #[derive(Serialize)]
 pub struct IpProfile {
     pub ip: String,
@@ -98,6 +109,11 @@ pub struct IpProfile {
     /// #3517: the AS number (`source.as.asn`, a numeric field), absent when
     /// the address has none.
     pub as_number: Option<u64>,
+    /// APIARY#4727: every pair of number and organization the events carried,
+    /// the most frequent first. The three fields above are one of these rows.
+    pub networks: Vec<ObservedNetwork>,
+    /// False when there were more pairs than one read takes, or shards failed.
+    pub networks_complete: bool,
     pub sensors: Vec<Kv>,
     pub ports: Vec<Kv>,
     pub protos: Vec<Kv>,
@@ -241,19 +257,54 @@ fn kv(result: &serde_json::Value, agg: &str) -> Vec<Kv> {
         .collect()
 }
 
-/// #3517: the AS number of the most frequent `source.as.asn` bucket, if any.
-/// The field is numeric in the index, so the bucket key is a JSON number;
-/// a string key is tolerated in case a mapping ever serves it as keyword.
-fn as_number_from(result: &serde_json::Value) -> Option<u64> {
-    let key = &result["aggregations"]["as_number"]["buckets"][0]["key"];
-    key.as_u64().or_else(|| key.as_str().and_then(|text| text.trim_start_matches("AS").parse().ok()))
+/// How many pairs of one address are read. An address has one or two.
+const NETWORKS: usize = 100;
+
+/// Number and organization grouped on the same event (APIARY#4727). Two
+/// separate top-one lists each had their own winner, and together these could
+/// be a pair no event ever had.
+fn networks_aggregation() -> Value {
+    json!({
+        "composite": {"size": NETWORKS, "sources": [
+            {"number": {"terms": {"field": "source.as.asn", "missing_bucket": true}}},
+            {"organization": {"terms": {"field": "source.as.organization_name", "missing_bucket": true}}}
+        ]},
+        "aggs": {"first": {"min": {"field": "@timestamp"}}, "last": {"max": {"field": "@timestamp"}}}
+    })
+}
+
+/// The observed pairs, the most frequent first, equal counts by the latest and
+/// then by number and name, so that the order never depends on the store's; and
+/// whether these are all. Events that name neither are no row.
+fn observed_networks(result: &Value) -> (Vec<ObservedNetwork>, bool) {
+    let buckets = result["aggregations"]["networks"]["buckets"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let mut rows: Vec<ObservedNetwork> = buckets
+        .iter()
+        .map(|bucket| {
+            let number = &bucket["key"]["number"];
+            let time = |name: &str| bucket[name]["value_as_string"].as_str().unwrap_or_default().to_string();
+            ObservedNetwork {
+                as_number: number.as_u64().or_else(|| number.as_str().and_then(|text| text.trim_start_matches("AS").parse().ok())),
+                organization: bucket["key"]["organization"].as_str().filter(|name| !name.is_empty()).map(String::from),
+                count: bucket["doc_count"].as_u64().unwrap_or(0),
+                first: time("first"),
+                last: time("last"),
+            }
+        })
+        .filter(|row| row.as_number.is_some() || row.organization.is_some())
+        .collect();
+    rows.sort_by(|a, b| {
+        (b.count, &b.last).cmp(&(a.count, &a.last)).then_with(|| (a.as_number, &a.organization).cmp(&(b.as_number, &b.organization)))
+    });
+    (rows, buckets.len() < NETWORKS && crate::es::shards_failed(result) == 0)
 }
 
 /// #3517: (organization name, AS number) for the profile's `as_organization`
-/// / deprecated `asn` and `as_number` fields.
-fn as_profile(result: &serde_json::Value) -> (String, Option<u64>) {
-    let organization = kv(result, "asn").first().map(|row| row.key.clone()).unwrap_or_default();
-    (organization, as_number_from(result))
+/// / deprecated `asn` and `as_number` fields: one observed row, a whole pair
+/// before one with a part missing.
+fn as_profile(networks: &[ObservedNetwork]) -> (String, Option<u64>) {
+    let whole = networks.iter().find(|row| row.as_number.is_some() && row.organization.is_some());
+    whole.or(networks.first()).map(|row| (row.organization.clone().unwrap_or_default(), row.as_number)).unwrap_or_default()
 }
 
 /// #3518: the real number of distinct sensors behind a correlation. `cardinality`
@@ -272,7 +323,7 @@ fn sensors_total(cardinality: u64, portbridge_total: u64, listed: usize) -> u64 
         ("ip" = inline(String), Path, description = "Source address to profile. A non-address is a 400."),
     ),
     responses(
-        (status = 200, description = "Success. `asn` is deprecated: it holds the AS organization name, not a number; use `as_organization` (same value) and `as_number` (the AS number, null when unknown). `correlation.sensors` is the top 10 only; `correlation.sensors_total` is the real distinct-sensor count. `partial` is present (true) only when Elasticsearch failed shards of the profile's searches, so the counts and lists are undercounted.", body = inline(serde_json::Value), content_type = "application/json"),
+        (status = 200, description = "Success. `asn` is deprecated: it holds the AS organization name, not a number; use `as_organization` (same value) and `as_number` (the AS number, null when unknown). Both come from one row of `networks`: every pair of number and organization that events of this address carried together ({as_number, organization, count, first, last}, a missing part is null), the most frequent first; `networks_complete` is false when there may be more. `correlation.sensors` is the top 10 only; `correlation.sensors_total` is the real distinct-sensor count. `partial` is present (true) only when Elasticsearch failed shards of the profile's searches, so the counts and lists are undercounted.", body = inline(serde_json::Value), content_type = "application/json"),
         (status = 400, description = "Rejected: the request was understood but its input is not acceptable.", body = String, content_type = "text/plain"),
         (status = 404, description = "No such record, store, or route for the values given.", body = String, content_type = "text/plain"),
         (status = 502, description = "Elasticsearch (or a sibling it proxies) refused or failed the query.", body = String, content_type = "text/plain"),
@@ -301,8 +352,7 @@ pub async fn ip(
             "first": {"min": {"field": "@timestamp"}},
             "last": {"max": {"field": "@timestamp"}},
             "country": {"terms": {"field": "source.geo.country_iso_code", "size": 1}},
-            "asn": {"terms": {"field": "source.as.organization_name", "size": 1}},
-            "as_number": {"terms": {"field": "source.as.asn", "size": 1}},
+            "networks": networks_aggregation(),
             "sensors": {"terms": {"field": "event.sensor", "size": 30}},
             "ports": {"terms": {"field": "destination.port", "size": 20}},
             "protos": {"terms": {"field": "network.protocol", "size": 20}},
@@ -375,7 +425,8 @@ pub async fn ip(
         .unwrap_or_default();
 
     let is_confirmed = confirmed_malicious(&state, &ip).await;
-    let (as_organization, as_number) = as_profile(&aggs);
+    let (networks, networks_complete) = observed_networks(&aggs);
+    let (as_organization, as_number) = as_profile(&networks);
     Ok(Json(IpProfile {
         confirmed_malicious: is_confirmed,
         partial,
@@ -387,6 +438,8 @@ pub async fn ip(
         asn: as_organization.clone(),
         as_organization,
         as_number,
+        networks,
+        networks_complete,
         sensors: kv(&aggs, "sensors"),
         ports: kv(&aggs, "ports"),
         protos: kv(&aggs, "protos"),
@@ -791,34 +844,56 @@ mod tests {
         assert!(cluster_membership_filter("bogus-kind", "x").is_none());
     }
 
+    fn network(number: Value, organization: Value, count: u64, last: &str) -> Value {
+        json!({"key": {"number": number, "organization": organization}, "doc_count": count, "first": {"value_as_string": "2026-12-01T00:00:00.000Z"}, "last": {"value_as_string": last}})
+    }
+    fn networks(buckets: &[Value]) -> (Vec<ObservedNetwork>, bool) {
+        observed_networks(&json!({"_shards": {"failed": 0}, "aggregations": {"networks": {"buckets": buckets}}}))
+    }
+
+    /// APIARY#4727: the two winners were counted apart, which made "One, 64501".
     #[test]
-    fn as_number_reads_the_numeric_source_as_asn_bucket() {
-        let aggs = json!({"aggregations": {"as_number": {"buckets": [{"key": 15169, "doc_count": 4}]}}});
-        assert_eq!(as_number_from(&aggs), Some(15169));
-        let keyword = json!({"aggregations": {"as_number": {"buckets": [{"key": "AS64512", "doc_count": 1}]}}});
-        assert_eq!(as_number_from(&keyword), Some(64512));
-        let none = json!({"aggregations": {"as_number": {"buckets": []}}});
-        assert_eq!(as_number_from(&none), None);
-        assert_eq!(as_number_from(&json!({})), None);
+    fn the_network_of_a_profile_is_a_pair_that_was_observed() {
+        let day = "2026-12-05T00:00:00.000Z";
+        let mut buckets = vec![
+            network(json!(64500), json!("One"), 4, day),
+            network(json!(64501), json!("Two"), 3, day),
+            network(json!(64501), json!("Three"), 3, day),
+        ];
+        let (rows, complete) = networks(&buckets);
+        assert!(complete);
+        assert_eq!(as_profile(&rows), ("One".to_string(), Some(64500)));
+        let names = |rows: &[ObservedNetwork]| rows.iter().map(|row| row.organization.clone().unwrap_or_default()).collect::<Vec<_>>();
+        assert_eq!(names(&rows), ["One", "Three", "Two"]);
+        buckets.reverse();
+        assert_eq!(networks(&buckets).0, rows, "the store's order does not matter");
+        // Of two as frequent ones, the later.
+        buckets.push(network(json!(64502), json!("Later"), 4, "2026-12-09T00:00:00.000Z"));
+        assert_eq!(as_profile(&networks(&buckets).0), ("Later".to_string(), Some(64502)));
     }
 
     #[test]
-    fn as_profile_pairs_the_organization_with_the_number() {
-        let aggs = json!({"aggregations": {
-            "asn": {"buckets": [{"key": "Example Hosting", "doc_count": 2}]},
-            "as_number": {"buckets": [{"key": 64512, "doc_count": 2}]}
-        }});
-        assert_eq!(as_profile(&aggs), ("Example Hosting".to_string(), Some(64512)));
-        assert_eq!(as_profile(&json!({})), (String::new(), None));
+    fn a_missing_part_stays_missing_and_does_not_hide_a_whole_pair() {
+        let day = "2026-12-05T00:00:00.000Z";
+        let (rows, _) = networks(&[
+            network(json!(null), json!(null), 90, day),
+            network(json!(64501), json!(null), 50, day),
+            network(json!(64500), json!("One"), 4, day),
+        ]);
+        assert_eq!(rows.len(), 2, "events that name no network are no network");
+        assert_eq!((rows[0].as_number, rows[0].organization.as_deref()), (Some(64501), None));
+        assert_eq!(as_profile(&rows), ("One".to_string(), Some(64500)));
+        assert_eq!(as_profile(&rows[..1]), (String::new(), Some(64501)));
+        assert_eq!(as_profile(&networks(&[network(json!("AS64512"), json!(""), 1, day)]).0), (String::new(), Some(64512)));
+        assert_eq!(as_profile(&observed_networks(&json!({})).0), (String::new(), None));
     }
 
     #[test]
-    fn ip_profile_aggregates_the_as_number_from_source_as_asn() {
-        // The profile's aggregation body is built inline in `ip`; guard the
-        // field names the parsers above depend on.
-        let src = include_str!("investigate.rs");
-        assert!(src.contains(r#""as_number": {"terms": {"field": "source.as.asn", "size": 1}}"#));
-        assert!(src.contains(r#""asn": {"terms": {"field": "source.as.organization_name", "size": 1}}"#));
+    fn more_pairs_than_read_or_a_failed_shard_is_not_complete() {
+        let many: Vec<Value> = (0..NETWORKS).map(|n| network(json!(n), json!("x"), 1, "")).collect();
+        assert!(!networks(&many).1);
+        assert!(networks(&many[1..]).1);
+        assert!(!observed_networks(&json!({"_shards": {"failed": 1}, "aggregations": {"networks": {"buckets": []}}})).1);
     }
 
     #[test]
