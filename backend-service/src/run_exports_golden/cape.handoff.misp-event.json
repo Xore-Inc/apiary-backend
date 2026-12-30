@@ -69,7 +69,7 @@
       },
       {
         "category": "Network activity",
-        "comment": "resolved",
+        "comment": "asked",
         "disable_correlation": false,
         "distribution": "5",
         "timestamp": "1797124136",
@@ -80,7 +80,7 @@
       },
       {
         "category": "Network activity",
-        "comment": "resolved",
+        "comment": "asked",
         "disable_correlation": false,
         "distribution": "5",
         "timestamp": "1797124136",

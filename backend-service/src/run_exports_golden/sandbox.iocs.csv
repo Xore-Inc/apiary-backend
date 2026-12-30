@@ -5,9 +5,9 @@ md5,0123456789abcdef0123456789abcdef,sample
 ipv4,192.0.2.55,static
 ipv4,198.51.100.20,contacted
 ipv4,203.0.113.10,contacted
-domain,c2.example.net,resolved
+domain,c2.example.net,asked
 domain,fallback.example.com,static
-domain,update.example.org,resolved
+domain,update.example.org,asked
 url,http://c2.example.net/stage2.bin,requested
 url,https://fallback.example.com/p?id='1',static
 file-path,"'=cmd.txt",written

@@ -8,7 +8,7 @@
 //!   capture need 2).
 //! - `connections`: the guest's connections (`network_summary.connections`)
 //!   with candidate images observed at the same endpoint, when available.
-//! - `dns`: the names the guest resolved (`network_summary.dns_queries`).
+//! - `dns`: the names the guest asked for (`network_summary.dns_queries`).
 //!   A name that is a canarytoken's hostname says whether and when that
 //!   token fired (APIARY#4522), from the token store and the fire indices.
 //! - `threats`: the IDS alerts: time from payload start, severity, class,
@@ -119,7 +119,7 @@ fn token_label(name: &str) -> Option<String> {
     (shaped && !rest.is_empty()).then_some(label)
 }
 
-/// The resolved names that are canarytoken hostnames, each with whether and
+/// The names asked for that are canarytoken hostnames, each with whether and
 /// when its token fired (benchmark fires in `canary-selftest-v1-*`, real ones
 /// in `honeypot-v2-*`). A store that cannot be read leaves the column out
 /// rather than failing the tab.
@@ -443,7 +443,10 @@ fn dns(sandbox: &Value, canaries: &HashMap<String, CanaryNote>) -> Sheet {
         })
         .collect();
     let mut columns = vec![Column::code("name", "Name")];
-    let mut description = "The names the guest resolved. Answers and times are not captured per query yet (dash#612 capture need 1).".to_string();
+    let mut description = "The names the guest asked for. Whether each one got an answer, and when, is not captured yet (dash#612 capture need 1).".to_string();
+    if crate::dns_evidence::resolver(sandbox) == crate::dns_evidence::Resolver::Simulated {
+        description.push_str(" In this run's network only the simulated internet answers.");
+    }
     if !canaries.is_empty() {
         columns.push(Column::text("canarytoken", "Canarytoken"));
         description.push_str(" A canarytoken's hostname says whether and when its token fired, at any time (APIARY#4522).");
@@ -454,7 +457,7 @@ fn dns(sandbox: &Value, canaries: &HashMap<String, CanaryNote>) -> Sheet {
         lines,
         source: "network_summary",
         description,
-        empty: "The guest resolved no name.",
+        empty: "The guest asked for no name.",
     }
 }
 

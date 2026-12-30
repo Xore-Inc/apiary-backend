@@ -153,13 +153,13 @@
     {
       "created": "2026-12-13T01:04:30.000Z",
       "created_by_ref": "identity--a2f4de2d-41ab-56d1-9db1-66eb9849f630",
-      "description": "domain of invoice-update.exe by the APIARY sandbox: a name the run resolved.",
+      "description": "domain of invoice-update.exe by the APIARY sandbox: a name the run asked for; no answer is recorded.",
       "id": "indicator--b7f79f3f-f451-5d03-a675-2128fed8c3f8",
       "indicator_types": [
         "malicious-activity"
       ],
       "modified": "2026-12-13T01:04:30.000Z",
-      "name": "domain c2.example.net (resolved)",
+      "name": "domain c2.example.net (asked)",
       "pattern": "[domain-name:value = 'c2.example.net']",
       "pattern_type": "stix",
       "spec_version": "2.1",
@@ -185,13 +185,13 @@
     {
       "created": "2026-12-13T01:04:30.000Z",
       "created_by_ref": "identity--a2f4de2d-41ab-56d1-9db1-66eb9849f630",
-      "description": "domain of invoice-update.exe by the APIARY sandbox: a name the run resolved.",
+      "description": "domain of invoice-update.exe by the APIARY sandbox: a name the run asked for; no answer is recorded.",
       "id": "indicator--5cf9139d-6f61-585c-971c-f86aba79f121",
       "indicator_types": [
         "malicious-activity"
       ],
       "modified": "2026-12-13T01:04:30.000Z",
-      "name": "domain update.example.org (resolved)",
+      "name": "domain update.example.org (asked)",
       "pattern": "[domain-name:value = 'update.example.org']",
       "pattern_type": "stix",
       "spec_version": "2.1",

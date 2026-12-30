@@ -33,7 +33,7 @@
       "value": "203.0.113.10"
     },
     {
-      "context": "resolved",
+      "context": "asked",
       "type": "domain",
       "value": "c2.example.net"
     },
@@ -43,7 +43,7 @@
       "value": "fallback.example.com"
     },
     {
-      "context": "resolved",
+      "context": "asked",
       "type": "domain",
       "value": "update.example.org"
     },

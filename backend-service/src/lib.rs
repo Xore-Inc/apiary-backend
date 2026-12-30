@@ -77,6 +77,7 @@ pub mod obs;
 pub mod event_page;
 pub mod es_importer;
 pub mod exploits;
+mod dns_evidence;
 pub mod domain_intel;
 pub mod feeds;
 pub mod detections;

@@ -33,12 +33,12 @@
       "value": "203.0.113.99"
     },
     {
-      "context": "resolved",
+      "context": "asked",
       "type": "domain",
       "value": "beacon.example.net"
     },
     {
-      "context": "resolved",
+      "context": "asked",
       "type": "domain",
       "value": "www.msftconnecttest.com"
     },
