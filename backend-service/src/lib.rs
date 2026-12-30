@@ -45,6 +45,7 @@ pub mod deciding;
 pub mod artifacts;
 pub mod attacker_identity;
 pub mod backend_tls;
+pub mod cape_configs;
 pub mod caller_limits;
 pub mod audit;
 pub mod canary_lifecycle;
@@ -1271,6 +1272,7 @@ fn routes_of_the_views(routes: ContractRouter) -> ContractRouter {
         .routes(utoipa_axum::routes!(detail::revdeck_run))
         .routes(utoipa_axum::routes!(detail::cape_run))
         .routes(utoipa_axum::routes!(detail::cape_raw))
+        .routes(utoipa_axum::routes!(cape_configs::cape_configs))
         // #4146: the run report's local-LLM summary and Sigma rules (GPU queue jobs).
         .routes(utoipa_axum::routes!(run_report_llm::get))
         .routes(utoipa_axum::routes!(run_report_llm::request))

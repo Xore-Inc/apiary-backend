@@ -3884,6 +3884,96 @@
         ]
       }
     },
+    "/api/v1/cape/{sha}/configs": {
+      "get": {
+        "operationId": "get_api_v1_cape__sha__configs",
+        "parameters": [
+          {
+            "description": "Payload/analysis subject id, lower-case hex.",
+            "in": "path",
+            "name": "sha",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-fA-F]{8,64}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Page number, from 1; 20 records a page.",
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "`{total, distinct, cape_version, page, pages, records: [{number, family, same_as, artifacts, artifacts_total, fields: [{field, type, value, truncated, shared_in_summary}], fields_total}]}` in CAPE's order. `same_as` is the number of the first record with exactly the same family, fields, types and list order, compared before any cut, or null. `shared_in_summary`: the summary's flat `configs` map has one place for this and another record's value. `artifacts` are the SHA-256 of the files CAPE names for the extraction."
+          },
+          "400": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Rejected: the query string is not acceptable."
+          },
+          "401": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          },
+          "404": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No CAPE result for this sample."
+          },
+          "502": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Elasticsearch refused or failed the query."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "The configurations CAPE extracted from a sample, one record per extraction (APIARY#4733).",
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
     "/api/v1/cape/{sha}/raw": {
       "get": {
         "operationId": "get_api_v1_cape__sha__raw",
