@@ -87,6 +87,7 @@ jobs:
       - run: pip install --quiet --require-hashes -r .github/requirements-ci.txt
       - run: python -m pytest -q
       - run: python scripts/validate-run-exports.py backend-service/src/run_exports_golden
+      - run: python scripts/compare-run-exports.py backend-service/src/run_exports_golden
       - run: python corpus/agent-intrusion/validate_corpus.py
 
   images:

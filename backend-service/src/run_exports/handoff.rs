@@ -196,6 +196,8 @@ fn cut(full: Facts, hidden: &Hidden, own: &Own, revision: u32) -> (Facts, Vec<Va
         platform: if platform_listed { platform } else { String::new() },
         techniques,
         iocs,
+        // `categories` says what this profile leaves out.
+        tally: None,
         profile: format!("{PROFILE} rev {revision}"),
         // Not listed: never carried over.
         file_type: String::new(),

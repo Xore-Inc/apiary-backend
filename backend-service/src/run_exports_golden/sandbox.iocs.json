@@ -1,4 +1,33 @@
 {
+  "accounting": {
+    "kept": 13,
+    "mapping": 1,
+    "merged": 1,
+    "misp": {
+      "context": 5,
+      "detection": 8,
+      "omitted": []
+    },
+    "rejected": [
+      {
+        "count": 1,
+        "reason": "not-a-public-address",
+        "type": "ipv4"
+      }
+    ],
+    "stix": {
+      "context": 3,
+      "detection": 8,
+      "omitted": [
+        {
+          "count": 2,
+          "reason": "not-mapped-to-stix",
+          "type": "file-path"
+        }
+      ]
+    },
+    "submitted": 15
+  },
   "generator": "apiary-backend run-exports 1",
   "id": "79e5525f-ae0d-5a82-9bed-4879cdaf3ff2",
   "iocs": [

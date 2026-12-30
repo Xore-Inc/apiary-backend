@@ -138,7 +138,7 @@ fn a_list_of_our_names_with_a_mistake_in_it_counts_as_not_set() {
 fn our_address_inside_a_name_or_another_address_is_ours() {
     let _own = crate::dashboard::override_self_ips("203.0.113.10, 198.51.100.0/24, 2001:db8:5::/48");
     let own = Own { domains: vec!["example.org".into()], addresses_listed: true };
-    let left = |kind: IocKind, value: &str| indicator(&Ioc { kind, value: value.into(), context: "resolved" }, &own).1.map(|(_, reason)| reason);
+    let left = |kind: IocKind, value: &str| indicator(&Ioc { kind, value: value.into(), context: "resolved", also: Vec::new() }, &own).1.map(|(_, reason)| reason);
     for name in [
         "203-0-113-10.dyn.example.net", "10.113.0.203.dyn.example.net", "host203.0.113.10.example.net", "ip-198-51-100-7.example.net",
         "cb00710a.example.net", "2001-db8-5--7.example.net",
@@ -159,7 +159,7 @@ fn our_address_inside_a_name_or_another_address_is_ours() {
     }
     assert_eq!(left(IocKind::Ipv6, "2002:c000:237::1"), None);
     let unlisted = Own { domains: vec!["example.org".into()], addresses_listed: false };
-    let ioc = Ioc { kind: IocKind::Domain, value: "192-0-2-55.dyn.example.net".into(), context: "resolved" };
+    let ioc = Ioc { kind: IocKind::Domain, value: "192-0-2-55.dyn.example.net".into(), context: "resolved", also: Vec::new() };
     assert_eq!(indicator(&ioc, &unlisted).1.map(|(_, reason)| reason), Some("own-addresses-not-configured"));
 }
 

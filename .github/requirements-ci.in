@@ -4,3 +4,5 @@ ruff
 # Validates the golden run exports.
 stix2-validator==3.3.2
 pymisp==3.0.0
+# Converts them for compare-run-exports.py; a new version can change meaning.json.
+misp-stix==2026.12.10

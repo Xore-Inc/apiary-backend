@@ -1,0 +1,285 @@
+{
+  "id": "bundle--bb346535-8c0b-5c1e-86a5-e030985cf2ab",
+  "objects": [
+    {
+      "created": "2017-01-20T00:00:00.000Z",
+      "definition": {
+        "tlp": "amber"
+      },
+      "definition_type": "tlp",
+      "id": "marking-definition--f88d31f6-486f-44da-b317-01333bde0b82",
+      "name": "TLP:AMBER",
+      "spec_version": "2.1",
+      "type": "marking-definition"
+    },
+    {
+      "created": "2026-12-13T00:00:00.000Z",
+      "id": "identity--a2f4de2d-41ab-56d1-9db1-66eb9849f630",
+      "identity_class": "system",
+      "modified": "2026-12-13T00:00:00.000Z",
+      "name": "APIARY",
+      "object_marking_refs": [
+        "marking-definition--f88d31f6-486f-44da-b317-01333bde0b82"
+      ],
+      "spec_version": "2.1",
+      "type": "identity"
+    },
+    {
+      "analysis_ended": "2026-12-13T01:08:56.000Z",
+      "analysis_started": "2026-12-13T01:07:43.000Z",
+      "created": "2026-12-13T01:08:56.000Z",
+      "created_by_ref": "identity--a2f4de2d-41ab-56d1-9db1-66eb9849f630",
+      "id": "malware-analysis--da45bdf3-0400-5788-833e-063bacf5e8c4",
+      "modified": "2026-12-13T01:08:56.000Z",
+      "object_marking_refs": [
+        "marking-definition--f88d31f6-486f-44da-b317-01333bde0b82"
+      ],
+      "product": "cape",
+      "result": "malicious",
+      "spec_version": "2.1",
+      "type": "malware-analysis"
+    },
+    {
+      "created": "2026-12-13T01:08:56.000Z",
+      "created_by_ref": "identity--a2f4de2d-41ab-56d1-9db1-66eb9849f630",
+      "external_references": [
+        {
+          "external_id": "T1071",
+          "source_name": "mitre-attack",
+          "url": "https://attack.mitre.org/techniques/T1071/"
+        }
+      ],
+      "id": "attack-pattern--c4cd43d1-1ab0-5886-bb31-4316c6bd46dd",
+      "modified": "2026-12-13T01:08:56.000Z",
+      "name": "T1071",
+      "object_marking_refs": [
+        "marking-definition--f88d31f6-486f-44da-b317-01333bde0b82"
+      ],
+      "spec_version": "2.1",
+      "type": "attack-pattern"
+    },
+    {
+      "created": "2026-12-13T01:08:56.000Z",
+      "created_by_ref": "identity--a2f4de2d-41ab-56d1-9db1-66eb9849f630",
+      "external_references": [
+        {
+          "external_id": "T1547.001",
+          "source_name": "mitre-attack",
+          "url": "https://attack.mitre.org/techniques/T1547/001/"
+        }
+      ],
+      "id": "attack-pattern--f1eb2edb-0191-5845-afa7-094a4f53db35",
+      "modified": "2026-12-13T01:08:56.000Z",
+      "name": "T1547.001",
+      "object_marking_refs": [
+        "marking-definition--f88d31f6-486f-44da-b317-01333bde0b82"
+      ],
+      "spec_version": "2.1",
+      "type": "attack-pattern"
+    },
+    {
+      "created": "2026-12-13T01:08:56.000Z",
+      "created_by_ref": "identity--a2f4de2d-41ab-56d1-9db1-66eb9849f630",
+      "description": "sha256 of exchange.exe by the CAPE sandbox: the submitted sample; also a file the run dropped.",
+      "id": "indicator--74bcdba5-3179-5512-9987-36cd3052325e",
+      "indicator_types": [
+        "malicious-activity"
+      ],
+      "modified": "2026-12-13T01:08:56.000Z",
+      "name": "sha256 ef6c0e2b8f4ad1e1c3b4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f7081922 (sample+dropped)",
+      "object_marking_refs": [
+        "marking-definition--f88d31f6-486f-44da-b317-01333bde0b82"
+      ],
+      "pattern": "[file:hashes.'SHA-256' = 'ef6c0e2b8f4ad1e1c3b4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f7081922']",
+      "pattern_type": "stix",
+      "spec_version": "2.1",
+      "type": "indicator",
+      "valid_from": "2026-12-13T01:08:56.000Z"
+    },
+    {
+      "created": "2026-12-13T01:08:56.000Z",
+      "created_by_ref": "identity--a2f4de2d-41ab-56d1-9db1-66eb9849f630",
+      "description": "sha1 of exchange.exe by the CAPE sandbox: the submitted sample.",
+      "id": "indicator--3557c002-911f-5f2f-8a5c-9b942624a182",
+      "indicator_types": [
+        "malicious-activity"
+      ],
+      "modified": "2026-12-13T01:08:56.000Z",
+      "name": "sha1 ef6c0e2b8f4ad1e1c3b4d5e6f708192a3b4c5d6e (sample)",
+      "object_marking_refs": [
+        "marking-definition--f88d31f6-486f-44da-b317-01333bde0b82"
+      ],
+      "pattern": "[file:hashes.'SHA-1' = 'ef6c0e2b8f4ad1e1c3b4d5e6f708192a3b4c5d6e']",
+      "pattern_type": "stix",
+      "spec_version": "2.1",
+      "type": "indicator",
+      "valid_from": "2026-12-13T01:08:56.000Z"
+    },
+    {
+      "created": "2026-12-13T01:08:56.000Z",
+      "created_by_ref": "identity--a2f4de2d-41ab-56d1-9db1-66eb9849f630",
+      "description": "md5 of exchange.exe by the CAPE sandbox: the submitted sample.",
+      "id": "indicator--9a53e310-5bd0-5512-ab7c-74c81eed2fdb",
+      "indicator_types": [
+        "malicious-activity"
+      ],
+      "modified": "2026-12-13T01:08:56.000Z",
+      "name": "md5 ef6c0e2b8f4ad1e1c3b4d5e6f708192a (sample)",
+      "object_marking_refs": [
+        "marking-definition--f88d31f6-486f-44da-b317-01333bde0b82"
+      ],
+      "pattern": "[file:hashes.MD5 = 'ef6c0e2b8f4ad1e1c3b4d5e6f708192a']",
+      "pattern_type": "stix",
+      "spec_version": "2.1",
+      "type": "indicator",
+      "valid_from": "2026-12-13T01:08:56.000Z"
+    },
+    {
+      "created": "2026-12-13T01:08:56.000Z",
+      "created_by_ref": "identity--a2f4de2d-41ab-56d1-9db1-66eb9849f630",
+      "description": "ipv4 of exchange.exe by the CAPE sandbox: an address the run contacted.",
+      "id": "indicator--f448d269-c3bc-5963-b99b-230e5dc4dd6b",
+      "indicator_types": [
+        "malicious-activity"
+      ],
+      "modified": "2026-12-13T01:08:56.000Z",
+      "name": "ipv4 198.51.100.29 (contacted)",
+      "object_marking_refs": [
+        "marking-definition--f88d31f6-486f-44da-b317-01333bde0b82"
+      ],
+      "pattern": "[ipv4-addr:value = '198.51.100.29']",
+      "pattern_type": "stix",
+      "spec_version": "2.1",
+      "type": "indicator",
+      "valid_from": "2026-12-13T01:08:56.000Z"
+    },
+    {
+      "created": "2026-12-13T01:08:56.000Z",
+      "created_by_ref": "identity--a2f4de2d-41ab-56d1-9db1-66eb9849f630",
+      "description": "ipv6 of exchange.exe by the CAPE sandbox: an address the run contacted.",
+      "id": "indicator--13359f33-e3d2-520f-8aea-b5f4286b1084",
+      "indicator_types": [
+        "malicious-activity"
+      ],
+      "modified": "2026-12-13T01:08:56.000Z",
+      "name": "ipv6 2001:db8:4729::7 (contacted)",
+      "object_marking_refs": [
+        "marking-definition--f88d31f6-486f-44da-b317-01333bde0b82"
+      ],
+      "pattern": "[ipv6-addr:value = '2001:db8:4729::7']",
+      "pattern_type": "stix",
+      "spec_version": "2.1",
+      "type": "indicator",
+      "valid_from": "2026-12-13T01:08:56.000Z"
+    },
+    {
+      "created": "2026-12-13T01:08:56.000Z",
+      "created_by_ref": "identity--a2f4de2d-41ab-56d1-9db1-66eb9849f630",
+      "description": "domain of exchange.exe by the CAPE sandbox: a name the run asked for; no answer is recorded.",
+      "id": "indicator--6cddbbdf-5a44-5e35-a24d-f8c3b537fa14",
+      "indicator_types": [
+        "malicious-activity"
+      ],
+      "modified": "2026-12-13T01:08:56.000Z",
+      "name": "domain exchange.example.net (asked)",
+      "object_marking_refs": [
+        "marking-definition--f88d31f6-486f-44da-b317-01333bde0b82"
+      ],
+      "pattern": "[domain-name:value = 'exchange.example.net']",
+      "pattern_type": "stix",
+      "spec_version": "2.1",
+      "type": "indicator",
+      "valid_from": "2026-12-13T01:08:56.000Z"
+    },
+    {
+      "created": "2026-12-13T01:08:56.000Z",
+      "created_by_ref": "identity--a2f4de2d-41ab-56d1-9db1-66eb9849f630",
+      "description": "url of exchange.exe by the CAPE sandbox: a URL the run requested.",
+      "id": "indicator--90904e94-0ed4-5762-8d9e-f8ca88682cf2",
+      "indicator_types": [
+        "malicious-activity"
+      ],
+      "modified": "2026-12-13T01:08:56.000Z",
+      "name": "url http://exchange.example.net/?q='a' (requested)",
+      "object_marking_refs": [
+        "marking-definition--f88d31f6-486f-44da-b317-01333bde0b82"
+      ],
+      "pattern": "[url:value = 'http://exchange.example.net/?q=\\'a\\'']",
+      "pattern_type": "stix",
+      "spec_version": "2.1",
+      "type": "indicator",
+      "valid_from": "2026-12-13T01:08:56.000Z"
+    },
+    {
+      "created": "2026-12-13T01:08:56.000Z",
+      "created_by_ref": "identity--a2f4de2d-41ab-56d1-9db1-66eb9849f630",
+      "description": "mutex of exchange.exe by the CAPE sandbox: created during the run.",
+      "id": "indicator--b9e924c2-abf6-53c8-aedb-679599cfd358",
+      "indicator_types": [
+        "malicious-activity"
+      ],
+      "modified": "2026-12-13T01:08:56.000Z",
+      "name": "mutex Local\\it's \"one\" (created)",
+      "object_marking_refs": [
+        "marking-definition--f88d31f6-486f-44da-b317-01333bde0b82"
+      ],
+      "pattern": "[mutex:name = 'Local\\\\it\\'s \"one\"']",
+      "pattern_type": "stix",
+      "spec_version": "2.1",
+      "type": "indicator",
+      "valid_from": "2026-12-13T01:08:56.000Z"
+    },
+    {
+      "created": "2026-12-13T01:08:56.000Z",
+      "created_by_ref": "identity--a2f4de2d-41ab-56d1-9db1-66eb9849f630",
+      "description": "registry-key of exchange.exe by the CAPE sandbox: a file the run wrote.",
+      "id": "indicator--8a809dd7-5271-585c-b999-ea14834f7c79",
+      "indicator_types": [
+        "malicious-activity"
+      ],
+      "modified": "2026-12-13T01:08:56.000Z",
+      "name": "registry-key HKEY_CURRENT_USER\\Software\\it's \"quoted\"\\Run (written)",
+      "object_marking_refs": [
+        "marking-definition--f88d31f6-486f-44da-b317-01333bde0b82"
+      ],
+      "pattern": "[windows-registry-key:key = 'HKEY_CURRENT_USER\\\\Software\\\\it\\'s \"quoted\"\\\\Run']",
+      "pattern_type": "stix",
+      "spec_version": "2.1",
+      "type": "indicator",
+      "valid_from": "2026-12-13T01:08:56.000Z"
+    },
+    {
+      "created": "2026-12-13T01:08:56.000Z",
+      "created_by_ref": "identity--a2f4de2d-41ab-56d1-9db1-66eb9849f630",
+      "description": "CAPE sandbox of exchange.exe. Malicious activity, Score 7.0 / 10",
+      "id": "report--1d22f1ec-e831-5c15-b9f3-663fffd922a8",
+      "modified": "2026-12-13T01:08:56.000Z",
+      "name": "CAPE sandbox run: exchange.exe",
+      "object_marking_refs": [
+        "marking-definition--f88d31f6-486f-44da-b317-01333bde0b82"
+      ],
+      "object_refs": [
+        "identity--a2f4de2d-41ab-56d1-9db1-66eb9849f630",
+        "malware-analysis--da45bdf3-0400-5788-833e-063bacf5e8c4",
+        "attack-pattern--c4cd43d1-1ab0-5886-bb31-4316c6bd46dd",
+        "attack-pattern--f1eb2edb-0191-5845-afa7-094a4f53db35",
+        "indicator--74bcdba5-3179-5512-9987-36cd3052325e",
+        "indicator--3557c002-911f-5f2f-8a5c-9b942624a182",
+        "indicator--9a53e310-5bd0-5512-ab7c-74c81eed2fdb",
+        "indicator--f448d269-c3bc-5963-b99b-230e5dc4dd6b",
+        "indicator--13359f33-e3d2-520f-8aea-b5f4286b1084",
+        "indicator--6cddbbdf-5a44-5e35-a24d-f8c3b537fa14",
+        "indicator--90904e94-0ed4-5762-8d9e-f8ca88682cf2",
+        "indicator--b9e924c2-abf6-53c8-aedb-679599cfd358",
+        "indicator--8a809dd7-5271-585c-b999-ea14834f7c79"
+      ],
+      "published": "2026-12-13T01:08:56.000Z",
+      "report_types": [
+        "threat-report"
+      ],
+      "spec_version": "2.1",
+      "type": "report"
+    }
+  ],
+  "type": "bundle"
+}

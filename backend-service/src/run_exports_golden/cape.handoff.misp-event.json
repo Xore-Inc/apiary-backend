@@ -90,6 +90,10 @@
         "value": "www.msftconnecttest.com"
       }
     ],
+    "Orgc": {
+      "name": "APIARY",
+      "uuid": "a2f4de2d-41ab-56d1-9db1-66eb9849f630"
+    },
     "Tag": [
       {
         "name": "tlp:amber"
