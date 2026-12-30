@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use tower::ServiceExt;
 
-const BFF: &str = "bff-token-for-limits";
+pub(crate) const BFF: &str = "bff-token-for-limits";
 
 pub(crate) fn state(es_url: &str) -> AppState {
     let dir = std::env::temp_dir();
