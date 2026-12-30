@@ -104,6 +104,8 @@ struct Facts {
     techniques: Vec<String>,
     signatures: Vec<Signature>,
     iocs: Vec<Ioc>,
+    /// What the record proves (`run_coverage`); empty where nothing says so.
+    coverage: Vec<crate::run_coverage::Evidence>,
     /// The reduced profile these facts were cut to (`handoff`), or "" for all
     /// of them.
     profile: String,
@@ -319,6 +321,7 @@ fn sandbox_facts(id: &str, record: &Value) -> Facts {
             .filter(|g| !g.name.is_empty())
             .collect(),
         iocs: iocs.done(),
+        coverage: crate::run_coverage::coverage(Some(s), !target_url.is_empty(), None),
         profile: String::new(),
     }
 }
@@ -403,6 +406,8 @@ fn cape_facts(id: &str, record: &Value) -> Facts {
             .filter(|g| !g.name.is_empty())
             .collect(),
         iocs: iocs.done(),
+        // CAPE's own report is not read for this yet.
+        coverage: Vec::new(),
         profile: String::new(),
     }
 }
@@ -465,6 +470,9 @@ fn summary(f: &Facts) -> Value {
         "signatures": f.signatures.iter().map(|s| json!({"name": s.name, "description": s.description, "severity": s.severity})).collect::<Vec<_>>(),
         "ioc_counts": counts,
     });
+    if !f.coverage.is_empty() {
+        out["coverage"] = f.coverage.iter().map(crate::run_coverage::Evidence::json).collect();
+    }
     if !f.profile.is_empty() {
         // Left out is not the same as none found.
         out["profile"] = json!(f.profile);
@@ -524,6 +532,12 @@ fn text_report(f: &Facts) -> String {
     line(&mut out, "MD5", &f.md5);
     line(&mut out, "Started", &f.started);
     line(&mut out, "Ended", &f.ended);
+    if !f.coverage.is_empty() {
+        out += "\nWhat the record proves\n";
+    }
+    for row in &f.coverage {
+        out += &format!("  {}\n", row.line());
+    }
     out += &format!("\nATT&CK techniques ({})\n", f.techniques.len());
     for t in &f.techniques {
         out += &format!("  {t}\n");

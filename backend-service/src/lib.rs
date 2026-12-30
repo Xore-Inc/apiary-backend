@@ -144,6 +144,7 @@ pub mod run_exports;
 pub mod run_family_hints;
 pub mod run_zip;
 pub mod run_compare;
+pub mod run_coverage;
 pub mod run_viewer;
 pub mod run_viewer_network;
 pub mod run_viewer_process_detail;
