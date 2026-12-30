@@ -58,7 +58,7 @@ pub struct PagesQuery {
         ("X-Actor-Username" = inline(String), Header, description = "Operator identity the BFF forwards."),
     ),
     responses(
-        (status = 200, description = "Success: `{count, count_text, empty, source, pages: [{id, title, url, first_seen, verdict: {label, tone}, important, facts, detections_text, screenshot: {href, alt} | null, screenshots_text, analysis_href}], pager}`. A neutral tone means assessment unavailable. Only `no-threats` has success tone.", body = inline(serde_json::Value), content_type = "application/json"),
+        (status = 200, description = "Success: `{count, count_text, empty, source, pages: [{id, title, url, first_seen, verdict: {label, tone}, important, facts, detections_text, screenshot: {href, alt} | null, screenshots_text, analysis_href, origin: {state, reason, text, relation, confidence, parent: {id, kind, title, url, listed, analysis_href} | null, via: [{url, status}], via_omitted}, led_to: {pages, frames, text} | null}], pager}`. `origin` is how the page was reached (APIARY#4713): `linked` only with proof in the capture, else `unknown` with the reason; `parent.listed` is false when the filter hides that page. A neutral tone means assessment unavailable. Only `no-threats` has success tone.", body = inline(serde_json::Value), content_type = "application/json"),
         (status = 400, description = "Rejected: the query string is not acceptable.", body = String, content_type = "text/plain"),
         (status = 401, description = "No actor identity.", body = inline(serde_json::Value), content_type = "application/json"),
         (status = 404, description = "No such run in the caller's scope, or no sandbox analyzer of that id in it.", body = inline(serde_json::Value), content_type = "application/json"),
@@ -193,6 +193,97 @@ fn registration_facts(known: Option<&Value>) -> Vec<Fact> {
     ]
 }
 
+/// Most redirects written out on the way to a page.
+const MAX_VIA: usize = 12;
+
+/// How a page was reached and what it led to, from the run's navigation graph
+/// (webpage.py, APIARY#4713). Read over all pages, before any filter: `listed`
+/// says whether the page it came from is among those the filter keeps, which is
+/// another thing than not knowing it. Nothing is concluded here.
+fn page_origin(webpages: &Value, page_id: &str, listed: &dyn Fn(&str) -> bool, analysis: &dyn Fn(&str) -> String) -> Value {
+    let unknown = |reason: &str, text: &str| json!({"state": "unknown", "reason": reason, "text": text, "relation": "", "confidence": "", "parent": null, "via": [], "via_omitted": 0});
+    if !webpages["navigation"]["entries"].is_array() {
+        return unknown("not-kept", "This run did not record how its pages lead to each other.");
+    }
+    let entries = list(&webpages["navigation"], "entries");
+    let by_id = |id: &str| entries.iter().find(|entry| text(entry, "id") == id);
+    let Some(own) = entries.iter().find(|entry| text(entry, "page") == page_id) else {
+        return unknown("not-kept", "This page is not in the run's navigation record.");
+    };
+    // Back over the redirects, to the page or frame that started them. An
+    // entry comes from an earlier one; the bound holds for a record that does not.
+    let mut via = Vec::new();
+    let mut at = own;
+    let mut parent = None;
+    for _ in 0..entries.len() {
+        let Some(source) = by_id(text(at, "from")) else { break };
+        if text(source, "kind") != "redirect" {
+            parent = Some(source);
+            break;
+        }
+        via.push(json!({"url": text(source, "url"), "status": source["status"]}));
+        at = source;
+    }
+    via.reverse();
+    let via_omitted = via.len().saturating_sub(MAX_VIA);
+    via.truncate(MAX_VIA);
+    let Some(parent) = parent else {
+        let mut answer = unknown(text(at, "reason"), text(at, "reason_text"));
+        answer["via"] = json!(via);
+        answer["via_omitted"] = json!(via_omitted);
+        return answer;
+    };
+    // The step that left the parent: how it was made, and how sure that is.
+    let relation = text(at, "relation");
+    let confidence = text(at, "confidence");
+    let id = text(parent, "page");
+    let title = list(webpages, "pages").iter().find(|page| !id.is_empty() && text(page, "id") == id).map(|page| text(page, "title")).unwrap_or("");
+    let step = match relation {
+        "new-tab" => "Opened in a new tab from",
+        "frame" => "Shown in a frame of",
+        _ => "Opened from",
+    };
+    let sure = if confidence == "likely" { " (likely: the browser named only the site)" } else { "" };
+    json!({
+        "state": "linked",
+        "reason": "",
+        "text": format!("{step} {}{sure}", if title.is_empty() { text(parent, "url") } else { title }),
+        "relation": relation,
+        "confidence": confidence,
+        "parent": {
+            "id": id,
+            "kind": text(parent, "kind"),
+            "title": title,
+            "url": text(parent, "url"),
+            "listed": !id.is_empty() && listed(id),
+            "analysis_href": if id.is_empty() { Value::Null } else { json!(analysis(id)) },
+        },
+        "via": via,
+        "via_omitted": via_omitted,
+    })
+}
+
+/// What a page led to, counted over all its visits' entries: pages and tabs it
+/// opened, redirects on the way not counted, and frames in it.
+fn page_children(webpages: &Value, page_id: &str) -> Value {
+    let entries = list(&webpages["navigation"], "entries");
+    let Some(own) = entries.iter().find(|entry| text(entry, "page") == page_id) else { return Value::Null };
+    let from = |entry: &Value| {
+        let mut at = entry;
+        for _ in 0..entries.len() {
+            let source = entries.iter().find(|other| text(other, "id") == text(at, "from"))?;
+            if text(source, "kind") != "redirect" {
+                return Some(text(source, "id").to_string());
+            }
+            at = source;
+        }
+        None
+    };
+    let of = |kind: &str| entries.iter().filter(|entry| text(entry, "kind") == kind && from(entry).as_deref() == Some(text(own, "id"))).count();
+    let (pages, frames) = (of("page"), of("frame"));
+    json!({"pages": pages, "frames": frames, "text": format!("Pages opened from here: {}. Frames: {}.", count(pages as u64), count(frames as u64))})
+}
+
 fn pages_answer(
     run_id: &str,
     analyzer: &str,
@@ -231,6 +322,8 @@ fn pages_answer(
     let t0 = payload_start(sandbox);
     let run = encode(run_id);
     let analyzer_enc = encode(analyzer);
+    let listed = |id: &str| kept.iter().any(|(_, page, _)| text(page, "id") == id);
+    let analysis = |id: &str| format!("/analysis/web/{run}/{}", encode(id));
     let shown: Vec<Value> = kept
         .iter()
         .skip((page_no - 1) * PAGE_SIZE)
@@ -273,7 +366,9 @@ fn pages_answer(
                 "detections_text": match detections { 0 => "No detections".to_string(), 1 => "1 detection".to_string(), n => format!("{} detections", count(n as u64)) },
                 "screenshot": screenshot,
                 "screenshots_text": match shots.len() { 0 => "No screenshot".to_string(), 1 => "1 screenshot".to_string(), n => format!("{} screenshots", count(n as u64)) },
-                "analysis_href": format!("/analysis/web/{run}/{}", encode(id)),
+                "analysis_href": analysis(id),
+                "origin": page_origin(webpages.unwrap_or(&Value::Null), id, &listed, &analysis),
+                "led_to": page_children(webpages.unwrap_or(&Value::Null), id),
             })
         })
         .collect();
@@ -418,6 +513,68 @@ mod tests {
 
     fn sandbox() -> Value {
         json!({"started_at": "2026-12-05T22:02:00Z", "process_tree": [{"pid": 1, "origin": "sample", "started_at": "2026-12-05T22:02:30.000Z"}]})
+    }
+
+    /// APIARY#4713: A, its redirect to B, B in a new tab of its own, and a frame in B.
+    fn linked() -> Value {
+        let entry = |id: &str, kind: &str, page: &str, from: Value, relation: &str| json!({"id": id, "kind": kind, "url": format!("https://example.test/{id}"), "page": page, "status": if kind == "redirect" { 302 } else { 200 },
+            "from": from, "relation": relation, "confidence": if from.is_null() { "" } else { "confirmed" }, "reason": if from.is_null() { "browser-started" } else { "" }, "reason_text": if from.is_null() { "the browser itself started it, not a page" } else { "" }});
+        json!({
+            "pages": [
+                {"id": "1", "url": "https://example.test/n1", "title": "Start", "verdict": "no-threats"},
+                {"id": "2", "url": "https://example.test/n3", "title": "Second", "verdict": "suspicious"},
+                {"id": "3", "url": "https://example.test/n5", "title": "", "verdict": "suspicious"}
+            ],
+            "navigation": {"omitted": 0, "entries": [
+                entry("n1", "page", "1", Value::Null, ""),
+                entry("n2", "redirect", "", json!("n1"), "new-tab"),
+                entry("n3", "page", "2", json!("n2"), "redirect"),
+                entry("n4", "frame", "", json!("n3"), "frame"),
+                entry("n5", "page", "3", json!("n4"), "link")
+            ]}
+        })
+    }
+    fn answer(webpages: &Value, important: bool) -> Vec<Value> {
+        let q = PagesQuery { q: None, important: Some(important), unresolved: None, page: None };
+        pages_answer("run_a", "windows-sandbox", &sandbox(), Some(webpages), &[], &q, "w-1")["pages"].as_array().unwrap().clone()
+    }
+
+    #[test]
+    fn a_page_names_the_page_before_its_redirects_and_what_it_led_to() {
+        let pages = answer(&linked(), false);
+        assert_eq!((&pages[0]["origin"]["state"], &pages[0]["origin"]["reason"]), (&json!("unknown"), &json!("browser-started")));
+        let second = &pages[1]["origin"];
+        assert_eq!((&second["relation"], &second["text"]), (&json!("new-tab"), &json!("Opened in a new tab from Start")));
+        assert_eq!(second["via"], json!([{"url": "https://example.test/n2", "status": 302}]));
+        assert_eq!((&second["parent"]["id"], &second["parent"]["listed"]), (&json!("1"), &json!(true)));
+        assert_eq!(second["parent"]["analysis_href"], pages[0]["analysis_href"]);
+        // The parent is a frame: it has no page of its own to open.
+        assert_eq!((&pages[2]["origin"]["parent"]["kind"], &pages[2]["origin"]["parent"]["analysis_href"]), (&json!("frame"), &Value::Null));
+        let counts = |n: usize| (pages[n]["led_to"]["pages"].as_u64().unwrap(), pages[n]["led_to"]["frames"].as_u64().unwrap());
+        assert_eq!((counts(0), counts(1), counts(2)), ((1, 0), (0, 1), (0, 0)));
+    }
+
+    #[test]
+    fn a_parent_the_filter_hides_is_still_known() {
+        let pages = answer(&linked(), true);
+        assert_eq!(pages.len(), 2);
+        assert_eq!((&pages[0]["origin"]["state"], &pages[0]["origin"]["parent"]["listed"]), (&json!("linked"), &json!(false)));
+        // One beyond the capture's limit is not known, and says so.
+        let mut cut = linked();
+        cut["navigation"]["entries"][2]["from"] = Value::Null;
+        cut["navigation"]["entries"][2]["reason"] = json!("limit");
+        assert_eq!((&answer(&cut, true)[0]["origin"]["state"], &answer(&cut, true)[0]["origin"]["reason"]), (&json!("unknown"), &json!("limit")));
+    }
+
+    #[test]
+    fn an_old_record_and_one_that_points_at_itself_are_answered() {
+        let old = answer(&webpages(), false);
+        assert_eq!((&old[0]["origin"]["reason"], &old[0]["led_to"]), (&json!("not-kept"), &Value::Null));
+        let mut round = linked();
+        round["navigation"]["entries"][1]["from"] = json!("n2");
+        let pages = answer(&round, false);
+        assert_eq!(pages[1]["origin"]["state"], "unknown");
+        assert_eq!(pages[1]["origin"]["via"].as_array().unwrap().len(), 5.min(MAX_VIA));
     }
 
     #[test]
