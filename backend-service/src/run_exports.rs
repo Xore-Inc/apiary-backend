@@ -791,7 +791,7 @@ mod tests {
         for name in ["_Service._tcp.example.org", "www.example.org.", "WWW.example.org", "192.0.2.1", "www.example.org.."] {
             iocs.add(IocKind::Domain, name, "resolved");
         }
-        assert_eq!(iocs.list.iter().map(|ioc| ioc.value.as_str()).collect::<Vec<_>>(), ["_service._tcp.example.org", "www.example.org"]);
+        assert_eq!(iocs.done().into_iter().map(|ioc| ioc.value).collect::<Vec<_>>(), ["_service._tcp.example.org", "www.example.org"]);
     }
 
     #[test]
