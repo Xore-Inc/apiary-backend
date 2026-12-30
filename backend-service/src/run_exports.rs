@@ -233,7 +233,7 @@ impl IocSet {
 
 /// An address someone else could act on: not private, loopback, link-local,
 /// multicast, broadcast or the sandbox's own 198.18.0.0/15 gateway range.
-fn public(ip: IpAddr) -> bool {
+pub(crate) fn public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let [a, b, ..] = v4.octets();
