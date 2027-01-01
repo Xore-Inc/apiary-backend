@@ -248,6 +248,7 @@ pub mod workbench_es;
 pub mod workbench_orchestrator;
 pub mod workbench_targets;
 pub mod openapi;
+pub mod context_batch;
 pub mod contract;
 
 #[derive(Clone)]
@@ -1449,6 +1450,7 @@ fn routes_of_the_records(routes: ContractRouter) -> ContractRouter {
         .routes(utoipa_axum::routes!(feeds::feeds))
         .routes(utoipa_axum::routes!(domain_intel::rdap))
         .routes(utoipa_axum::routes!(reputation::reputation))
+        .routes(utoipa_axum::routes!(context_batch::context))
         .routes(utoipa_axum::routes!(detections::detections))
         .routes(utoipa_axum::routes!(entity_details::entity_timeline))
         .routes(utoipa_axum::routes!(entity_details::entity_related))
