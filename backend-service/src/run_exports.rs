@@ -442,8 +442,7 @@ fn cape_facts(id: &str, record: &Value) -> Facts {
             .filter(|g| !g.name.is_empty())
             .collect(),
         iocs: iocs.done(),
-        // CAPE's own report is not read for this yet.
-        coverage: Vec::new(),
+        coverage: crate::run_coverage::cape(r),
         profile: String::new(),
     }
 }

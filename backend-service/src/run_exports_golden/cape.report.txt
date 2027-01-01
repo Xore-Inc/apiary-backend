@@ -12,6 +12,13 @@ MD5         ab6c0e2b8f4ad1e1c3b4d5e6f708192a
 Started     2026-12-13T01:07:43.000Z
 Ended       2026-12-13T01:08:56.000Z
 
+What the record proves
+  The submitted file was seen starting: Not known. No process was recorded.
+  The browser was seen opening a page: Does not apply. The run started a file.
+  Processes in the guest were recorded: Not known. No process was recorded. A quiet run and a monitor that did not start look the same.
+  Start and end of the run were recorded: Confirmed. Both times are in the record.
+  The run's record is complete: Confirmed. CAPE finished its report and names no error.
+
 ATT&CK techniques (2)
   T1071
   T1547.001

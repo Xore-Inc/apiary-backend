@@ -160,9 +160,139 @@ fn record(sandbox: &Value) -> Evidence {
     }
 }
 
+/// The same five questions for a CAPE run, from CAPE's own report. Its process
+/// times are the guest's clock without a zone, so none is given as a time.
+pub(crate) fn cape(report: &Value) -> Vec<Evidence> {
+    let row = |id, label, state, detail: String, source| Evidence { id, label, state, detail, source, at: String::new() };
+    let info = &report["info"];
+    if !info.is_object() {
+        let none = |id, label| row(id, label, State::Unavailable, "CAPE's report is not stored.".into(), "");
+        return vec![none("target", TARGET), none("navigation", NAVIGATION), none("telemetry", TELEMETRY), none("interval", INTERVAL), none("record", RECORD)];
+    }
+    let url_run = text(&report["target"], "category") == "url";
+    let processes = list(&report["behavior"], "processes");
+    let target = if url_run {
+        (State::NotApplicable, "The run opened a web address.".into(), "")
+    } else {
+        cape_target(text(&report["target"]["file"], "name"), processes)
+    };
+    let navigation = if url_run {
+        (State::Unavailable, "CAPE keeps no record of the pages a browser opened.", "")
+    } else {
+        (State::NotApplicable, "The run started a file.", "")
+    };
+    let telemetry = if processes.is_empty() {
+        (State::Unavailable, "No process was recorded. A quiet run and a monitor that did not start look the same.", "")
+    } else {
+        // CAPE lists the processes its monitor was loaded into, no others.
+        (State::Confirmed, "CAPE's monitor ran in the processes it lists; others are not in the record.", "behavior.processes")
+    };
+    let (started, ended) = (!text(info, "started").is_empty(), !text(info, "ended").is_empty());
+    let interval = match (started, ended) {
+        (true, true) if info["timeout"] == true => (State::Confirmed, "Both times are in the record. The run was stopped at its time limit."),
+        (true, true) => (State::Confirmed, "Both times are in the record."),
+        (true, false) => (State::Partial, "Only the start is in the record."),
+        (false, true) => (State::Partial, "Only the end is in the record."),
+        (false, false) => (State::Unavailable, "Neither time is in the record."),
+    };
+    let record = match list(&report["debug"], "errors").len() {
+        _ if !ended => (State::Partial, "CAPE's report names no end of the run.".into(), ""),
+        0 => (State::Confirmed, "CAPE finished its report and names no error.".into(), "debug.errors"),
+        errors => (State::Partial, format!("CAPE finished its report and names {errors} error{}.", if errors == 1 { "" } else { "s" }), "debug.errors"),
+    };
+    vec![
+        row("target", TARGET, target.0, target.1, target.2),
+        row("navigation", NAVIGATION, navigation.0, navigation.1.into(), navigation.2),
+        row("telemetry", TELEMETRY, telemetry.0, telemetry.1.into(), telemetry.2),
+        row("interval", INTERVAL, interval.0, interval.1.into(), if interval.0 == State::Unavailable { "" } else { "info.started, info.ended" }),
+        row("record", RECORD, record.0, record.1, record.2),
+    ]
+}
+
+/// A process of the file itself, or only a program that was told to open it.
+fn cape_target(name: &str, processes: &[Value]) -> (State, String, &'static str) {
+    const SOURCE: &str = "behavior.processes";
+    if processes.is_empty() {
+        return (State::Unavailable, "No process was recorded.".into(), "");
+    }
+    let name = name.to_lowercase();
+    if name.is_empty() {
+        return (State::Unavailable, "The record does not name the file, so no process can be told to be its own.".into(), "");
+    }
+    // CAPE adds an ending to a file that has none.
+    let own = |process: &Value| {
+        let path = text(process, "module_path").to_lowercase();
+        let program = path.rsplit(['\\', '/']).next().unwrap_or("");
+        program == name || (!name.contains('.') && program.rsplit_once('.').is_some_and(|(stem, _)| stem == name))
+    };
+    if processes.iter().any(own) {
+        return (State::Confirmed, "A process of the file was recorded.".into(), SOURCE);
+    }
+    match processes.iter().find(|process| text(&process["environ"], "CommandLine").to_lowercase().contains(&name)) {
+        Some(process) => {
+            let program = Some(text(process, "process_name")).filter(|name| !name.is_empty()).unwrap_or("a program");
+            (State::Partial, format!("{program} was started to open it. That the file itself ran was not recorded."), SOURCE)
+        }
+        None => (State::Unavailable, "Processes were recorded, and none belonged to the file.".into(), SOURCE),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cape_run(name: &str, processes: Value) -> Value {
+        json!({"info": {"started": "2026-12-22 16:29:21", "ended": "2026-12-22 16:30:40", "timeout": false}, "target": {"category": "file", "file": {"name": name}},
+            "behavior": {"processes": processes}, "debug": {"errors": []}, "malscore": 9.0})
+    }
+    fn process(name: &str, path: &str, command: &str) -> Value {
+        json!({"process_name": name, "module_path": path, "first_seen": "2026-12-22 17:29:33,702", "environ": {"CommandLine": command}})
+    }
+    fn cape_row(report: &Value, id: &str) -> (&'static str, String) {
+        let row = cape(report).into_iter().find(|row| row.id == id).unwrap();
+        assert_eq!(row.at, "", "the guest's clock has no zone");
+        (row.state.names().0, row.detail)
+    }
+
+    /// Two CAPE runs with the same score and times; only one saw its file run.
+    #[test]
+    fn cape_tells_the_file_from_the_program_that_opens_it() {
+        let own = cape_run("sample", json!([process("sample.exe", "C:\\Temp\\SAMPLE.exe", "\"C:\\Temp\\sample.exe\"")]));
+        let host = cape_run("sample.dll", json!([process("rundll32.exe", "C:\\Windows\\rundll32.exe", "rundll32.exe C:\\Temp\\sample.dll,#1")]));
+        assert_eq!(cape_row(&own, "target").0, "confirmed");
+        let (state, detail) = cape_row(&host, "target");
+        assert_eq!(state, "partial");
+        assert!(detail.starts_with("rundll32.exe was started to open it."), "{detail}");
+        let other = cape_run("sample.dll", json!([process("svchost.exe", "C:\\Windows\\svchost.exe", "svchost.exe -k")]));
+        assert_eq!(cape_row(&other, "target").0, "unavailable");
+        // A name that only ends like the file's is another file.
+        let longer = cape_run("ample.exe", json!([process("sample.exe", "C:\\Temp\\sample.exe", "")]));
+        assert_eq!(cape_row(&longer, "target").0, "unavailable");
+    }
+
+    #[test]
+    fn a_cape_run_without_processes_proves_nothing_of_the_file() {
+        let quiet = cape_run("sample.exe", json!([]));
+        for id in ["target", "telemetry"] {
+            assert_eq!(cape_row(&quiet, id).0, "unavailable", "{id}");
+        }
+        assert_eq!(cape_row(&quiet, "interval").0, "confirmed");
+        assert!(cape(&Value::Null).iter().all(|row| row.state == State::Unavailable));
+    }
+
+    #[test]
+    fn a_cape_web_run_and_one_with_errors() {
+        let mut run = cape_run("", json!([process("chrome.exe", "C:\\chrome.exe", "")]));
+        run["target"] = json!({"category": "url", "url": "http://a.example/"});
+        run["info"]["timeout"] = json!(true);
+        run["debug"]["errors"] = json!(["one"]);
+        assert_eq!(cape_row(&run, "target").0, "not_applicable");
+        assert_eq!(cape_row(&run, "navigation").0, "unavailable");
+        assert!(cape_row(&run, "interval").1.contains("time limit"));
+        assert_eq!(cape_row(&run, "record"), ("partial", "CAPE finished its report and names 1 error.".into()));
+        run["info"]["ended"] = Value::Null;
+        assert_eq!(cape_row(&run, "record").0, "partial");
+    }
 
     fn states(sandbox: &Value, url_run: bool, webpages: Option<&Value>) -> Vec<(&'static str, &'static str)> {
         coverage(Some(sandbox), url_run, webpages).iter().map(|row| (row.id, row.state.names().0)).collect()

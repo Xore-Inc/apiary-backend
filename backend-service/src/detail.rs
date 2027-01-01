@@ -335,7 +335,7 @@ pub async fn revdeck_run(
 #[utoipa::path(
     get,
     path = "/api/v1/cape/{sha}",
-    summary = "One CAPE analysis run.",
+    summary = "One CAPE analysis run. `coverage` says what its record proves apart from the verdict: `[{id, label, state, state_label, detail, source, at}]`, as in the run viewer (APIARY#4723).",
     params(
         ("sha" = inline(contract::AnalysisSha), Path, description = "Payload/analysis subject id, lower-case hex."),
     ),
@@ -367,10 +367,12 @@ pub async fn cape_run(
         .ok_or((StatusCode::NOT_FOUND, "not found".to_string()))?;
     let mut result = doc["cape"].clone();
     let summary = summarize_cape_report(&result["report"]);
+    let coverage: Vec<Value> = crate::run_coverage::cape(&result["report"]).iter().map(crate::run_coverage::Evidence::json).collect();
     if let Some(object) = result.as_object_mut() {
         object.remove("report");
     }
     result["report_summary"] = summary;
+    result["coverage"] = json!(coverage);
     Ok(Json(result))
 }
 
