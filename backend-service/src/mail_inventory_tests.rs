@@ -110,8 +110,12 @@ fn documents(eml: &str, cut: bool) -> Vec<Doc> {
     ]
 }
 
-/// The route as production serves it: the reader is who the assertion says.
 async fn read(documents: Vec<Doc>, role: &str) -> (u16, Value) {
+    ask(documents, role, &format!("/api/v1/mail/{SESSION}")).await
+}
+
+/// The route as production serves it: the reader is who the assertion says.
+async fn ask(documents: Vec<Doc>, role: &str, path: &str) -> (u16, Value) {
     let mut state = crate::caller_limits_router_tests::state(&serve(documents).await);
     let user = Signer::generate();
     state.trust = std::sync::Arc::new(Trust {
@@ -122,8 +126,7 @@ async fn read(documents: Vec<Doc>, role: &str) -> (u16, Value) {
         callers: Vec::new(),
         identity: crate::service_identity::Identity::default(),
     });
-    let path = format!("/api/v1/mail/{SESSION}");
-    let assertion = user.mint_as("alice", role, "GET", &path, chrono::Utc::now().timestamp());
+    let assertion = user.mint_as("alice", role, "GET", path, chrono::Utc::now().timestamp());
     let request = Request::builder()
         .uri(path)
         .header("x-service-token", "bff-token-for-limits")
@@ -156,4 +159,47 @@ async fn a_viewer_learns_nothing_of_the_mail() {
     let (status, body) = read(documents(&mail(), false), "viewer").await;
     assert_eq!(status, 403);
     assert!(!body.to_string().contains(&sha(b"hello")), "{body}");
+}
+
+/// A stored mail of its own, with its event.
+fn another(id: &'static str, eml: &str, cut: bool) -> Vec<Doc> {
+    let path = format!("{id}.eml");
+    let event = json!({"@timestamp": "2026-12-29T10:00:00.000Z", "event": {"sensor": "mailoney"}, "honeypot": {"event": "mail-body", "body_path": path, "truncated": cut}});
+    let stored = json!({"body_path": path, "imported_at": "2026-12-29T10:00:00Z", "eml_base64": base64::engine::general_purpose::STANDARD.encode(eml), "size_bytes": eml.len()});
+    vec![("honeypot-v2-2026.12.29", id, event), (MAIL_INDEX, id, stored)]
+}
+
+#[tokio::test]
+async fn all_stored_mail_is_counted_by_occurrence_and_content() {
+    let twice = format!("Subject: again\r\nMIME-Version: 1.0\r\n{}", mixed("B", &[attached("c.bin", "hello")]));
+    let cut = format!("Subject: cut\r\nMIME-Version: 1.0\r\n{}", mixed("B", &[attached("d.bin", "half")]));
+    let mut all = documents(&mail(), false);
+    all.extend(another("m2", &twice, false));
+    all.extend(another("m3", &cut, true));
+    all.extend(another("m4", "Subject: text only\r\n\r\nhello\r\n", false));
+    let (status, body) = ask(all.clone(), "admin", "/api/v1/mail-attachments").await;
+    assert_eq!(status, 200, "{body}");
+    let states: Vec<_> = body["states"].as_array().unwrap().iter().map(|row| (row["state"].as_str().unwrap(), row["count"].as_u64().unwrap())).collect();
+    assert_eq!(states, [("stored", 3), ("absent", 2), ("message_cut", 1), ("empty", 1)], "{body}");
+    for (field, wanted) in [("mails", 4), ("read", 4), ("with_attachments", 3), ("attachments", 7), ("distinct", 4), ("compared", 5), ("stored", 3), ("stored_percent", 60)] {
+        assert_eq!(body[field], wanted, "{field}: {body}");
+    }
+    // The count follows the store: a deleted mail takes its part with it.
+    all.retain(|(_, id, _)| *id != "m2");
+    let (_, body) = ask(all, "admin", "/api/v1/mail-attachments").await;
+    assert_eq!((body["stored"].as_u64(), body["mails"].as_u64()), (Some(2), Some(3)), "{body}");
+}
+
+#[tokio::test]
+async fn without_an_attachment_there_is_no_rate() {
+    let (status, body) = ask(another("m4", "Subject: text only\r\n\r\nhello\r\n", false), "admin", "/api/v1/mail-attachments").await;
+    assert_eq!((status, body["mails"].as_u64(), body["attachments"].as_u64()), (200, Some(1), Some(0)), "{body}");
+    assert_eq!(body["stored_percent"], Value::Null);
+    assert_eq!(body["states"], json!([]));
+}
+
+#[tokio::test]
+async fn the_count_is_for_administrators() {
+    let (status, body) = ask(documents(&mail(), false), "viewer", "/api/v1/mail-attachments").await;
+    assert_eq!(status, 403, "{body}");
 }

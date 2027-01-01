@@ -8,10 +8,13 @@
 //!
 //! Reading the mail and reading the inventory are two rights; both are an
 //! administrator's today (`mail::get`). No payload route says anything about
-//! mail.
+//! mail. The count over all stored mail (`summary`) is made the same way, when
+//! it is asked for.
 
 use std::collections::{HashMap, HashSet};
 
+use axum::{extract::State, http::StatusCode, Json};
+use base64::Engine;
 use mail_parser::{MessageParser, MessagePart, MessageRef};
 use md5::Md5;
 use serde::Serialize;
@@ -21,6 +24,13 @@ use sha2::{Digest, Sha256};
 use crate::AppState;
 
 const INVENTORY_INDEX: &str = "dashboard-payload-inventory-v1";
+const MAIL_INDEX: &str = "mailoney-mail-v1";
+/// Stored mails one count reads, the newest first: their number and their size
+/// together. The mails beyond it are counted as not read.
+const MAX_MAILS: usize = 1000;
+const MAX_MAIL_BYTES: u64 = 32 << 20;
+/// Mails fetched at a time.
+const MAIL_PAGE: usize = 50;
 /// More parts than a mail a person would send has; the rest are counted.
 const MAX_OCCURRENCES: usize = 500;
 
@@ -153,23 +163,42 @@ async fn records(state: &AppState, ids: HashSet<&str>) -> Option<HashMap<String,
     )
 }
 
+/// Every state of a row with its label, in the order a count lists them.
+const STATES: [(&str, &str); 7] = [
+    ("stored", "Held in the payload inventory"),
+    ("cut_copy", "Held, but the stored copy is cut short"),
+    ("record_only", "Recorded, but the file is no longer held"),
+    ("absent", "Not in the payload inventory"),
+    ("message_cut", "Not known: the message was cut short"),
+    ("empty", "Nothing in this part"),
+    ("unavailable", "The inventory could not be read"),
+];
+/// The states that answer whether the inventory knows a file.
+const COMPARED: [&str; 4] = ["stored", "cut_copy", "record_only", "absent"];
+
+fn labelled(state: &str) -> (&'static str, &'static str) {
+    *STATES.iter().find(|(name, _)| *name == state).expect("a listed state")
+}
+
 /// What one part's row says, and the id of its record.
 fn answer(part: &Part, records: Option<&HashMap<String, Record>>, message_cut: bool) -> (&'static str, &'static str, Option<String>) {
     if part.size_bytes == 0 {
-        return ("empty", "Nothing in this part", None);
+        let (state, label) = labelled("empty");
+        return (state, label, None);
     }
     let Some(records) = records else {
-        return ("unavailable", "The inventory could not be read", None);
+        let (state, label) = labelled("unavailable");
+        return (state, label, None);
     };
     // The inventory keys a file by its SHA-256, a few older ones by MD5.
     let found = [&part.sha256, &part.md5].into_iter().find_map(|id| records.get(id).map(|record| (id, record)));
-    let (state, label) = match found.map(|(_, record)| record) {
-        Some(Record { held: false, .. }) => ("record_only", "Recorded, but the file is no longer held"),
-        Some(Record { cut: true, .. }) => ("cut_copy", "Held, but the stored copy is cut short"),
-        Some(_) => ("stored", "Held in the payload inventory"),
-        None if message_cut => ("message_cut", "Not known: the message was cut short"),
-        None => ("absent", "Not in the payload inventory"),
-    };
+    let (state, label) = labelled(match found.map(|(_, record)| record) {
+        Some(Record { held: false, .. }) => "record_only",
+        Some(Record { cut: true, .. }) => "cut_copy",
+        Some(_) => "stored",
+        None if message_cut => "message_cut",
+        None => "absent",
+    });
     (state, label, found.map(|(id, _)| id.clone()))
 }
 
@@ -196,12 +225,125 @@ fn occurrences(found: Vec<Part>, left_out: usize, records: Option<&HashMap<Strin
     Occurrences { unresolved: rows.len() - stored, rows, left_out, distinct, stored, message_cut }
 }
 
+fn ids(found: &[Part]) -> HashSet<&str> {
+    found.iter().filter(|part| part.size_bytes > 0).flat_map(|part| [part.sha256.as_str(), part.md5.as_str()]).collect()
+}
+
 /// The attachments of one stored mail against the inventory.
 pub(crate) async fn join(state: &AppState, raw: &[u8], message_cut: bool) -> Occurrences {
     let (found, left_out) = parts(raw);
-    let ids = found.iter().filter(|part| part.size_bytes > 0).flat_map(|part| [part.sha256.as_str(), part.md5.as_str()]).collect();
-    let records = records(state, ids).await;
+    let records = records(state, ids(&found)).await;
     occurrences(found, left_out, records.as_ref(), message_cut)
+}
+
+/// The attachments of a page of mails, each mail with whether it was cut.
+struct Counted {
+    mails_with: usize,
+    left_out: usize,
+    states: HashMap<&'static str, usize>,
+    contents: HashSet<String>,
+}
+
+fn add(counted: &mut Counted, found: Occurrences) {
+    counted.mails_with += usize::from(!found.rows.is_empty());
+    counted.left_out += found.left_out;
+    for row in found.rows {
+        *counted.states.entry(row.inventory).or_default() += 1;
+        if row.size_bytes > 0 {
+            counted.contents.insert(row.sha256);
+        }
+    }
+}
+
+fn refused(error: impl std::fmt::Display) -> (StatusCode, Json<Value>) {
+    tracing::error!("mail attachments: {error:#}");
+    (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": "the stored mail could not be read"})))
+}
+
+/// The stored mails to read, newest first, and how many there are.
+async fn newest(state: &AppState) -> anyhow::Result<(Vec<String>, u64, Value, Value)> {
+    let query = json!({"size": MAX_MAILS, "track_total_hits": true, "_source": ["size_bytes", "imported_at"],
+        "sort": [{"imported_at": {"order": "desc"}}], "query": {"match_all": {}}});
+    let answer = state.es.search_index(&[MAIL_INDEX], query).await?;
+    anyhow::ensure!(answer["_shards"]["failed"].as_u64().unwrap_or(0) == 0, "a part of the mail index did not answer");
+    let hits = answer["hits"]["hits"].as_array().cloned().unwrap_or_default();
+    let mut bytes = 0;
+    let read: Vec<&Value> = hits
+        .iter()
+        .take_while(|hit| {
+            bytes += hit["_source"]["size_bytes"].as_u64().unwrap_or(0);
+            bytes <= MAX_MAIL_BYTES
+        })
+        .collect();
+    let at = |hit: Option<&&Value>| hit.map_or(Value::Null, |hit| hit["_source"]["imported_at"].clone());
+    let ids = read.iter().filter_map(|hit| hit["_id"].as_str().map(str::to_string)).collect();
+    Ok((ids, answer["hits"]["total"]["value"].as_u64().unwrap_or(0), at(read.last()), at(read.first())))
+}
+
+/// The bodies the sensor cut, by their path.
+async fn cut_bodies(state: &AppState) -> anyhow::Result<HashSet<String>> {
+    let query = json!({"size": MAX_MAILS, "_source": ["honeypot.body_path"], "sort": [{"@timestamp": {"order": "desc"}}],
+        "query": {"bool": {"filter": [{"term": {"honeypot.event": "mail-body"}}, {"term": {"honeypot.truncated": true}}]}}});
+    let answer = state.es.search(query).await?;
+    let hits = answer["hits"]["hits"].as_array().into_iter().flatten();
+    Ok(hits.filter_map(|hit| hit["_source"]["honeypot"]["body_path"].as_str().map(str::to_string)).collect())
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/mail-attachments",
+    summary = "How many attachments of all stored mail the payload inventory holds (APIARY#4716). Administrators. Counted when it is asked for, nothing is stored.",
+    responses(
+        (status = 200, description = "`{mails, read, unreadable, with_attachments, attachments, left_out, distinct, states: [{state, label, count}], compared, stored, stored_percent, from, to}`. `compared` leaves out parts that cannot answer: empty ones, those of a cut message, and all when the inventory could not be read. `stored_percent` is null when nothing was compared. `read` below `mails`: only the newest were read.", body = inline(serde_json::Value), content_type = "application/json"),
+        (status = 503, description = "The stored mail could not be read.", body = inline(serde_json::Value), content_type = "application/json"),
+    ),
+    security(("serviceToken" = [])),
+)]
+pub async fn summary(State(state): State<AppState>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let (mails, total, from, to) = newest(&state).await.map_err(refused)?;
+    let cut = if mails.is_empty() { HashSet::new() } else { cut_bodies(&state).await.map_err(refused)? };
+    let mut counted = Counted { mails_with: 0, left_out: 0, states: HashMap::new(), contents: HashSet::new() };
+    let (mut read, mut unreadable) = (0, 0);
+    for page in mails.chunks(MAIL_PAGE) {
+        let query = json!({"size": page.len(), "_source": ["body_path", "eml_base64"], "query": {"ids": {"values": page}}});
+        let answer = state.es.search_index(&[MAIL_INDEX], query).await.map_err(refused)?;
+        let mut found = Vec::new();
+        for hit in answer["hits"]["hits"].as_array().into_iter().flatten() {
+            let mail = &hit["_source"];
+            read += 1;
+            match base64::engine::general_purpose::STANDARD.decode(mail["eml_base64"].as_str().unwrap_or("")) {
+                Ok(raw) if !raw.is_empty() => found.push((parts(&raw), cut.contains(mail["body_path"].as_str().unwrap_or("")))),
+                _ => unreadable += 1,
+            }
+        }
+        let wanted = found.iter().flat_map(|((list, _), _)| ids(list)).collect();
+        let records = records(&state, wanted).await;
+        for ((list, left_out), message_cut) in found {
+            add(&mut counted, occurrences(list, left_out, records.as_ref(), message_cut));
+        }
+    }
+    let count = |state: &str| counted.states.get(state).copied().unwrap_or(0);
+    let states: Vec<Value> = STATES
+        .iter()
+        .filter(|(state, _)| count(state) > 0)
+        .map(|(state, label)| json!({"state": state, "label": label, "count": count(state)}))
+        .collect();
+    let compared: usize = COMPARED.iter().map(|state| count(state)).sum();
+    Ok(Json(json!({
+        "mails": total,
+        "read": read,
+        "unreadable": unreadable,
+        "with_attachments": counted.mails_with,
+        "attachments": counted.states.values().sum::<usize>(),
+        "left_out": counted.left_out,
+        "distinct": counted.contents.len(),
+        "states": states,
+        "compared": compared,
+        "stored": count("stored"),
+        "stored_percent": (compared > 0).then(|| (count("stored") * 100 + compared / 2) / compared),
+        "from": from,
+        "to": to,
+    })))
 }
 
 #[cfg(test)]

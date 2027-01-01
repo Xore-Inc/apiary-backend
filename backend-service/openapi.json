@@ -11285,6 +11285,53 @@
         ]
       }
     },
+    "/api/v1/mail-attachments": {
+      "get": {
+        "operationId": "get_api_v1_mail_attachments",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "`{mails, read, unreadable, with_attachments, attachments, left_out, distinct, states: [{state, label, count}], compared, stored, stored_percent, from, to}`. `compared` leaves out parts that cannot answer: empty ones, those of a cut message, and all when the inventory could not be read. `stored_percent` is null when nothing was compared. `read` below `mails`: only the newest were read."
+          },
+          "401": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "The stored mail could not be read."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "How many attachments of all stored mail the payload inventory holds (APIARY#4716). Administrators. Counted when it is asked for, nothing is stored.",
+        "tags": [
+          "other"
+        ]
+      }
+    },
     "/api/v1/mail/{session_id}": {
       "get": {
         "operationId": "get_api_v1_mail__session_id_",
