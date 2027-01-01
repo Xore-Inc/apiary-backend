@@ -844,6 +844,7 @@ const ADMIN_READ_ROUTES: &[&str] = &[
     "/api/v1/cred-reuse",
     // Raw EML, run artifacts (captures, reports) and configuration history.
     "/api/v1/mail/{session_id}",
+    "/api/v1/mail-attachments",
     "/api/v1/artifacts/{kind}/{key}",
     "/api/v1/artifacts/{kind}/{key}/{filename}",
     // The members of a captured archive (APIARY#4675).

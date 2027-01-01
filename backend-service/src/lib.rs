@@ -1189,6 +1189,7 @@ fn first_routes(routes: ContractRouter) -> ContractRouter {
         .routes(utoipa_axum::routes!(ocsf::network_activity))
         .routes(utoipa_axum::routes!(live::stream))
         .routes(utoipa_axum::routes!(mail::get))
+        .routes(utoipa_axum::routes!(mail_inventory::summary))
         .routes(utoipa_axum::routes!(ml_health::list))
         .routes(utoipa_axum::routes!(gpu_queue::list))
         // apiary-dashboard#578: the queue paged, counted and formatted here.
