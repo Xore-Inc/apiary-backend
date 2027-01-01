@@ -19,7 +19,9 @@
 //!   (which pulls azul-layout), so it does not subset. That is about 95 kB a
 //!   report before compression.
 //!   The faces cover Latin. A character they do not have, and every control
-//!   character, is written as its code point (`\u{1b}`), never dropped.
+//!   character, is written as its code point (`\u{1b}`), never dropped. Where
+//!   the text itself has those characters, its backslash is written that way
+//!   too (`\u{5c}u{1b}`), so what is printed reads back to one text only.
 //! - The mark in the page head is drawn as two shapes, not as a picture.
 //!
 //! Built on `printpdf`, which handles object numbering, xref/trailer and
@@ -374,16 +376,19 @@ fn advance(face: Face, c: char) -> f64 {
 /// The text as the face can show it. The faces cover Latin, and recorded
 /// bytes are not bound to it: a character the face has no glyph for, and
 /// every control character, is written as its code point (`\u{1b}`,
-/// `\u{436}`), so nothing leaves the page without a sign.
+/// `\u{436}`), so nothing leaves the page without a sign. Every `\u{…}` in
+/// the result stands for one character: a text that has a literal `\u{` gets
+/// its backslash written as a code point (APIARY#4738). For the same reason
+/// a result must not be passed through here again; draw it with `line`.
 fn printable(face: Face, value: &str) -> std::borrow::Cow<'_, str> {
     let font = &faces()[face as usize];
     let shown = |c: char| !c.is_control() && font.lookup_glyph_index(c as u32).is_some();
-    if value.chars().all(shown) {
+    if value.chars().all(shown) && !value.contains("\\u{") {
         return std::borrow::Cow::Borrowed(value);
     }
     let mut out = String::with_capacity(value.len() + 8);
-    for c in value.chars() {
-        if shown(c) {
+    for (at, c) in value.char_indices() {
+        if shown(c) && !value[at..].starts_with("\\u{") {
             out.push(c);
         } else {
             out.push_str(&format!("\\u{{{:x}}}", c as u32));
@@ -561,7 +566,7 @@ impl PdfReportWriter {
         self.y -= 30.0;
         // A title is never cut: it wraps over as many lines as it needs.
         for line in wrap_text(Face::Bold, 24.0, CONTENT, &data.title) {
-            self.heading(MARGIN, self.y, 24.0, t.ink, &line);
+            self.put_shown((MARGIN, self.y), 24.0, Face::Bold, t.ink, HEADING_TRACKING, &line);
             self.y -= 28.0;
         }
         self.y -= 4.0;
@@ -586,7 +591,7 @@ impl PdfReportWriter {
         for (label, value, face) in facts.iter().filter(|(_, value, _)| !value.is_empty()) {
             self.text(MARGIN, self.y, 8.0, Face::Sans, t.ink_soft, label);
             for line in wrap_text(*face, 8.8, CONTENT - 96.0, value) {
-                self.text(MARGIN + 96.0, self.y, 8.8, *face, t.ink, &line);
+                self.line(MARGIN + 96.0, self.y, 8.8, *face, t.ink, &line);
                 self.y -= 12.5;
             }
         }
@@ -614,7 +619,7 @@ impl PdfReportWriter {
         self.ensure(lines.len().min(3) as f64 * 13.0 + 6.0);
         for line in &lines {
             self.ensure(13.0);
-            self.text(MARGIN, self.y, 9.0, Face::Sans, t.ink, line);
+            self.line(MARGIN, self.y, 9.0, Face::Sans, t.ink, line);
             self.y -= 13.0;
         }
         self.y -= 6.0;
@@ -673,7 +678,7 @@ impl PdfReportWriter {
                 // The level keeps its line: the value has one line less.
                 let rows = if cell.level.is_some() { 2 } else { 3 };
                 for (row, line) in wrap_text(Face::Bold, 8.2, room, value).iter().take(rows).enumerate() {
-                    self.text(x, top - 21.0 - row as f64 * 10.0, 8.2, Face::Bold, t.ink, line);
+                    self.line(x, top - 21.0 - row as f64 * 10.0, 8.2, Face::Bold, t.ink, line);
                 }
                 if let Some(level) = cell.level.as_deref() {
                     self.label(x, top - 42.0, level);
@@ -701,7 +706,7 @@ impl PdfReportWriter {
             self.rect(MARGIN + 1.0, self.y + 2.0, 2.4, 2.4, t.ink_soft);
             for line in &lines {
                 self.ensure(12.0);
-                self.text(MARGIN + 12.0, self.y, 8.8, Face::Sans, t.ink, line);
+                self.line(MARGIN + 12.0, self.y, 8.8, Face::Sans, t.ink, line);
                 self.y -= 12.0;
             }
             self.y -= 2.0;
@@ -746,7 +751,7 @@ impl PdfReportWriter {
                 self.tape_part(x, width, TAPE_PAD_Y, TapePart::Top);
             }
             self.tape_part(x, width, TAPE_LINE, TapePart::Row);
-            self.text(x + TAPE_PAD_X, self.y + 3.0, TAPE_SIZE, Face::Mono, t.tape_ink, row);
+            self.line(x + TAPE_PAD_X, self.y + 3.0, TAPE_SIZE, Face::Mono, t.tape_ink, row);
         }
         self.tape_part(x, width, TAPE_PAD_Y, TapePart::Bottom);
     }
@@ -790,7 +795,7 @@ impl PdfReportWriter {
             self.table_row_room(height, &columns);
             let top = self.y;
             for (index, line) in lines.iter().enumerate() {
-                self.text(MARGIN, top - 13.0 - index as f64 * 11.0, size, face, t.ink, line);
+                self.line(MARGIN, top - 13.0 - index as f64 * 11.0, size, face, t.ink, line);
             }
             let bar_width = (115.0 * row.count as f64 / max_count as f64).clamp(0.0, 115.0);
             self.rect(PDF_PAGE_WIDTH - MARGIN - 170.0, top - 12.6, bar_width, 3.0, t.ink);
@@ -849,7 +854,7 @@ impl PdfReportWriter {
             let (state, ink) = if alert.acknowledged { ("ACKNOWLEDGED", t.ink_soft) } else { ("OPEN", t.ink) };
             self.text(MARGIN, top - 13.0, 7.4, Face::Bold, ink, state);
             for (index, line) in lines.iter().enumerate() {
-                self.text(message_x, top - 13.0 - index as f64 * 11.0, 8.4, Face::Sans, t.ink, line);
+                self.line(message_x, top - 13.0 - index as f64 * 11.0, 8.4, Face::Sans, t.ink, line);
             }
             for (x, events) in [period_x, total_x].into_iter().zip(alert.events_texts()) {
                 self.text_right(x, top - 13.0, 8.2, Face::Mono, t.ink, &events);
@@ -921,7 +926,7 @@ impl PdfReportWriter {
                 x += text_width(Face::Sans, 7.6, 0.0, lead);
             }
             self.text(x, self.y, size, face, ink, value);
-            x += text_width(face, size, 0.0, value) + 12.0;
+            x += text_width(face, size, 0.0, &printable(face, value)) + 12.0;
         }
         self.y -= 6.0;
     }
@@ -995,7 +1000,7 @@ impl PdfReportWriter {
                     self.label(value_x, top - 13.0, value);
                 } else {
                     for (index, line) in lines.iter().enumerate() {
-                        self.text(value_x, top - 13.0 - index as f64 * 11.0, 8.6, Face::Sans, t.ink, line);
+                        self.line(value_x, top - 13.0 - index as f64 * 11.0, 8.6, Face::Sans, t.ink, line);
                     }
                 }
                 self.y -= height;
@@ -1024,9 +1029,13 @@ impl PdfReportWriter {
 
     /// One run of text at `at` (x, baseline). `tracking` is the letter spacing in em.
     fn put(&mut self, at: (f64, f64), size: f64, face: Face, color: PdfRgb, tracking: f64, value: &str) {
-        let font = PdfFontHandle::External(self.fonts[face as usize].clone());
         let value = crate::dashboard::mask_own_addresses(value);
-        let value = printable(face, &value);
+        self.put_shown(at, size, face, color, tracking, &printable(face, &value));
+    }
+
+    /// `put` for a text that is masked and `printable` already.
+    fn put_shown(&mut self, at: (f64, f64), size: f64, face: Face, color: PdfRgb, tracking: f64, value: &str) {
+        let font = PdfFontHandle::External(self.fonts[face as usize].clone());
         self.push(Op::StartTextSection);
         self.push(Op::SetFont { font, size: Pt(size as f32) });
         self.push(Op::SetFillColor { col: color.to_color() });
@@ -1041,10 +1050,16 @@ impl PdfReportWriter {
         self.put((x, y), size, face, color, 0.0, value);
     }
 
+    /// One line of `wrap_text` or `wrap_recorded`, as it was measured there.
+    fn line(&mut self, x: f64, y: f64, size: f64, face: Face, color: PdfRgb, value: &str) {
+        self.put_shown((x, y), size, face, color, 0.0, value);
+    }
+
     /// Text that ends at `right`.
     fn text_right(&mut self, right: f64, y: f64, size: f64, face: Face, color: PdfRgb, value: &str) {
         let value = crate::dashboard::mask_own_addresses(value);
-        self.put((right - text_width(face, size, 0.0, &value), y), size, face, color, 0.0, &value);
+        let value = printable(face, &value);
+        self.put_shown((right - text_width(face, size, 0.0, &value), y), size, face, color, 0.0, &value);
     }
 
     /// A title or a figure: semibold, set a little tighter.
@@ -2270,6 +2285,56 @@ mod tests {
         // On the tape too: the row holds the code points, and nothing is lost.
         assert_eq!(wrap_recorded(400.0, "echo \u{1b}[0m"), vec!["echo \\u{1b}[0m".to_string()]);
         assert_eq!(wrap_text(Face::Sans, 9.0, 400.0, "from \u{420}\u{444}"), vec!["from \\u{420}\\u{444}".to_string()]);
+    }
+
+    /// What was recorded, from what is printed.
+    fn read_back(shown: &str) -> String {
+        let mut out = String::new();
+        let mut rest = shown;
+        while let Some(at) = rest.find("\\u{") {
+            let end = at + rest[at..].find('}').expect("every introducer is a whole code point");
+            out.push_str(&rest[..at]);
+            out.push(char::from_u32(u32::from_str_radix(&rest[at + 3..end], 16).unwrap()).unwrap());
+            rest = &rest[end + 1..];
+        }
+        out + rest
+    }
+
+    /// APIARY#4738: an escape character and the six characters that spell it
+    /// were printed alike.
+    #[test]
+    fn what_is_printed_reads_back_to_one_text_only() {
+        let texts = ["\u{1b}", "\\u{1b}", "\\\\u{1b}", "\\u{5c}u{1b}", "\\u{", "C:\\users\\u", "e\u{301}", "\u{5e9}\u{5dc}-17", "\u{4e2d}7", "\u{4e2d}\u{1b}7"];
+        let mut seen = std::collections::HashMap::new();
+        for face in [Face::Sans, Face::Bold, Face::Mono] {
+            for text in texts {
+                let shown = printable(face, text).into_owned();
+                assert_eq!(read_back(&shown), text, "{shown}");
+                assert_eq!(*seen.entry((face as usize, shown.clone())).or_insert(text), text, "{shown}");
+                // However narrow, the lines together are the same text.
+                assert_eq!(read_back(&wrap_recorded(30.0, text).concat()), text);
+                assert_eq!(read_back(&wrap_text(face, 9.0, 30.0, text).concat()), text);
+            }
+        }
+        assert_eq!(printable(Face::Mono, "C:\\users\\u"), "C:\\users\\u", "an ordinary path is left alone");
+    }
+
+    #[test]
+    fn the_page_shows_an_escape_once_in_the_title_the_prose_and_the_record() {
+        let mixed = "real\u{1b}end literal\\u{1b}end";
+        let data = ReportData {
+            title: format!("T {mixed}"),
+            operational_alerts: vec![AlertRecord { message: format!("A {mixed}"), events_in_period: Some(1), events: Some(1), acknowledged: false }],
+            events: vec![ReportEventRow { time: "2026-01-01T00:00:00Z".into(), command: format!("C {mixed}"), ..Default::default() }],
+            ..Default::default()
+        };
+        let elements = [ELEMENT_COVER, ELEMENT_OPERATIONAL_ALERTS, ELEMENT_EVENT_APPENDIX].map(String::from);
+        let bytes = render_report_pdf(&data, pdf_theme_light(), PdfBranding::default(), &elements, 10);
+        let doc = printpdf::PdfDocument::parse(&bytes, &printpdf::PdfParseOptions::default(), &mut Vec::new()).expect("the report PDF reopens");
+        let text: String = doc.extract_text().into_iter().flatten().collect::<String>().split_whitespace().collect();
+        for lead in ["T", "A", "C"] {
+            assert!(text.contains(&format!("{lead}real\\u{{1b}}endliteral\\u{{5c}}u{{1b}}end")), "{lead}: {text}");
+        }
     }
 
     #[test]

@@ -1,4 +1,33 @@
 {
+  "accounting": {
+    "kept": 12,
+    "mapping": 1,
+    "merged": 2,
+    "misp": {
+      "context": 1,
+      "detection": 11,
+      "omitted": []
+    },
+    "rejected": [
+      {
+        "count": 2,
+        "reason": "not-a-public-address",
+        "type": "ipv4"
+      }
+    ],
+    "stix": {
+      "context": 0,
+      "detection": 11,
+      "omitted": [
+        {
+          "count": 1,
+          "reason": "not-mapped-to-stix",
+          "type": "file-path"
+        }
+      ]
+    },
+    "submitted": 16
+  },
   "generator": "apiary-backend run-exports 1",
   "id": "27673a5b-12ac-5fab-9b22-49602b6fccb8",
   "iocs": [
@@ -33,12 +62,12 @@
       "value": "203.0.113.99"
     },
     {
-      "context": "resolved",
+      "context": "asked",
       "type": "domain",
       "value": "beacon.example.net"
     },
     {
-      "context": "resolved",
+      "context": "asked",
       "type": "domain",
       "value": "www.msftconnecttest.com"
     },

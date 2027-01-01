@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import fnmatch
+import importlib.util
 import json
 import os
 import re
@@ -21,6 +22,53 @@ OPENAPI = json.loads((BACKEND / "openapi.json").read_text())
 
 def test_the_pinned_copies_are_untouched():
     subprocess.run(["python3", ROOT / "scripts/contracts.py", "--check"], check=True)
+
+
+def test_a_different_catalogue_names_its_sensors_and_columns():
+    """#140: the copy had one sensor less, and equal counts would not have shown another."""
+    spec = importlib.util.spec_from_file_location("contracts", ROOT / "scripts/contracts.py")
+    contracts = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(contracts)
+
+    def catalogue(**ids):
+        rows = [
+            {
+                "id": i,
+                "status": "enabled",
+                "active": True,
+                "columns": [{"field": f} for f in fields],
+            }
+            for i, fields in ids.items()
+        ]
+        return {"sensors": rows}
+
+    def difference(copy, source):
+        return contracts.catalogue_difference(json.dumps(copy), json.dumps(source))
+
+    source = catalogue(coap=["path", "code"], http=["query"])
+    assert difference(source, source) == []
+    # As many entries as before, but another one.
+    assert difference(catalogue(ftp=["path"], http=["query"]), source) == [
+        "coap: missing in the copy (status enabled)",
+        "ftp: only in the copy",
+    ]
+    assert difference(catalogue(coap=["code", "path"], http=["query"]), source) == [
+        "coap: columns differ; copy: code, path; source: path, code"
+    ]
+    # The same fields, shown in another way.
+    badge = catalogue(coap=["path", "code"], http=["query"])
+    badge["sensors"][1]["columns"][0]["badge"] = "info"
+    assert len(difference(badge, source)) == 1
+    off = catalogue(coap=["path", "code"], http=["query"])
+    off["sensors"][0].update(status="disabled", active=False)
+    assert difference(off, source) == [
+        "coap: status is disabled, source enabled",
+        "coap: active is False, source True",
+    ]
+    twice = {"sensors": source["sensors"] + source["sensors"][:1]}
+    assert difference(twice, source) == ["coap: twice in the copy"]
+    real = (BACKEND / "contracts" / contracts.CATALOGUE).read_text()
+    assert contracts.catalogue_difference(real, real) == []
 
 
 def test_the_backends_elasticsearch_role_covers_every_index_it_names():

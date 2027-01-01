@@ -1,4 +1,51 @@
 {
+  "coverage": [
+    {
+      "at": "2026-12-13T01:00:20Z",
+      "detail": "The sandbox launched it. No process of it was recorded.",
+      "id": "target",
+      "label": "The submitted file was seen starting",
+      "source": "payload_started_at",
+      "state": "partial",
+      "state_label": "Partly"
+    },
+    {
+      "at": "",
+      "detail": "The run started a file.",
+      "id": "navigation",
+      "label": "The browser was seen opening a page",
+      "source": "",
+      "state": "not_applicable",
+      "state_label": "Does not apply"
+    },
+    {
+      "at": "",
+      "detail": "No process list was kept. A quiet run and a missing collector look the same.",
+      "id": "telemetry",
+      "label": "Processes in the guest were recorded",
+      "source": "",
+      "state": "unavailable",
+      "state_label": "Not known"
+    },
+    {
+      "at": "",
+      "detail": "Both times are in the record.",
+      "id": "interval",
+      "label": "Start and end of the run were recorded",
+      "source": "started_at, completed_at",
+      "state": "confirmed",
+      "state_label": "Confirmed"
+    },
+    {
+      "at": "",
+      "detail": "The sandbox finished the run and stored it.",
+      "id": "record",
+      "label": "The run's record is complete",
+      "source": "run_status",
+      "state": "confirmed",
+      "state_label": "Confirmed"
+    }
+  ],
   "ended": "2026-12-13T01:04:30.000Z",
   "generator": "apiary-backend run-exports 1",
   "id": "7f384496-3757-5402-ad54-2cb686c98233",

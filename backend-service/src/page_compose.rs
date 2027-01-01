@@ -128,6 +128,24 @@ pub struct SettingsPageQuery {
     pub username: String,
     #[serde(default)]
     pub role: String,
+    #[serde(default)]
+    pub parts: String,
+}
+
+/// The parts of the settings page, by their name in the answer.
+const SETTINGS_PARTS: [&str; 9] = ["config", "users", "history", "audit", "services", "reporter", "storage", "templates", "preferences"];
+
+/// Which parts `?parts=` asks for; none named is all of them, as callers from
+/// before the selector get it.
+fn settings_parts(asked: &str) -> Result<Vec<&str>, (StatusCode, String)> {
+    let names: Vec<&str> = asked.split(',').map(str::trim).filter(|name| !name.is_empty()).collect();
+    if names.is_empty() {
+        return Ok(SETTINGS_PARTS.to_vec());
+    }
+    if names.iter().any(|name| !SETTINGS_PARTS.contains(name)) {
+        return Err((StatusCode::BAD_REQUEST, format!("parts: {}", SETTINGS_PARTS.join(", "))));
+    }
+    Ok(names)
 }
 
 #[utoipa::path(
@@ -138,6 +156,7 @@ pub struct SettingsPageQuery {
         ("subject" = inline(Option<String>), Query, description = "OIDC subject of the signed-in operator, for their stored preferences. Empty: no preferences part."),
         ("username" = inline(Option<String>), Query, description = "Operator name, as GET /api/v1/preferences takes it."),
         ("role" = inline(Option<String>), Query, description = "Operator role, as GET /api/v1/preferences takes it."),
+        ("parts" = inline(Option<String>), Query, description = "Comma-separated names of the parts to read (APIARY#4683). A part that is not asked for is not read and not in the answer, so it cannot fail it. Empty: all nine."),
     ),
     responses(
         (status = 200, description = "{config, users, history (administrators only, else null), audit (newest 100), services, reporter, storage, templates, preferences ({preferences, revision}, or null without a subject)}: the bodies of GET /api/v1/config, /users, /config/history, /audit, /services, /reporter-stats, /settings/storage, /reports/templates and /preferences.", body = inline(serde_json::Value), content_type = "application/json"),
@@ -152,6 +171,7 @@ pub async fn settings_page(
     binding: ActorBinding,
     Query(q): Query<SettingsPageQuery>,
 ) -> Answer {
+    let parts = settings_parts(&q.parts)?;
     let admin = is_admin(&actor);
     let preferences = async {
         if q.subject.trim().is_empty() {
@@ -164,68 +184,42 @@ pub async fn settings_page(
         )
         .await
     };
-    let (config, users, history, audit, services, reporter, storage, templates, preferences) = tokio::join!(
+    let read = |name: &'static str| {
+        let (state, actor) = (state.clone(), actor.clone());
+        async move {
+            let s = State(state);
+            match name {
+                "config" => part(name, crate::config::get_config(s, actor).await).await,
+                "users" => part(name, crate::config::users(s).await).await,
+                "history" if admin => part("config history", crate::config::history(s).await).await,
+                "audit" => part(name, crate::audit::list(s, query(json!({"limit": 100}))).await).await,
+                "services" => part(name, crate::services_control::list(s).await).await,
+                "reporter" => part(name, crate::reporter_stats::stats(s).await).await,
+                "storage" => part(name, crate::health::storage(s).await).await,
+                "templates" => part(name, crate::reports_api::templates().await).await,
+                _ => Ok(Value::Null),
+            }
+        }
+    };
+    let wanted = |name: &str| parts.contains(&name);
+    let (others, preferences) = tokio::join!(
+        futures::future::join_all(SETTINGS_PARTS.into_iter().filter(|name| *name != "preferences" && wanted(name)).map(|name| async move { (name, read(name).await) })),
         async {
-            part(
-                "config",
-                crate::config::get_config(State(state.clone()), actor.clone()).await,
-            )
-            .await
-        },
-        async { part("users", crate::config::users(State(state.clone())).await).await },
-        async {
-            if admin {
-                part(
-                    "config history",
-                    crate::config::history(State(state.clone())).await,
-                )
-                .await
+            if wanted("preferences") {
+                Some(preferences.await)
             } else {
-                Ok(Value::Null)
+                None
             }
         },
-        async {
-            part(
-                "audit",
-                crate::audit::list(State(state.clone()), query(json!({"limit": 100}))).await,
-            )
-            .await
-        },
-        async {
-            part(
-                "services",
-                crate::services_control::list(State(state.clone())).await,
-            )
-            .await
-        },
-        async {
-            part(
-                "reporter",
-                crate::reporter_stats::stats(State(state.clone())).await,
-            )
-            .await
-        },
-        async {
-            part(
-                "storage",
-                crate::health::storage(State(state.clone())).await,
-            )
-            .await
-        },
-        async { part("templates", crate::reports_api::templates().await).await },
-        preferences,
     );
-    Ok(Json(json!({
-        "config": config?,
-        "users": users?,
-        "history": history?,
-        "audit": audit?,
-        "services": services?,
-        "reporter": reporter?,
-        "storage": storage?,
-        "templates": templates?,
-        "preferences": preferences?,
-    })))
+    let mut answer = serde_json::Map::new();
+    for (name, value) in others {
+        answer.insert(name.to_string(), value?);
+    }
+    if let Some(value) = preferences {
+        answer.insert("preferences".to_string(), value?);
+    }
+    Ok(Json(Value::Object(answer)))
 }
 
 // ---- Network campaigns -----------------------------------------------------
@@ -1343,6 +1337,47 @@ mod tests {
             println!("{view} {section}: {} store requests of {everything}", asked.len());
             assert!(asked.len() < everything, "{view} {section}: {asked:?}");
         }
+    }
+
+    async fn settings(url: &str, parts: &str) -> super::Answer {
+        let state = crate::caller_limits_router_tests::state(url);
+        let app = crate::router(state);
+        let request = axum::http::Request::get(format!("/api/v1/settings/page?parts={parts}"))
+            .header("x-service-token", crate::caller_limits_router_tests::BFF)
+            .header("x-actor-username", "operator")
+            .header("x-actor-role", "admin")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        if status.is_success() {
+            Ok(axum::Json(serde_json::from_slice(&body).unwrap()))
+        } else {
+            Err((status, String::from_utf8_lossy(&body).into_owned()))
+        }
+    }
+
+    /// APIARY#4683: a tab of the administration page reads its own parts only.
+    #[tokio::test]
+    async fn a_settings_part_is_read_alone_and_does_not_fail_with_another() {
+        let (url, asked) = recording_store("reporter").await;
+        let answer = settings(&url, "templates").await.expect("templates").0;
+        assert_eq!(answer.as_object().unwrap().keys().collect::<Vec<_>>(), ["templates"]);
+        assert!(asked.lock().unwrap().is_empty(), "the templates are compiled in");
+        let two = settings(&url, "templates,%20users").await.expect("two parts").0;
+        assert_eq!(two.as_object().unwrap().keys().collect::<Vec<_>>(), ["templates", "users"]);
+        let (status, text) = settings(&url, "users,everything").await.unwrap_err();
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{text}");
+    }
+
+    #[test]
+    fn no_named_part_is_every_part() {
+        for all in ["", " , "] {
+            assert_eq!(super::settings_parts(all).unwrap(), super::SETTINGS_PARTS);
+        }
+        assert_eq!(super::settings_parts("audit, config").unwrap(), ["audit", "config"]);
+        assert!(super::settings_parts("Audit").is_err());
     }
 
     #[tokio::test]

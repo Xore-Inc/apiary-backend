@@ -45,6 +45,7 @@ pub mod deciding;
 pub mod artifacts;
 pub mod attacker_identity;
 pub mod backend_tls;
+pub mod cape_configs;
 pub mod caller_limits;
 pub mod audit;
 pub mod canary_lifecycle;
@@ -77,6 +78,7 @@ pub mod obs;
 pub mod event_page;
 pub mod es_importer;
 pub mod exploits;
+mod dns_name;
 pub mod domain_intel;
 pub mod feeds;
 pub mod detections;
@@ -140,10 +142,12 @@ pub mod run_purge;
 pub mod run_records;
 pub mod run_related;
 pub mod run_subscriptions;
+mod dns_evidence;
 pub mod run_exports;
 pub mod run_family_hints;
 pub mod run_zip;
 pub mod run_compare;
+pub mod run_coverage;
 pub mod run_viewer;
 pub mod run_viewer_network;
 pub mod run_viewer_process_detail;
@@ -1271,6 +1275,7 @@ fn routes_of_the_views(routes: ContractRouter) -> ContractRouter {
         .routes(utoipa_axum::routes!(detail::revdeck_run))
         .routes(utoipa_axum::routes!(detail::cape_run))
         .routes(utoipa_axum::routes!(detail::cape_raw))
+        .routes(utoipa_axum::routes!(cape_configs::cape_configs))
         // #4146: the run report's local-LLM summary and Sigma rules (GPU queue jobs).
         .routes(utoipa_axum::routes!(run_report_llm::get))
         .routes(utoipa_axum::routes!(run_report_llm::request))

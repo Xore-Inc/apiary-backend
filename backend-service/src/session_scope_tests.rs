@@ -147,7 +147,8 @@ async fn every_page_of_a_session_has_the_same_events() {
     let others = &page["other_sessions"];
     assert_eq!((&others["count"], &others["more"], &others["other_events"], &others["rows"][0]["href"]), (&json!(1), &json!(false), &json!(5), &json!("/sessions/bbbb00000002")));
 
-    let (_, list) = get(&state, "/api/v1/events?session=aaaa00000001").await;
+    // The list's default period ends today; the events have a fixed date.
+    let (_, list) = get(&state, "/api/v1/events?session=aaaa00000001&since=2026-12-20T00:00Z..2026-12-21T00:00Z").await;
     assert_eq!(list["total"], 4, "{list}");
     let (_, summary) = get(&state, "/api/v1/investigate/session/aaaa00000001/summary").await;
     assert_eq!(summary["events"], 4, "{summary}");

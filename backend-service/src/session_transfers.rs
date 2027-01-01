@@ -131,16 +131,12 @@ impl History {
     }
 
     /// Writes each row's own capture status and session end; `inventory` holds
-    /// the digests stored, and whether each is cut.
-    fn complete(&mut self, inventory: &HashMap<String, bool>) {
+    /// what the store says of each digest it knows.
+    fn complete(&mut self, inventory: &HashMap<String, &'static str>) {
         for row in self.rows.values_mut() {
             let capture = match row["sha256"].as_str() {
                 None => "no_digest",
-                Some(digest) => match inventory.get(digest) {
-                    Some(false) => "stored",
-                    Some(true) => "truncated",
-                    None => "absent",
-                },
+                Some(digest) => inventory.get(digest).copied().unwrap_or("absent"),
             };
             row["capture"] = json!(capture);
             row["session_closed_at"] = json!(self.closed.get(row["session"].as_str().unwrap_or_default()));
@@ -182,14 +178,21 @@ fn hits(answer: &Value) -> Result<&Vec<Value>, (StatusCode, String)> {
     }
 }
 
-/// Which of `digests` the inventory holds, and whether each is cut.
-async fn stored(state: &AppState, digests: HashSet<String>) -> Result<HashMap<String, bool>, (StatusCode, String)> {
+/// Which of `digests` the inventory knows: `stored`, `truncated`, or
+/// `record_only` when the file is gone and only its record is left (`Copies`
+/// 0, as in the mail view).
+async fn stored(state: &AppState, digests: HashSet<String>) -> Result<HashMap<String, &'static str>, (StatusCode, String)> {
     if digests.is_empty() {
         return Ok(HashMap::new());
     }
-    let body = json!({"size": digests.len(), "_source": ["Truncated"], "query": {"ids": {"values": digests}}});
+    let body = json!({"size": digests.len(), "_source": ["Truncated", "Copies"], "query": {"ids": {"values": digests}}});
     let answer = state.es.search_index(&[INVENTORY_INDEX], body).await.map_err(store_failed)?;
-    Ok(hits(&answer)?.iter().filter_map(|hit| Some((hit["_id"].as_str()?.to_string(), hit["_source"]["Truncated"] == true))).collect())
+    let held = |source: &Value| match (source["Copies"].as_u64(), source["Truncated"] == true) {
+        (Some(0), _) => "record_only",
+        (_, true) => "truncated",
+        _ => "stored",
+    };
+    Ok(hits(&answer)?.iter().filter_map(|hit| Some((hit["_id"].as_str()?.to_string(), held(&hit["_source"])))).collect())
 }
 
 #[utoipa::path(
@@ -201,7 +204,7 @@ async fn stored(state: &AppState, digests: HashSet<String>) -> Result<HashMap<St
         ("after" = inline(Option<String>), Query, description = "The `next` of the page before."),
     ),
     responses(
-        (status = 200, description = "Success: `{session, rows: [{id, at, session, sensor, direction, outcome, error, url, name, destination, sha256, capture, seen_before, late, session_closed_at}], next, totals: {attempts, completed, failed, late, with_content, distinct_content, replayed, terminal_logs}, truncated}`. `outcome` is what the sensor reported; `capture` is `stored`, `truncated`, `absent` (not in the inventory) or `no_digest`; `late` is true or null (not said).", body = inline(serde_json::Value), content_type = "application/json"),
+        (status = 200, description = "Success: `{session, rows: [{id, at, session, sensor, direction, outcome, error, url, name, destination, sha256, capture, seen_before, late, session_closed_at}], next, totals: {attempts, completed, failed, late, with_content, distinct_content, replayed, terminal_logs}, truncated}`. `outcome` is what the sensor reported; `capture` is `stored`, `truncated`, `record_only` (recorded, the file is no longer held), `absent` (not in the inventory) or `no_digest`; `late` is true or null (not said).", body = inline(serde_json::Value), content_type = "application/json"),
         (status = 400, description = "Rejected: not a session id or a `next` of this route.", body = String, content_type = "text/plain"),
         (status = 404, description = "No such session.", body = String, content_type = "text/plain"),
         (status = 502, description = "Elasticsearch failed.", body = String, content_type = "text/plain"),

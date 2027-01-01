@@ -69,7 +69,7 @@
       },
       {
         "category": "Network activity",
-        "comment": "resolved",
+        "comment": "asked",
         "disable_correlation": false,
         "distribution": "5",
         "timestamp": "1797124136",
@@ -80,7 +80,7 @@
       },
       {
         "category": "Network activity",
-        "comment": "resolved",
+        "comment": "asked",
         "disable_correlation": false,
         "distribution": "5",
         "timestamp": "1797124136",
@@ -134,6 +134,10 @@
         "value": "C:\\Users\\analyst\\AppData\\Local\\Temp\\loader.dll"
       }
     ],
+    "Orgc": {
+      "name": "APIARY",
+      "uuid": "a2f4de2d-41ab-56d1-9db1-66eb9849f630"
+    },
     "Tag": [
       {
         "name": "tlp:amber"

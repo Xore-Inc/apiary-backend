@@ -3884,6 +3884,96 @@
         ]
       }
     },
+    "/api/v1/cape/{sha}/configs": {
+      "get": {
+        "operationId": "get_api_v1_cape__sha__configs",
+        "parameters": [
+          {
+            "description": "Payload/analysis subject id, lower-case hex.",
+            "in": "path",
+            "name": "sha",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-fA-F]{8,64}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Page number, from 1; 20 records a page.",
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "`{total, distinct, cape_version, page, pages, records: [{number, family, same_as, artifacts, artifacts_total, fields: [{field, type, value, truncated, shared_in_summary}], fields_total}]}` in CAPE's order. `same_as` is the number of the first record with exactly the same family, fields, types and list order, compared before any cut, or null. `shared_in_summary`: the summary's flat `configs` map has one place for this and another record's value. `artifacts` are the SHA-256 of the files CAPE names for the extraction."
+          },
+          "400": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Rejected: the query string is not acceptable."
+          },
+          "401": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          },
+          "404": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No CAPE result for this sample."
+          },
+          "502": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Elasticsearch refused or failed the query."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "The configurations CAPE extracted from a sample, one record per extraction (APIARY#4733).",
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
     "/api/v1/cape/{sha}/raw": {
       "get": {
         "operationId": "get_api_v1_cape__sha__raw",
@@ -9692,7 +9782,7 @@
             "serviceToken": []
           }
         ],
-        "summary": "Registration facts of a domain from its registry's RDAP service (#4338): created, age, registrar, registrant, status. Cached 24 h, rate-limited; only the registrable domain name is sent upstream.",
+        "summary": "Registration facts of a domain from its registry's RDAP service (#4338): created, age, registrar, registrant, status. Cached 24 h, rate-limited; only the registrable domain name is sent upstream, and never one of our own names.",
         "tags": [
           "other"
         ]
@@ -10286,7 +10376,7 @@
                 "schema": {}
               }
             },
-            "description": "Success. `asn` is deprecated: it holds the AS organization name, not a number; use `as_organization` (same value) and `as_number` (the AS number, null when unknown). `correlation.sensors` is the top 10 only; `correlation.sensors_total` is the real distinct-sensor count. `partial` is present (true) only when Elasticsearch failed shards of the profile's searches, so the counts and lists are undercounted."
+            "description": "Success. `asn` is deprecated: it holds the AS organization name, not a number; use `as_organization` (same value) and `as_number` (the AS number, null when unknown). Both come from one row of `networks`: every pair of number and organization that events of this address carried together ({as_number, organization, count, first, last}, a missing part is null), the most frequent first; `networks_complete` is false when there may be more. `correlation.sensors` is the top 10 only; `correlation.sensors_total` is the real distinct-sensor count. `partial` is present (true) only when Elasticsearch failed shards of the profile's searches, so the counts and lists are undercounted."
           },
           "400": {
             "content": {
@@ -15929,7 +16019,7 @@
             }
           },
           {
-            "description": "Comma-separated domain names, at most 100.",
+            "description": "Comma-separated domain names, at most 100. One that is no host name is not looked up and is named in `not_asked`; the others are answered.",
             "in": "query",
             "name": "domains",
             "required": false,
@@ -15972,7 +16062,7 @@
                 "schema": {}
               }
             },
-            "description": "{checked_at, rows: {<indicator>: {level (malicious|suspicious|benign|unknown), flagged, sources: [{source, kind (feed|lookup), verdict, score, summary, version, looked_up_at, reference, malware, tags, pulses: [{id, name, url}], ports, cves, details, other_references?}], relevance: null or {state (active|review_due|expired|unknown), label, reasons: [{code, text}], seen_at, seen_by, next_review_at, next_review, policy, window_days, evidence: [{source, seen_at, published_at, looked_up_at, recheck_at, withdrawn_at, text}]}}}}. The verdicts are the sources' own; relevance says whether a warning still matters now and is null when no source warns or warned (APIARY#4706). An indicator no source knows is absent."
+            "description": "{checked_at, rows: {<indicator>: {level (malicious|suspicious|benign|unknown), flagged, sources: [{source, kind (feed|lookup), verdict, score, summary, version, looked_up_at, reference, malware, tags, pulses: [{id, name, url}], ports, cves, details, other_references?}], relevance: null or {state (active|review_due|expired|unknown), label, reasons: [{code, text}], seen_at, seen_by, next_review_at, next_review, policy, window_days, evidence: [{source, seen_at, published_at, looked_up_at, recheck_at, withdrawn_at, text}]}}}}. The verdicts are the sources' own; relevance says whether a warning still matters now and is null when no source warns or warned (APIARY#4706). An indicator no source knows is absent. not_asked: [{value, kind (dns_name|address|malformed), reason}] are the domains that were not looked up (APIARY#4735)."
           },
           "400": {
             "content": {
@@ -15982,7 +16072,7 @@
                 }
               }
             },
-            "description": "A value is not an address, hash, domain or AS number, or a list or the URL is too long."
+            "description": "A value is not an address, hash or AS number, or a list or the URL is too long."
           },
           "401": {
             "content": {
@@ -16368,7 +16458,7 @@
             "serviceToken": []
           }
         ],
-        "summary": "What the reduced bundle for an internal handoff would hold and leave out (APIARY#4700), with the plan's id. Any signed-in reader of the run. No file content is returned.",
+        "summary": "What the reduced bundle for an internal handoff would hold and leave out (APIARY#4700), with the plan's id. Administrators only. No file content is returned.",
         "tags": [
           "reports"
         ]
@@ -16491,7 +16581,7 @@
             "serviceToken": []
           }
         ],
-        "summary": "The reduced bundle of a previewed plan (APIARY#4700). The reader's permission is checked again; the download is written to the audit trail.",
+        "summary": "The reduced bundle of a previewed plan (APIARY#4700). Administrators only. The reader's permission is checked again; the download is written to the audit trail.",
         "tags": [
           "reports"
         ]
@@ -17830,7 +17920,7 @@
                 "schema": {}
               }
             },
-            "description": "Success: `{session, rows: [{id, at, session, sensor, direction, outcome, error, url, name, destination, sha256, capture, seen_before, late, session_closed_at}], next, totals: {attempts, completed, failed, late, with_content, distinct_content, replayed, terminal_logs}, truncated}`. `outcome` is what the sensor reported; `capture` is `stored`, `truncated`, `absent` (not in the inventory) or `no_digest`; `late` is true or null (not said)."
+            "description": "Success: `{session, rows: [{id, at, session, sensor, direction, outcome, error, url, name, destination, sha256, capture, seen_before, late, session_closed_at}], next, totals: {attempts, completed, failed, late, with_content, distinct_content, replayed, terminal_logs}, truncated}`. `outcome` is what the sensor reported; `capture` is `stored`, `truncated`, `record_only` (recorded, the file is no longer held), `absent` (not in the inventory) or `no_digest`; `late` is true or null (not said)."
           },
           "400": {
             "content": {
@@ -17914,6 +18004,15 @@
             "description": "Operator role, as GET /api/v1/preferences takes it.",
             "in": "query",
             "name": "role",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Comma-separated names of the parts to read (APIARY#4683). A part that is not asked for is not read and not in the answer, so it cannot fail it. Empty: all nine.",
+            "in": "query",
+            "name": "parts",
             "required": false,
             "schema": {
               "type": "string"
@@ -23999,7 +24098,7 @@
                 "schema": {}
               }
             },
-            "description": "Success: `{run_id, analyzer_id, job, imported, notice, header: {name, kind_label, facts: [{label, value, code}]}, verdict: {level, label, description, score, detail, status}, tags: [{label, kind}], links: [{label, href}], actions: {download: {label, href, enabled, reason}, restart: {label, enabled, reason}}, tabs: [{id, label, title, count, count_text, note}], panel: [{id, label, tabs: [{id, label, title, count, count_text, note}]}], status_line: {tone, offset, process, text}, key_findings: {title, columns: [{id, label}], rows: [{id, label, note, cells: [{class, count, count_text, filter: {view, important} | null}]}]}, timeline: {resources: {state, text}, recording: {href, content_type, duration_text, start_text, label} | null, frames: [{index, offset_text, href, alt}], replay_text}}`."
+            "description": "Success: `{run_id, analyzer_id, job, imported, notice, header: {name, kind_label, facts: [{label, value, code}]}, verdict: {level, label, description, score, detail, status}, coverage: [{id, label, state, state_label, detail, source, at}], tags: [{label, kind}], links: [{label, href}], actions: {download: {label, href, enabled, reason}, restart: {label, enabled, reason}}, tabs: [{id, label, title, count, count_text, note}], panel: [{id, label, tabs: [{id, label, title, count, count_text, note}]}], status_line: {tone, offset, process, text}, key_findings: {title, columns: [{id, label}], rows: [{id, label, note, cells: [{class, count, count_text, filter: {view, important} | null}]}]}, timeline: {resources: {state, text}, recording: {href, content_type, duration_text, start_text, label} | null, frames: [{index, offset_text, href, alt}], replay_text}}`. `coverage` says what the record proves apart from the verdict (APIARY#4723): `state` is `confirmed`, `partial`, `unavailable` or `not_applicable`."
           },
           "400": {
             "content": {
@@ -25472,7 +25571,7 @@
                 "schema": {}
               }
             },
-            "description": "Success: `{count, count_text, empty, source, pages: [{id, title, url, first_seen, verdict: {label, tone}, important, facts, detections_text, screenshot: {href, alt} | null, screenshots_text, analysis_href}], pager}`. A neutral tone means assessment unavailable. Only `no-threats` has success tone."
+            "description": "Success: `{count, count_text, empty, source, pages: [{id, title, url, first_seen, verdict: {label, tone}, important, facts, detections_text, screenshot: {href, alt} | null, screenshots_text, analysis_href, origin: {state, reason, text, relation, confidence, parent: {id, kind, title, url, listed, analysis_href} | null, via: [{url, status}], via_omitted}, led_to: {pages, frames, text} | null}], pager}`. `origin` is how the page was reached (APIARY#4713): `linked` only with proof in the capture, else `unknown` with the reason; `parent.listed` is false when the filter hides that page. A neutral tone means assessment unavailable. Only `no-threats` has success tone."
           },
           "400": {
             "content": {

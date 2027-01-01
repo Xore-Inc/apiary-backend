@@ -1,0 +1,11 @@
+type,value,context
+sha256,ef6c0e2b8f4ad1e1c3b4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f7081922,sample+dropped
+sha1,ef6c0e2b8f4ad1e1c3b4d5e6f708192a3b4c5d6e,sample
+md5,ef6c0e2b8f4ad1e1c3b4d5e6f708192a,sample
+ipv4,198.51.100.29,contacted
+ipv6,2001:db8:4729::7,contacted
+domain,exchange.example.net,asked
+url,http://exchange.example.net/?q='a',requested
+mutex,"Local\it's ""one""",created
+registry-key,"HKEY_CURRENT_USER\Software\it's ""quoted""\Run",written
+file-path,C:\Users\Public\it's here.exe,dropped

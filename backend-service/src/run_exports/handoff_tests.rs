@@ -1,6 +1,7 @@
 //! APIARY#4700: what the internal handoff bundle lets through.
 
 use super::*;
+use crate::own_addresses::read_names;
 use crate::caller_limits_router_tests::state;
 use crate::trust::testkit::Signer;
 use crate::trust::{AssertionMode, Rotating, Trust};
@@ -107,7 +108,7 @@ fn our_own_addresses_and_names_never_get_in() {
     record["sandbox"]["iocs"]["download_urls"] = json!(["http://deep.example.org/x", "http://203.0.113.10/x"]);
     record["sandbox"]["files_written"] = json!([{"path": "/tmp/example.org-203.0.113.10"}]);
     record["sandbox"]["platform"] = json!("example.org");
-    let own = Own { domains: names(" *.example.org.\nexample.invalid").unwrap(), addresses_listed: Own::configured().addresses_listed };
+    let own = Own { domains: read_names(" *.example.org.\nexample.invalid").unwrap(), addresses_listed: Own::configured().addresses_listed };
     assert!(own.addresses_listed);
     let plan = plan("sandbox", id, &record, &nothing_hidden(), &own, REVISION);
     let all = everything("sandbox", id, &plan).to_ascii_lowercase();
@@ -123,14 +124,14 @@ fn our_own_addresses_and_names_never_get_in() {
 #[test]
 fn a_list_of_our_names_with_a_mistake_in_it_counts_as_not_set() {
     for raw in ["", " , \n", "example.org", "*.example.org., deep.example.net\nxn--bcher-kva.example"] {
-        assert!(names(raw).is_ok(), "{raw}");
+        assert!(read_names(raw).is_ok(), "{raw}");
     }
-    assert_eq!(names("*.Example.org.").unwrap(), ["example.org"]);
+    assert_eq!(read_names("*.Example.org.").unwrap(), ["example.org"]);
     for raw in [
         "https://example.org/", "example.org:443", "example.org/", "\"example.org\"", "['example.org']",
         "example.org;example.invalid", "example", "203.0.113.10", "ex ample.org", "example..org", "example.org, b\u{fc}cher.example",
     ] {
-        assert!(names(raw).is_err(), "{raw}");
+        assert!(read_names(raw).is_err(), "{raw}");
     }
 }
 
@@ -138,7 +139,7 @@ fn a_list_of_our_names_with_a_mistake_in_it_counts_as_not_set() {
 fn our_address_inside_a_name_or_another_address_is_ours() {
     let _own = crate::dashboard::override_self_ips("203.0.113.10, 198.51.100.0/24, 2001:db8:5::/48");
     let own = Own { domains: vec!["example.org".into()], addresses_listed: true };
-    let left = |kind: IocKind, value: &str| indicator(&Ioc { kind, value: value.into(), context: "resolved" }, &own).1.map(|(_, reason)| reason);
+    let left = |kind: IocKind, value: &str| indicator(&Ioc { kind, value: value.into(), context: "resolved", also: Vec::new() }, &own).1.map(|(_, reason)| reason);
     for name in [
         "203-0-113-10.dyn.example.net", "10.113.0.203.dyn.example.net", "host203.0.113.10.example.net", "ip-198-51-100-7.example.net",
         "cb00710a.example.net", "2001-db8-5--7.example.net",
@@ -159,7 +160,7 @@ fn our_address_inside_a_name_or_another_address_is_ours() {
     }
     assert_eq!(left(IocKind::Ipv6, "2002:c000:237::1"), None);
     let unlisted = Own { domains: vec!["example.org".into()], addresses_listed: false };
-    let ioc = Ioc { kind: IocKind::Domain, value: "192-0-2-55.dyn.example.net".into(), context: "resolved" };
+    let ioc = Ioc { kind: IocKind::Domain, value: "192-0-2-55.dyn.example.net".into(), context: "resolved", also: Vec::new() };
     assert_eq!(indicator(&ioc, &unlisted).1.map(|(_, reason)| reason), Some("own-addresses-not-configured"));
 }
 
@@ -226,7 +227,7 @@ async fn store(record: Arc<Mutex<Value>>) -> String {
 }
 
 #[tokio::test]
-async fn the_download_is_the_previewed_plan_for_a_reader_of_the_run_and_is_logged() {
+async fn the_download_is_the_previewed_plan_for_an_administrator_and_is_logged() {
     let (_, mut record) = golden("sandbox");
     record["sandbox"]["run_id"] = json!(format!("run_{}", "d".repeat(64)));
     let record = Arc::new(Mutex::new(record));
@@ -257,7 +258,7 @@ async fn the_download_is_the_previewed_plan_for_a_reader_of_the_run_and_is_logge
         }
     };
     let base = "/api/v1/run-reports/sandbox/linux-1/handoff";
-    let get = |uri: String, actor: &'static str| get_as(uri, actor, "viewer");
+    let get = |uri: String, actor: &'static str| get_as(uri, actor, "admin");
 
     let (status, body) = get(base.into(), "alice").await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
@@ -278,13 +279,13 @@ async fn the_download_is_the_previewed_plan_for_a_reader_of_the_run_and_is_logge
     assert_eq!(serde_json::from_str::<Value>(&manifest).unwrap(), preview);
     assert!(audit.read(10).iter().any(|e| e["action"] == "run.handoff_downloaded" && e["actor_username"] == "alice"));
 
-    // Someone else's run: nothing, not even the plan.
+    // A viewer: nothing, not even the plan, also of a run of their own.
     for uri in [base.to_owned(), approved.clone()] {
-        let (status, body) = get(uri, "bob").await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, body) = get_as(uri, "alice", "viewer").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
         assert!(!body.windows(2).any(|w| w == b"PK"));
     }
-    assert_eq!(get_as(base.into(), "carol", "admin").await.0, StatusCode::OK);
+    assert_eq!(get(base.into(), "carol").await.0, StatusCode::OK);
     assert_eq!(get(format!("{base}/zip"), "alice").await.0, StatusCode::BAD_REQUEST);
     // The run changed since the preview: refused, and no other bundle instead.
     record.lock().unwrap()["sandbox"]["iocs"]["dns_domains"].as_array_mut().unwrap().push(json!("new.example.net"));

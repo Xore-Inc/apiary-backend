@@ -46,8 +46,8 @@ fn attempts() -> Vec<Doc> {
     docs
 }
 
-fn inventory(n: usize, truncated: bool) -> Doc {
-    (INVENTORY_INDEX, Box::leak(digest(n).into_boxed_str()), json!({"Truncated": truncated}))
+fn inventory(n: usize, truncated: bool, copies: usize) -> Doc {
+    (INVENTORY_INDEX, Box::leak(digest(n).into_boxed_str()), json!({"Truncated": truncated, "Copies": copies}))
 }
 
 async fn get(docs: Vec<Doc>, address: &str) -> (u16, Value) {
@@ -66,7 +66,7 @@ fn address(after: &str) -> String {
 #[tokio::test]
 async fn every_attempt_keeps_its_row_and_a_replay_adds_none() {
     let mut docs = attempts();
-    docs.extend([inventory(1, false), inventory(2, true)]);
+    docs.extend([inventory(1, false, 1), inventory(2, true, 1)]);
     // The last event delivered twice more, under ids of its own.
     for id in ["r-again", "a-first-by-id"] {
         docs.push(event(id.into(), 30, 0, "cowrie.session.file_download", json!({"url": "http://192.0.2.1/1", "shasum": digest(1), "duplicate": true, "late": true})));
@@ -87,6 +87,19 @@ async fn every_attempt_keeps_its_row_and_a_replay_adds_none() {
     assert_eq!(retry["id"], "a-first-by-id", "the row does not change with the order the store answers in");
     assert_eq!((&retry["late"], &retry["seen_before"], &retry["sha256"]), (&json!(true), &json!(true), &json!(digest(1))));
     assert_eq!(retry["session_closed_at"], "2026-12-20T10:00:23.000000Z", "a late result does not move the session's end");
+}
+
+/// A complete copy, a cut one, a record whose file is gone (cut or not), and no
+/// record at all. The transfer and its checksum stay in every case.
+#[tokio::test]
+async fn a_file_that_is_gone_is_a_record_only() {
+    let mut docs = attempts();
+    docs.extend([inventory(1, false, 2), inventory(2, true, 1), inventory(3, false, 0), inventory(4, true, 0)]);
+    let (status, body) = get(docs, &address("")).await;
+    assert_eq!(status, 200, "{body}");
+    let rows = &body["rows"].as_array().unwrap()[..5];
+    assert_eq!(rows.iter().map(|row| row["capture"].as_str().unwrap()).collect::<Vec<_>>(), ["stored", "truncated", "record_only", "record_only", "absent"]);
+    assert_eq!(rows.iter().map(|row| row["sha256"].as_str().unwrap().to_string()).collect::<Vec<_>>(), (1..=5).map(digest).collect::<Vec<_>>());
 }
 
 /// One page as an account of `viewer`'s kind reads it.

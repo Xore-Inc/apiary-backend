@@ -1,5 +1,6 @@
 //! Our own addresses in every way they are written: inside an IPv6 address, and
-//! in a name. What leaves this installation is asked here.
+//! in a name; and our domain names. What leaves this installation is asked here:
+//! an export (`run_exports/handoff.rs`) and a lookup (`domain_intel.rs`).
 //!
 //! `apiary-analysis` asks the same before a lookup (feeds/
 //! upstream-reputation-feeds.py). Both read `own-name-vectors.json`.
@@ -86,9 +87,98 @@ pub(crate) fn names(domains: &[String], name: &str) -> bool {
     domains.iter().any(|own| name.contains(&format!(".{own}.")))
 }
 
+/// Endings of names that only mean something inside one network.
+pub(crate) const INTERNAL: [&str; 11] = [
+    ".local", ".lan", ".internal", ".localdomain", ".home.arpa", ".intranet", ".corp", ".home", ".box", ".localnet", ".private",
+];
+/// Names that write an address the other way round. They name nobody's server.
+pub(crate) const REVERSE: [&str; 2] = [".in-addr.arpa", ".ip6.arpa"];
+
+/// What is ours, so that it is never passed on.
+pub(crate) struct Own {
+    /// Our domain names, lower case.
+    pub(crate) domains: Vec<String>,
+    /// Whether the address list names any public address of ours.
+    pub(crate) addresses_listed: bool,
+}
+
+impl Own {
+    pub(crate) fn configured() -> Self {
+        let env = |name: &str| std::env::var(name).ok();
+        let raw = crate::trust::secret(&env, &|path| std::fs::read_to_string(path), "HONEYPOT_SELF_DOMAINS");
+        let addresses_listed = crate::dashboard::self_addresses()
+            .iter()
+            .any(|entry| entry.split('/').next().and_then(|address| address.parse().ok()).is_some_and(crate::run_exports::public));
+        // A list that cannot be read, or not completely, is a list that is not set.
+        let domains = read_names(&raw.ok().flatten().unwrap_or_default()).unwrap_or_else(|unusable| {
+            tracing::warn!(unusable, "HONEYPOT_SELF_DOMAINS has entries that are no domain names: no domain name is passed on");
+            Vec::new()
+        });
+        Own { domains, addresses_listed }
+    }
+
+    pub(crate) fn name(&self, domain: &str) -> bool {
+        names(&self.domains, domain)
+    }
+
+    /// Whether a service outside may be asked about this name. Not one of ours,
+    /// not one that says an address of ours, not one of an internal network; and
+    /// while a list is not set, nobody can say that it is not ours.
+    pub(crate) fn may_ask_about(&self, name: &str) -> bool {
+        let name = name.trim().trim_matches('.').to_ascii_lowercase();
+        let ends = |ends: &[&str]| ends.iter().any(|end| name.ends_with(end));
+        let written = written_in(&name);
+        !self.domains.is_empty()
+            && !self.name(&name)
+            && !ends(&INTERNAL)
+            && !ends(&REVERSE)
+            && (written.is_empty() || (self.addresses_listed && !written.into_iter().any(is_ours)))
+    }
+}
+
+/// Domain names separated by commas or whitespace, or how many entries are none:
+/// one that is misspelled would match nothing and let the name through.
+pub(crate) fn read_names(raw: &str) -> Result<Vec<String>, usize> {
+    let label = |label: &str| !label.is_empty() && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    let is_name = |name: &String| {
+        let labels: Vec<&str> = name.split('.').collect();
+        labels.len() > 1 && labels.iter().all(|l| label(l)) && labels.last().is_some_and(|l| l.bytes().any(|b| b.is_ascii_alphabetic()))
+    };
+    let (good, bad): (Vec<String>, Vec<String>) = raw
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| entry.trim_start_matches("*.").trim_matches('.').to_ascii_lowercase())
+        .partition(is_name);
+    if bad.is_empty() { Ok(good) } else { Err(bad.len()) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_service_outside_is_never_asked_about_a_name_of_ours() {
+        let vectors: serde_json::Value = serde_json::from_str(include_str!("own-name-vectors.json")).unwrap();
+        let list = |key: &str| vectors[key].as_array().unwrap().iter().map(|one| one.as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let _own = crate::dashboard::override_self_ips(&list("own_addresses").join(","));
+        let own = Own { domains: list("own_domains"), addresses_listed: true };
+        for case in vectors["names"].as_array().unwrap().iter().filter(|case| case["ours"] == true) {
+            let name = case["name"].as_str().unwrap();
+            for spelled in [name.to_string(), format!("{}.", name.to_ascii_uppercase())] {
+                assert!(!own.may_ask_about(&spelled), "{spelled}");
+            }
+        }
+        assert!(own.may_ask_about("www.unrelated-name.com"));
+        for inside in ["nas.fritz.box", "db.corp", "8.8.8.8.in-addr.arpa"] {
+            assert!(!own.may_ask_about(inside), "{inside}");
+        }
+        // Without a list of names nothing goes out; without one of addresses, no
+        // name that writes an address does.
+        assert!(!Own { domains: Vec::new(), addresses_listed: true }.may_ask_about("www.unrelated-name.com"));
+        let unlisted = Own { domains: list("own_domains"), addresses_listed: false };
+        assert!(unlisted.may_ask_about("www.unrelated-name.com"));
+        assert!(!unlisted.may_ask_about("192-0-2-55.dyn.unrelated-name.com"));
+    }
 
     #[test]
     fn a_name_that_says_a_name_or_address_of_ours_is_known() {

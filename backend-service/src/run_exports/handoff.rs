@@ -3,8 +3,8 @@
 //! `GET /api/v1/run-reports/{kind}/{id}/handoff` says what the bundle would
 //! hold and what it leaves out, with the plan's id;
 //! `…/handoff/zip?plan=<id>` gives exactly that plan, or 409 when the run or
-//! the rules changed in between. Any signed-in reader of the run, read as the
-//! single exports are. It is not a share link and it delivers nothing.
+//! the rules changed in between. Administrators only, read as the single
+//! exports are. It is not a share link and it delivers nothing.
 //!
 //! Only what is listed here gets in, and only in the form listed: hashes,
 //! public addresses, public domain names, ATT&CK technique ids, the verdict,
@@ -29,7 +29,7 @@ use sha2::{Digest, Sha256};
 
 use super::{ExportFile, Facts, Ioc, IocKind};
 use crate::canary_values::{self, Hidden};
-use crate::own_addresses::{is_ours, written_in};
+use crate::own_addresses::{is_ours, written_in, Own, INTERNAL, REVERSE};
 use crate::AppState;
 
 const PROFILE: &str = "internal-handoff";
@@ -39,13 +39,6 @@ const SCHEMA: &str = "apiary.run-handoff/1";
 const INTEGRITY: &str = "Each SHA-256 shows that a file is unchanged. It does not make the file confidential or say who may have it.";
 
 pub(super) const PLATFORMS: [&str; 4] = ["windows", "linux", "android", "macos"];
-/// Endings of names that only mean something inside one network.
-const INTERNAL: [&str; 11] = [
-    ".local", ".lan", ".internal", ".localdomain", ".home.arpa", ".intranet", ".corp", ".home", ".box", ".localnet", ".private",
-];
-/// Names that write an address the other way round. They name nobody's server.
-const REVERSE: [&str; 2] = [".in-addr.arpa", ".ip6.arpa"];
-
 /// ATT&CK's own id form: `T1547` or `T1547.001`.
 pub(super) fn technique(id: &str) -> bool {
     let digits = |part: &str, n: usize| part.len() == n && part.bytes().all(|b| b.is_ascii_digit());
@@ -61,50 +54,6 @@ pub(super) fn hash(value: String, length: usize) -> String {
     } else {
         String::new()
     }
-}
-
-/// What is ours, so that it is never passed on.
-struct Own {
-    /// Our domain names, lower case.
-    domains: Vec<String>,
-    /// Whether the address list names any public address of ours.
-    addresses_listed: bool,
-}
-
-impl Own {
-    fn configured() -> Self {
-        let env = |name: &str| std::env::var(name).ok();
-        let raw = crate::trust::secret(&env, &|path| std::fs::read_to_string(path), "HONEYPOT_SELF_DOMAINS");
-        let addresses_listed = crate::dashboard::self_addresses()
-            .iter()
-            .any(|entry| entry.split('/').next().and_then(|address| address.parse().ok()).is_some_and(super::public));
-        // A list that cannot be read, or not completely, is a list that is not set.
-        let domains = names(&raw.ok().flatten().unwrap_or_default()).unwrap_or_else(|unusable| {
-            tracing::warn!(unusable, "HONEYPOT_SELF_DOMAINS has entries that are no domain names: no domain name is passed on");
-            Vec::new()
-        });
-        Own { domains, addresses_listed }
-    }
-
-    fn name(&self, domain: &str) -> bool {
-        crate::own_addresses::names(&self.domains, domain)
-    }
-}
-
-/// Domain names separated by commas or whitespace, or how many entries are none:
-/// one that is misspelled would match nothing and let the name through.
-fn names(raw: &str) -> Result<Vec<String>, usize> {
-    let label = |label: &str| !label.is_empty() && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
-    let is_name = |name: &String| {
-        let labels: Vec<&str> = name.split('.').collect();
-        labels.len() > 1 && labels.iter().all(|l| label(l)) && labels.last().is_some_and(|l| l.bytes().any(|b| b.is_ascii_alphabetic()))
-    };
-    let (good, bad): (Vec<String>, Vec<String>) = raw
-        .split(|c: char| c == ',' || c.is_whitespace())
-        .filter(|entry| !entry.is_empty())
-        .map(|entry| entry.trim_start_matches("*.").trim_matches('.').to_ascii_lowercase())
-        .partition(is_name);
-    if bad.is_empty() { Ok(good) } else { Err(bad.len()) }
 }
 
 /// What happens to an indicator: its category, and why it is left out.
@@ -196,10 +145,13 @@ fn cut(full: Facts, hidden: &Hidden, own: &Own, revision: u32) -> (Facts, Vec<Va
         platform: if platform_listed { platform } else { String::new() },
         techniques,
         iocs,
+        // `categories` says what this profile leaves out.
+        tally: None,
         profile: format!("{PROFILE} rev {revision}"),
         // Not listed: never carried over.
         file_type: String::new(),
         signatures: Vec::new(),
+        coverage: Vec::new(),
         // Written by this service from numbers and its own words, or checked.
         kind: full.kind,
         id: full.id,
@@ -280,7 +232,7 @@ async fn current(
 #[utoipa::path(
     get,
     path = "/api/v1/run-reports/{kind}/{id}/handoff",
-    summary = "What the reduced bundle for an internal handoff would hold and leave out (APIARY#4700), with the plan's id. Any signed-in reader of the run. No file content is returned.",
+    summary = "What the reduced bundle for an internal handoff would hold and leave out (APIARY#4700), with the plan's id. Administrators only. No file content is returned.",
     params(
         ("kind" = inline(String), Path, description = "sandbox (a sandbox job id) or cape (a CAPE SHA-256)."),
         ("id" = inline(String), Path, description = "The run's key."),
@@ -313,7 +265,7 @@ pub struct Approved {
 #[utoipa::path(
     get,
     path = "/api/v1/run-reports/{kind}/{id}/handoff/zip",
-    summary = "The reduced bundle of a previewed plan (APIARY#4700). The reader's permission is checked again; the download is written to the audit trail.",
+    summary = "The reduced bundle of a previewed plan (APIARY#4700). Administrators only. The reader's permission is checked again; the download is written to the audit trail.",
     params(
         ("kind" = inline(String), Path, description = "sandbox (a sandbox job id) or cape (a CAPE SHA-256)."),
         ("id" = inline(String), Path, description = "The run's key."),

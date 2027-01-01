@@ -1,0 +1,103 @@
+{
+  "accounting": {
+    "kept": 10,
+    "mapping": 1,
+    "merged": 2,
+    "misp": {
+      "context": 1,
+      "detection": 9,
+      "omitted": []
+    },
+    "rejected": [
+      {
+        "count": 1,
+        "reason": "not-a-hash",
+        "type": "sha256"
+      },
+      {
+        "count": 1,
+        "reason": "not-a-public-address",
+        "type": "ipv4"
+      },
+      {
+        "count": 1,
+        "reason": "not-a-domain-name",
+        "type": "domain"
+      }
+    ],
+    "stix": {
+      "context": 0,
+      "detection": 9,
+      "omitted": [
+        {
+          "count": 1,
+          "reason": "not-mapped-to-stix",
+          "type": "file-path"
+        }
+      ]
+    },
+    "submitted": 15
+  },
+  "generator": "apiary-backend run-exports 1",
+  "id": "3dd7d1a4-7401-53a2-a134-186001073884",
+  "iocs": [
+    {
+      "also": [
+        "dropped"
+      ],
+      "context": "sample",
+      "type": "sha256",
+      "value": "ef6c0e2b8f4ad1e1c3b4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f7081922"
+    },
+    {
+      "context": "sample",
+      "type": "sha1",
+      "value": "ef6c0e2b8f4ad1e1c3b4d5e6f708192a3b4c5d6e"
+    },
+    {
+      "context": "sample",
+      "type": "md5",
+      "value": "ef6c0e2b8f4ad1e1c3b4d5e6f708192a"
+    },
+    {
+      "context": "contacted",
+      "type": "ipv4",
+      "value": "198.51.100.29"
+    },
+    {
+      "context": "contacted",
+      "type": "ipv6",
+      "value": "2001:db8:4729::7"
+    },
+    {
+      "context": "asked",
+      "type": "domain",
+      "value": "exchange.example.net"
+    },
+    {
+      "context": "requested",
+      "type": "url",
+      "value": "http://exchange.example.net/?q='a'"
+    },
+    {
+      "context": "created",
+      "type": "mutex",
+      "value": "Local\\it's \"one\""
+    },
+    {
+      "context": "written",
+      "type": "registry-key",
+      "value": "HKEY_CURRENT_USER\\Software\\it's \"quoted\"\\Run"
+    },
+    {
+      "context": "dropped",
+      "type": "file-path",
+      "value": "C:\\Users\\Public\\it's here.exe"
+    }
+  ],
+  "run": {
+    "id": "ef6c0e2b8f4ad1e1c3b4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f7081922",
+    "kind": "cape"
+  },
+  "schema": "apiary.run-iocs/1"
+}
