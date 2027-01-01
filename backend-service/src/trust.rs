@@ -862,6 +862,9 @@ const ADMIN_READ_ROUTES: &[&str] = &[
     "/api/v1/workbench/runs/{id}/explanations/{analyzer_id}",
     // A run's whole data as one zip, with the sample (APIARY#4560).
     "/api/v1/run-reports/{kind}/{id}/zip",
+    // Its small bundle and the preview of it (APIARY#4700): administrators only.
+    "/api/v1/run-reports/{kind}/{id}/handoff",
+    "/api/v1/run-reports/{kind}/{id}/handoff/zip",
     // The sandbox run viewer: its shell and its Results menu (apiary-dashboard#612).
     "/api/v1/workbench/runs/{id}/viewer/{analyzer_id}",
     "/api/v1/workbench/runs/{id}/viewer/{analyzer_id}/results",

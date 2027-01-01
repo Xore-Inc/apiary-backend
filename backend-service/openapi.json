@@ -16458,7 +16458,7 @@
             "serviceToken": []
           }
         ],
-        "summary": "What the reduced bundle for an internal handoff would hold and leave out (APIARY#4700), with the plan's id. Any signed-in reader of the run. No file content is returned.",
+        "summary": "What the reduced bundle for an internal handoff would hold and leave out (APIARY#4700), with the plan's id. Administrators only. No file content is returned.",
         "tags": [
           "reports"
         ]
@@ -16581,7 +16581,7 @@
             "serviceToken": []
           }
         ],
-        "summary": "The reduced bundle of a previewed plan (APIARY#4700). The reader's permission is checked again; the download is written to the audit trail.",
+        "summary": "The reduced bundle of a previewed plan (APIARY#4700). Administrators only. The reader's permission is checked again; the download is written to the audit trail.",
         "tags": [
           "reports"
         ]
@@ -17920,7 +17920,7 @@
                 "schema": {}
               }
             },
-            "description": "Success: `{session, rows: [{id, at, session, sensor, direction, outcome, error, url, name, destination, sha256, capture, seen_before, late, session_closed_at}], next, totals: {attempts, completed, failed, late, with_content, distinct_content, replayed, terminal_logs}, truncated}`. `outcome` is what the sensor reported; `capture` is `stored`, `truncated`, `absent` (not in the inventory) or `no_digest`; `late` is true or null (not said)."
+            "description": "Success: `{session, rows: [{id, at, session, sensor, direction, outcome, error, url, name, destination, sha256, capture, seen_before, late, session_closed_at}], next, totals: {attempts, completed, failed, late, with_content, distinct_content, replayed, terminal_logs}, truncated}`. `outcome` is what the sensor reported; `capture` is `stored`, `truncated`, `record_only` (recorded, the file is no longer held), `absent` (not in the inventory) or `no_digest`; `late` is true or null (not said)."
           },
           "400": {
             "content": {

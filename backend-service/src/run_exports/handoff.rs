@@ -3,8 +3,8 @@
 //! `GET /api/v1/run-reports/{kind}/{id}/handoff` says what the bundle would
 //! hold and what it leaves out, with the plan's id;
 //! `…/handoff/zip?plan=<id>` gives exactly that plan, or 409 when the run or
-//! the rules changed in between. Any signed-in reader of the run, read as the
-//! single exports are. It is not a share link and it delivers nothing.
+//! the rules changed in between. Administrators only, read as the single
+//! exports are. It is not a share link and it delivers nothing.
 //!
 //! Only what is listed here gets in, and only in the form listed: hashes,
 //! public addresses, public domain names, ATT&CK technique ids, the verdict,
@@ -232,7 +232,7 @@ async fn current(
 #[utoipa::path(
     get,
     path = "/api/v1/run-reports/{kind}/{id}/handoff",
-    summary = "What the reduced bundle for an internal handoff would hold and leave out (APIARY#4700), with the plan's id. Any signed-in reader of the run. No file content is returned.",
+    summary = "What the reduced bundle for an internal handoff would hold and leave out (APIARY#4700), with the plan's id. Administrators only. No file content is returned.",
     params(
         ("kind" = inline(String), Path, description = "sandbox (a sandbox job id) or cape (a CAPE SHA-256)."),
         ("id" = inline(String), Path, description = "The run's key."),
@@ -265,7 +265,7 @@ pub struct Approved {
 #[utoipa::path(
     get,
     path = "/api/v1/run-reports/{kind}/{id}/handoff/zip",
-    summary = "The reduced bundle of a previewed plan (APIARY#4700). The reader's permission is checked again; the download is written to the audit trail.",
+    summary = "The reduced bundle of a previewed plan (APIARY#4700). Administrators only. The reader's permission is checked again; the download is written to the audit trail.",
     params(
         ("kind" = inline(String), Path, description = "sandbox (a sandbox job id) or cape (a CAPE SHA-256)."),
         ("id" = inline(String), Path, description = "The run's key."),

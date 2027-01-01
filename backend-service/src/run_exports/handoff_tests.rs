@@ -227,7 +227,7 @@ async fn store(record: Arc<Mutex<Value>>) -> String {
 }
 
 #[tokio::test]
-async fn the_download_is_the_previewed_plan_for_a_reader_of_the_run_and_is_logged() {
+async fn the_download_is_the_previewed_plan_for_an_administrator_and_is_logged() {
     let (_, mut record) = golden("sandbox");
     record["sandbox"]["run_id"] = json!(format!("run_{}", "d".repeat(64)));
     let record = Arc::new(Mutex::new(record));
@@ -258,7 +258,7 @@ async fn the_download_is_the_previewed_plan_for_a_reader_of_the_run_and_is_logge
         }
     };
     let base = "/api/v1/run-reports/sandbox/linux-1/handoff";
-    let get = |uri: String, actor: &'static str| get_as(uri, actor, "viewer");
+    let get = |uri: String, actor: &'static str| get_as(uri, actor, "admin");
 
     let (status, body) = get(base.into(), "alice").await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
@@ -279,13 +279,13 @@ async fn the_download_is_the_previewed_plan_for_a_reader_of_the_run_and_is_logge
     assert_eq!(serde_json::from_str::<Value>(&manifest).unwrap(), preview);
     assert!(audit.read(10).iter().any(|e| e["action"] == "run.handoff_downloaded" && e["actor_username"] == "alice"));
 
-    // Someone else's run: nothing, not even the plan.
+    // A viewer: nothing, not even the plan, also of a run of their own.
     for uri in [base.to_owned(), approved.clone()] {
-        let (status, body) = get(uri, "bob").await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, body) = get_as(uri, "alice", "viewer").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
         assert!(!body.windows(2).any(|w| w == b"PK"));
     }
-    assert_eq!(get_as(base.into(), "carol", "admin").await.0, StatusCode::OK);
+    assert_eq!(get(base.into(), "carol").await.0, StatusCode::OK);
     assert_eq!(get(format!("{base}/zip"), "alice").await.0, StatusCode::BAD_REQUEST);
     // The run changed since the preview: refused, and no other bundle instead.
     record.lock().unwrap()["sandbox"]["iocs"]["dns_domains"].as_array_mut().unwrap().push(json!("new.example.net"));
