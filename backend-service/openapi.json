@@ -25571,7 +25571,7 @@
                 "schema": {}
               }
             },
-            "description": "Success: `{count, count_text, empty, source, pages: [{id, title, url, first_seen, verdict: {label, tone}, important, facts, detections_text, screenshot: {href, alt} | null, screenshots_text, analysis_href}], pager}`. A neutral tone means assessment unavailable. Only `no-threats` has success tone."
+            "description": "Success: `{count, count_text, empty, source, pages: [{id, title, url, first_seen, verdict: {label, tone}, important, facts, detections_text, screenshot: {href, alt} | null, screenshots_text, analysis_href, origin: {state, reason, text, relation, confidence, parent: {id, kind, title, url, listed, analysis_href} | null, via: [{url, status}], via_omitted}, led_to: {pages, frames, text} | null}], pager}`. `origin` is how the page was reached (APIARY#4713): `linked` only with proof in the capture, else `unknown` with the reason; `parent.listed` is false when the filter hides that page. A neutral tone means assessment unavailable. Only `no-threats` has success tone."
           },
           "400": {
             "content": {
