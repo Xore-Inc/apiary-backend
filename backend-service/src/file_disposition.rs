@@ -262,6 +262,8 @@ pub struct ImporterState {
     /// and files given up because they stayed missing or unreadable.
     pub refused: u64,
     pub gone: u64,
+    /// Sensor logs their retention removed before they were read to the end.
+    pub unread_logs_removed: u64,
 }
 
 /// The status document, field by field: its error text stays with the log.
@@ -279,6 +281,7 @@ fn importer_state(doc: &Value, now: chrono::DateTime<chrono::Utc>) -> Option<Imp
         reading_paused: doc["reading_paused"] == true,
         refused: number("refused"),
         gone: number("gone"),
+        unread_logs_removed: number("unread_logs_removed"),
     })
 }
 
