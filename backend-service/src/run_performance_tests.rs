@@ -102,6 +102,25 @@ fn rows_split_by_selection_revision_and_kind() {
 }
 
 #[test]
+fn rows_split_by_sample_size_smallest_first() {
+    let of = |bytes: Option<u64>| {
+        let mut r = run(0, vec![attempt(1, 0, Some(1), Some(2), "completed")]);
+        r.payload_bytes = bytes;
+        r
+    };
+    let mut address = of(None);
+    address.url = Some(crate::run_target::url_target("http://example.com/", "").unwrap());
+    let runs = [of(None), of(Some(20 << 20)), of(Some(64 << 10)), of(Some((64 << 10) - 1)), of(Some(3 << 20)), address];
+    let splits: Vec<String> = answer(&runs, &ALWAYS, SplitBy::Size)["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["split"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(splits, ["under 64 KB", "64 KB to 1 MB", "1 MB to 10 MB", "10 MB and more", "size not recorded", "web address"]);
+}
+
+#[test]
 fn windows_are_checked_and_counted_back_from_now() {
     let now = time(&at(0)).unwrap();
     let q = |since: &str| PerformanceQuery { since: Some(since.into()), ..Default::default() };

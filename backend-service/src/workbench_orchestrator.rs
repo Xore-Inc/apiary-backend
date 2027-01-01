@@ -3034,6 +3034,41 @@ mod tests {
     }
 
     #[test]
+    fn a_run_records_the_size_of_its_sample() {
+        let _guard = PAYLOAD_DIRS_LOCK.lock().unwrap();
+        let dir = spool("sized");
+        let hash = "e".repeat(64);
+        std::fs::write(dir.join(&hash), b"#!/bin/sh\necho hi\n").unwrap();
+        // SAFETY: serialized by PAYLOAD_DIRS_LOCK above.
+        unsafe { std::env::set_var("PAYLOAD_DIRS", &dir) };
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let prepared = runtime.block_on(async {
+            use crate::caller_limits_router_tests::{state, store};
+            let state = state(&store(0, 0).await);
+            let request = CreateRunRequest {
+                payload_sha256: hash.clone(),
+                target_url: String::new(),
+                url_mode: String::new(),
+                tools: Vec::new(),
+                owner: "sizer".into(),
+                recipe_id: String::new(),
+                recipe_revision: 0,
+                recipe_name: String::new(),
+                analyzers: vec![WorkbenchSelection { analyzer_id: "deterministic".into(), ..Default::default() }],
+                privacy: Default::default(),
+                repeats: None,
+            };
+            prepare(&state, request).await
+        });
+        unsafe { std::env::remove_var("PAYLOAD_DIRS") };
+        std::fs::remove_dir_all(&dir).ok();
+
+        let Ok(prepared) = prepared else { panic!("not prepared") };
+        let run = planned_run(prepared, "run_sized".into(), "sizer", &[]);
+        assert_eq!(run.payload_bytes, Some(18));
+    }
+
+    #[test]
     fn deterministic_analyzer_fails_cleanly_for_a_missing_payload() {
         let _guard = PAYLOAD_DIRS_LOCK.lock().unwrap();
         let dir = std::env::temp_dir().join(format!(
