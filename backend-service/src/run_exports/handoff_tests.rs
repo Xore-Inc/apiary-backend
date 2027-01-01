@@ -1,6 +1,7 @@
 //! APIARY#4700: what the internal handoff bundle lets through.
 
 use super::*;
+use crate::own_addresses::read_names;
 use crate::caller_limits_router_tests::state;
 use crate::trust::testkit::Signer;
 use crate::trust::{AssertionMode, Rotating, Trust};
@@ -107,7 +108,7 @@ fn our_own_addresses_and_names_never_get_in() {
     record["sandbox"]["iocs"]["download_urls"] = json!(["http://deep.example.org/x", "http://203.0.113.10/x"]);
     record["sandbox"]["files_written"] = json!([{"path": "/tmp/example.org-203.0.113.10"}]);
     record["sandbox"]["platform"] = json!("example.org");
-    let own = Own { domains: names(" *.example.org.\nexample.invalid").unwrap(), addresses_listed: Own::configured().addresses_listed };
+    let own = Own { domains: read_names(" *.example.org.\nexample.invalid").unwrap(), addresses_listed: Own::configured().addresses_listed };
     assert!(own.addresses_listed);
     let plan = plan("sandbox", id, &record, &nothing_hidden(), &own, REVISION);
     let all = everything("sandbox", id, &plan).to_ascii_lowercase();
@@ -123,14 +124,14 @@ fn our_own_addresses_and_names_never_get_in() {
 #[test]
 fn a_list_of_our_names_with_a_mistake_in_it_counts_as_not_set() {
     for raw in ["", " , \n", "example.org", "*.example.org., deep.example.net\nxn--bcher-kva.example"] {
-        assert!(names(raw).is_ok(), "{raw}");
+        assert!(read_names(raw).is_ok(), "{raw}");
     }
-    assert_eq!(names("*.Example.org.").unwrap(), ["example.org"]);
+    assert_eq!(read_names("*.Example.org.").unwrap(), ["example.org"]);
     for raw in [
         "https://example.org/", "example.org:443", "example.org/", "\"example.org\"", "['example.org']",
         "example.org;example.invalid", "example", "203.0.113.10", "ex ample.org", "example..org", "example.org, b\u{fc}cher.example",
     ] {
-        assert!(names(raw).is_err(), "{raw}");
+        assert!(read_names(raw).is_err(), "{raw}");
     }
 }
 

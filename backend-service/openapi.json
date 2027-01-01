@@ -9692,7 +9692,7 @@
             "serviceToken": []
           }
         ],
-        "summary": "Registration facts of a domain from its registry's RDAP service (#4338): created, age, registrar, registrant, status. Cached 24 h, rate-limited; only the registrable domain name is sent upstream.",
+        "summary": "Registration facts of a domain from its registry's RDAP service (#4338): created, age, registrar, registrant, status. Cached 24 h, rate-limited; only the registrable domain name is sent upstream, and never one of our own names.",
         "tags": [
           "other"
         ]

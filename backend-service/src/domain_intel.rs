@@ -4,7 +4,9 @@
 //!
 //! **A lookup only.** The request carries the registrable domain name and
 //! nothing else: never a URL, a path, page content or anything a run captured
-//! beyond the name. The RDAP server comes from IANA's bootstrap file
+//! beyond the name. A name of ours is never sent, nor one that says an address
+//! of ours (`own_addresses.rs`), in the name asked for as well as in the
+//! registrable one; while the list of our names is not set, none is. The RDAP server comes from IANA's bootstrap file
 //! (`https://data.iana.org/rdap/dns.json`), kept for a day.
 //!
 //! **Cached and rate-limited, here, server-side.** An answer is kept for 24 h
@@ -23,6 +25,8 @@ use axum::{extract::Query, http::StatusCode, Json};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
+
+use crate::own_addresses::Own;
 
 const BOOTSTRAP_URL: &str = "https://data.iana.org/rdap/dns.json";
 const BOOTSTRAP_TTL: Duration = Duration::from_secs(24 * 3600);
@@ -80,6 +84,15 @@ pub fn registrable(name: &str) -> Option<String> {
     }
     let take = if labels.len() >= 3 && TWO_LEVEL.contains(&labels[labels.len() - 2..].join(".").as_str()) { 3 } else { 2 };
     Some(labels[labels.len() - take..].join("."))
+}
+
+/// What is answered instead of a lookup. The same words for every such name, so
+/// that the answer does not say which names are ours.
+const NOT_ASKED: &str = "this name is not looked up outside this installation";
+
+/// The registrable domain that may be asked about, or None when nobody outside may.
+fn askable(own: &Own, asked: &str, domain: String) -> Option<String> {
+    (own.may_ask_about(asked) && own.may_ask_about(&domain)).then_some(domain)
 }
 
 /// The RDAP base URL for a domain's TLD from the bootstrap services.
@@ -244,13 +257,13 @@ pub struct RdapQuery {
 /// `None` ("not yet enriched"). The run viewer's web pages read this
 /// (apiary-dashboard#612), so listing pages never spends the lookup budget.
 pub(crate) async fn known(host: &str) -> Option<Value> {
-    let domain = registrable(host)?;
+    let domain = askable(&Own::configured(), host, registrable(host)?)?;
     let guard = intel().lock().await;
     let hit = guard.cache.get(&domain)?;
     (hit.ok && hit.at.elapsed() < ANSWER_TTL).then(|| hit.value.clone())
 }
 
-#[utoipa::path(get, path = "/api/v1/intel/rdap", summary = "Registration facts of a domain from its registry's RDAP service (#4338): created, age, registrar, registrant, status. Cached 24 h, rate-limited; only the registrable domain name is sent upstream.",
+#[utoipa::path(get, path = "/api/v1/intel/rdap", summary = "Registration facts of a domain from its registry's RDAP service (#4338): created, age, registrar, registrant, status. Cached 24 h, rate-limited; only the registrable domain name is sent upstream, and never one of our own names.",
     params(("domain" = inline(String), Query, description = "A host or domain name; the registrable domain is looked up.")),
     responses(
         (status = 200, description = "{available, domain, queried, from_cache, cached_at_age_seconds, rdap_server, created, updated, expires, age_days, registrar, registrar_iana_id, registrant, status, nameservers, dnssec, reason}", body = inline(serde_json::Value), content_type = "application/json"),
@@ -259,6 +272,11 @@ pub(crate) async fn known(host: &str) -> Option<Value> {
     ), security(("serviceToken" = [])))]
 pub async fn rdap(Query(query): Query<RdapQuery>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let domain = registrable(&query.domain).ok_or_else(|| (StatusCode::BAD_REQUEST, Json(json!({"error": "not a domain name"}))))?;
+    // Before the cache too: an answer kept from before a name was listed is not shown.
+    let Some(domain) = askable(&Own::configured(), &query.domain, domain.clone()) else {
+        let queried = query.domain.chars().take(253).collect::<String>();
+        return Ok(Json(json!({"available": false, "domain": domain, "reason": NOT_ASKED, "from_cache": false, "queried": queried})));
+    };
     let mut guard = intel().lock().await;
     if let Some(hit) = guard.cache.get(&domain) {
         let ttl = if hit.ok { ANSWER_TTL } else { FAILURE_TTL };
@@ -331,6 +349,33 @@ mod tests {
         for bad in ["localhost", "1.2.3.4", "::1", "a..b", "-a.com", "a_b.com", "x.123", "", "https://example.com/path"] {
             assert!(registrable(bad).is_none(), "{bad}");
         }
+    }
+
+    #[test]
+    fn neither_the_name_asked_for_nor_its_domain_may_be_ours() {
+        let _own = crate::dashboard::override_self_ips("203.0.113.10");
+        let own = Own { domains: vec!["example.org".into(), "decoy.example.net".into()], addresses_listed: true };
+        let ask = |name: &str| askable(&own, name, registrable(name).unwrap());
+        assert_eq!(ask("www.unrelated-name.com").as_deref(), Some("unrelated-name.com"));
+        // Only a name below this domain is ours: its neighbours may be asked about.
+        assert_eq!(ask("www.example.net").as_deref(), Some("example.net"));
+        for ours in ["example.org", "WWW.Example.ORG.", "a.decoy.example.net", "example.org.unrelated-name.com", "203-0-113-10.unrelated-name.com"] {
+            assert_eq!(ask(ours), None, "{ours}");
+        }
+    }
+
+    #[tokio::test]
+    async fn without_the_list_nothing_is_sent_and_a_kept_answer_is_not_shown() {
+        // No test sets HONEYPOT_SELF_DOMAINS, so the list is not set here.
+        let name = "kept-answer-151.com";
+        remember(&mut *intel().lock().await, name, true, json!({"available": true, "domain": name}));
+        let started = intel().lock().await.starts.len();
+        let answer = rdap(Query(RdapQuery { domain: format!("www.{name}") })).await.unwrap().0;
+        assert_eq!((&answer["available"], &answer["reason"]), (&json!(false), &json!(NOT_ASKED)));
+        assert!(known(name).await.is_none());
+        let intel = intel().lock().await;
+        assert_eq!(intel.starts.len(), started);
+        assert!(intel.bootstrap_tried.is_none());
     }
 
     #[test]
