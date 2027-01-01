@@ -307,7 +307,7 @@ async fn release_one(es: &Es, windows: &[Window], window: &Window, now: DateTime
             let slow = matches!(kind, AlertKind::IngestLag | AlertKind::DeliveryLag);
             let patience = STILL_SEEN + if slow { slow_check } else { Duration::ZERO };
             let seen = record["LastSeen"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok());
-            !record["Acknowledged"].as_bool().unwrap_or(false) && seen.is_some_and(|at| (now - at.to_utc()).to_std().unwrap_or_default() <= patience)
+            !record["Acknowledged"].as_bool().unwrap_or(false) && !crate::alert_review::silences(record) && seen.is_some_and(|at| (now - at.to_utc()).to_std().unwrap_or_default() <= patience)
         });
         if still {
             open.push(title(record));

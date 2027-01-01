@@ -570,7 +570,10 @@ impl Notifier {
             let last_notified = record["LastNotified"]
                 .as_str()
                 .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok());
-            let due = !mark_only && notify_due(last_notified, acknowledged, chrono::Utc::now(), self.cooldown);
+            // APIARY#4709: a resolved alert is quiet; `reopen` above ends that.
+            let due = !mark_only
+                && !alert_review::silences(&record)
+                && notify_due(last_notified, acknowledged, chrono::Utc::now(), self.cooldown);
             // A look-up made for this version of the source stays: this pass
             // did not repeat it.
             let waits = self.again.get(key).is_some_and(|(version, at)| *version == finding.looked_up_for && *at > std::time::Instant::now());

@@ -2,8 +2,9 @@
 //!
 //! The review lives in the alert's own record under `Review`, so that a change
 //! and its history are one write. Its `revision` counts reviews only: the
-//! worker writes the record every pass. Claiming silences nothing, and only an
-//! alert that was resolved and opens again is unacknowledged again.
+//! worker writes the record every pass. Claiming silences nothing. Resolving
+//! does: no message is sent for the alert until something new opens it again.
+//! That is not an acknowledgement, which stays an action of its own.
 
 use axum::{
     extract::{Path, Query, State},
@@ -75,6 +76,9 @@ pub struct Entry {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub evidence: Vec<Evidence>,
     pub occurrence: u64,
+    /// This step stopped the messages: it resolved the alert.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub silenced: bool,
     /// The caller's id of the change: the same one again writes nothing.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub request: String,
@@ -182,6 +186,12 @@ pub(crate) fn reopen<K: Kind>(record: &mut Value, seen: &Finding<K>, watching_si
     true
 }
 
+/// Whether no message is sent for the alert: it is resolved, whatever its cause
+/// does, until [`reopen`] finds something new.
+pub(crate) fn silences(record: &Value) -> bool {
+    Review::of(record).state == RESOLVED
+}
+
 /// What `/api/v1/alerts` gives of a row's review: where it stands, and for an
 /// administrator who holds it. The history is on the alert's own page.
 pub(crate) fn row_view(row: &mut Value, viewer: bool) {
@@ -203,8 +213,11 @@ fn state_label(state: &str) -> &'static str {
     }
 }
 
-fn action_label(action: &str) -> &'static str {
-    match action {
+fn action_label(entry: &Entry) -> &'static str {
+    if entry.silenced {
+        return "Resolved it; quiet until there is new evidence";
+    }
+    match entry.action.as_str() {
         "claim" => "Took it",
         "takeover" => "Took it over",
         "assign" => "Assigned it",
@@ -402,6 +415,7 @@ fn apply(review: &Review, caller: &Caller, change: &Change, assignee: Option<&Ca
     next.record(
         Entry {
             action: action.to_string(),
+            silenced: action == "resolve",
             by: caller.username.clone(),
             by_subject: caller.subject.clone(),
             previous_owner,
@@ -450,7 +464,7 @@ pub struct Actor {
 #[utoipa::path(
     post,
     path = "/api/v1/alerts/{key}/review",
-    summary = "Claim, hand over, release, resolve or open again an alert's review (APIARY#4709). Silences nothing.",
+    summary = "Claim, hand over, release, resolve or open again an alert's review (APIARY#4709). Resolving keeps the alert quiet until there is new evidence; nothing else silences it.",
     params(("key" = String, Path, description = "The alert's key.")),
     request_body = inline(serde_json::Value),
     responses(
@@ -536,6 +550,9 @@ async fn changed(state: &AppState, caller: &Caller, key: &str, change: &mut Chan
                     if !next.owner.is_empty() {
                         fields.push(format!("to:{}", next.owner));
                     }
+                    if entry.silenced {
+                        fields.push("silenced".into());
+                    }
                     log(state, caller, &entry.action, fields, next.revision, "success");
                 }
                 return Ok(next);
@@ -558,12 +575,16 @@ pub(crate) async fn view(state: &AppState, record: &Value, reader: Option<&Verif
 }
 
 fn standing(review: &Review, time: &TimeDisplay) -> Value {
-    json!({
+    let mut shown = json!({
         "state": review.state,
         "state_label": state_label(&review.state),
         "occurrence": review.occurrence,
         "since_label": review.since.map(|at| time.absolute(&at.to_rfc3339())),
-    })
+    });
+    if review.state == RESOLVED {
+        shown["quiet"] = json!("No message is sent for it until there is new evidence.");
+    }
+    shown
 }
 
 /// What the caller may do now, and whether it asks for a reason.
@@ -600,7 +621,7 @@ async fn admin_view(state: &AppState, review: &Review, subject: &str, time: &Tim
         let mut row = json!({
             "at_label": entry.at.map(|at| time.absolute(&at.to_rfc3339())),
             "action": entry.action,
-            "label": action_label(&entry.action),
+            "label": action_label(entry),
             "by": entry.by,
             "owner": entry.owner,
             "previous_owner": entry.previous_owner,

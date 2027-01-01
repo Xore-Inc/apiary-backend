@@ -41,6 +41,8 @@ const MUTE_BY: &str = "apiary-backend";
 const MUTE_HOURS: i64 = 48;
 /// The creator of the silence that stands for one maintenance window.
 const WINDOW_BY: &str = "apiary-backend-window";
+/// The creator of the silence that stands for one feed's resolved alert.
+const RESOLVED_BY: &str = "apiary-backend-resolved";
 const ALERT_NAME: &str = "IngestStalled";
 const SEND_EVERY: Duration = Duration::from_secs(60);
 /// How long a firing alert stays open in Alertmanager without a refresh.
@@ -377,6 +379,46 @@ async fn window_silences(client: &reqwest::Client, url: &str, windows: &[Window]
     Ok(())
 }
 
+/// A silence in Alertmanager for each feed whose dashboard alert is resolved,
+/// and none for one that is open again (APIARY#4709: resolved stays quiet).
+async fn resolved_silences(es: &Es, client: &reqwest::Client, url: &str, now: DateTime<Utc>) -> anyhow::Result<()> {
+    let mut wanted = Vec::new();
+    for record in lifecycles(es).await? {
+        let key = crate::finding::Finding::new(AlertKind::IngestLag, &record.feed).key();
+        if es.get_doc(crate::worker::ALERT_INDEX, &key).await?.is_some_and(|alert| crate::alert_review::silences(&alert)) {
+            wanted.push(record.code);
+        }
+    }
+    let silences: Vec<Value> = client.get(format!("{url}/api/v2/silences")).send().await?.error_for_status()?.json().await?;
+    let mine: Vec<&Value> = silences.iter().filter(|s| s["createdBy"] == RESOLVED_BY && s["status"]["state"] != "expired").collect();
+    let lasts = |silence: &Value| {
+        let ends = silence["endsAt"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok());
+        ends.is_some_and(|at| at.with_timezone(&Utc) - now > chrono::Duration::hours(MUTE_HOURS / 2))
+    };
+    for code in &wanted {
+        if mine.iter().any(|s| s["comment"] == code.as_str() && lasts(s)) {
+            continue;
+        }
+        let matcher = |name: &str, value: &str| json!({"name": name, "value": value, "isRegex": false, "isEqual": true});
+        let silence = json!({
+            "matchers": [matcher("alertname", ALERT_NAME), matcher("feed", code)],
+            "startsAt": stamp(now),
+            "endsAt": stamp(now + chrono::Duration::hours(MUTE_HOURS)),
+            "createdBy": RESOLVED_BY,
+            "comment": code,
+        });
+        client.post(format!("{url}/api/v2/silences")).json(&silence).send().await?.error_for_status()?;
+    }
+    for silence in mine {
+        if !wanted.iter().any(|code| silence["comment"] == code.as_str()) {
+            if let Some(id) = silence["id"].as_str().and_then(silence_id) {
+                client.delete(format!("{url}/api/v2/silence/{id}")).send().await?.error_for_status()?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Posts the recorded state once, unless sending is suppressed.
 async fn send(es: &Es, client: &reqwest::Client, url: &str) -> anyhow::Result<()> {
     let (settings, _) = settings(es).await?;
@@ -390,6 +432,9 @@ async fn send(es: &Es, client: &reqwest::Client, url: &str) -> anyhow::Result<()
             }
         }
         Err(error) => tracing::warn!(%error, "maintenance windows could not be read"),
+    }
+    if let Err(error) = resolved_silences(es, client, url, now).await {
+        tracing::warn!(%error, "resolved alerts could not be applied in Alertmanager");
     }
     if suppression(&settings).is_some() {
         return mute(client, url, now).await;
