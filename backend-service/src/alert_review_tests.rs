@@ -115,6 +115,9 @@ fn a_condition_without_events_opens_it_again_only_after_it_was_gone() {
     // A worker that was not running has not seen it gone.
     assert!(!reopen(&mut resolved_record(decided, gone), &finding, now - chrono::Duration::minutes(2), now));
     assert!(reopen(&mut resolved_record(decided, gone), &finding, watching, now));
+    // A worker a few passes old has seen what lasts: what it only now sees is
+    // back. A resolved alert is quiet, so missing this would miss the outage.
+    assert!(reopen(&mut resolved_record(decided, gone), &finding, now - chrono::Duration::minutes(10), now));
 }
 
 fn app(url: &str, user: &Signer) -> axum::Router {

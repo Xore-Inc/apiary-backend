@@ -1007,7 +1007,7 @@ mod tests {
         let es = Es::connect(&store.url).unwrap();
         let (url, held) = fake_alertmanager().await;
         observe(&es, "sensor", "f1", 2, 2, 1).await;
-        let key = crate::finding::Finding::new(AlertKind::IngestLag, "sensor").key();
+        let key = crate::alert_findings::ingest_lag("sensor", &[], 2).key();
         let review = |state: &str| store.put(crate::worker::ALERT_INDEX, &key, json!({"Key": key, "Review": {"state": state}}));
         let mine = || held.lock().unwrap().iter().filter(|s| s["createdBy"] == "apiary-backend-resolved").cloned().collect::<Vec<_>>();
 
@@ -1017,6 +1017,10 @@ mod tests {
         let silences = mine();
         assert_eq!(silences.len(), 1, "one silence, not one a pass: {silences:?}");
         assert!(silences[0]["matchers"].to_string().contains("\"f1\""), "{silences:?}");
+        // It is the backend's own: the page explains the feed, not a silence
+        // somebody would have to end.
+        assert!(service(Some(&url)).await.1.is_empty());
+        assert_eq!(resolved_codes(&es, &lifecycles(&es).await.unwrap()).await.unwrap(), ["f1"]);
 
         review("unassigned");
         send(&es, &client(), &url).await.unwrap();
