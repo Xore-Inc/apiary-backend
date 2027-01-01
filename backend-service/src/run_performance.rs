@@ -13,7 +13,7 @@ use axum::{Extension, Json};
 use chrono::{DateTime, Duration, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::run_attempts::Attempt;
 use crate::trust::VerifiedActor;
@@ -26,6 +26,7 @@ enum SplitBy {
     Nothing,
     Recipe,
     Kind,
+    Size,
 }
 
 #[derive(Deserialize, Default, Debug)]
@@ -146,13 +147,35 @@ struct Group {
     total: Spans,
 }
 
-fn split_value(run: &WorkbenchRun, by: SplitBy) -> String {
-    match by {
+/// The size bands of the split by sample size, smallest first, each with the
+/// size it starts below.
+const SIZE_BANDS: [(u64, &str); 4] = [
+    (64 << 10, "under 64 KB"),
+    (1 << 20, "64 KB to 1 MB"),
+    (10 << 20, "1 MB to 10 MB"),
+    (u64::MAX, "10 MB and more"),
+];
+
+/// A run's group within its analyzer: where it sorts, its label, and the id that
+/// keeps two selections of one name apart.
+fn split_value(run: &WorkbenchRun, by: SplitBy) -> (usize, String, String) {
+    let name = match by {
         SplitBy::Nothing => String::new(),
         SplitBy::Kind => run.payload_kind.clone(),
         SplitBy::Recipe if run.recipe_name.is_empty() => "no saved selection".into(),
-        SplitBy::Recipe => format!("{} (revision {})", run.recipe_name, run.recipe_revision),
-    }
+        SplitBy::Recipe => {
+            return (0, format!("{} (revision {})", run.recipe_name, run.recipe_revision), run.recipe_id.clone());
+        }
+        SplitBy::Size if run.url.is_some() => return (SIZE_BANDS.len() + 1, "web address".into(), String::new()),
+        SplitBy::Size => match run.payload_bytes {
+            None => return (SIZE_BANDS.len(), "size not recorded".into(), String::new()),
+            Some(bytes) => {
+                let at = SIZE_BANDS.iter().position(|(below, _)| bytes < *below).unwrap_or(SIZE_BANDS.len() - 1);
+                return (at, SIZE_BANDS[at].1.into(), String::new());
+            }
+        },
+    };
+    (0, name, String::new())
 }
 
 fn add_attempt(group: &mut Group, attempt: &Attempt) {
@@ -183,7 +206,7 @@ fn add_attempt(group: &mut Group, attempt: &Attempt) {
 
 /// The answer over `runs`, which the caller has already scoped.
 fn answer(runs: &[WorkbenchRun], window: &Window, by: SplitBy) -> Value {
-    let mut groups: BTreeMap<(String, String), Group> = BTreeMap::new();
+    let mut groups: BTreeMap<(String, (usize, String, String)), Group> = BTreeMap::new();
     let mut first_result = Spans::default();
     let (mut attempts, mut without_record, mut counted_runs) = (0, 0, 0);
     for run in runs {
@@ -222,9 +245,19 @@ fn answer(runs: &[WorkbenchRun], window: &Window, by: SplitBy) -> Value {
             }
         }
     }
+    // Selections that share a label are numbered, the same in every analyzer's rows.
+    let mut same_label: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (_, (_, label, id)) in groups.keys() {
+        same_label.entry(label.clone()).or_default().insert(id.clone());
+    }
     let rows: Vec<Value> = groups
         .into_iter()
-        .map(|((analyzer_id, split), g)| {
+        .map(|((analyzer_id, (_, label, id)), g)| {
+            let ids = &same_label[&label];
+            let split = match ids.iter().position(|other| *other == id) {
+                Some(at) if ids.len() > 1 => format!("{label}, selection {} of {}", at + 1, ids.len()),
+                _ => label,
+            };
             json!({
                 "analyzer_id": analyzer_id,
                 "display_name": if g.name.is_empty() { analyzer_id.clone() } else { g.name },
@@ -256,7 +289,7 @@ fn answer(runs: &[WorkbenchRun], window: &Window, by: SplitBy) -> Value {
         ("since" = inline(Option<String>), Query, description = "Attempts queued in this window: `all`, or a duration such as `24h` or `7d`. from/to replace it."),
         ("from" = inline(Option<String>), Query, description = "Window start, RFC 3339, inclusive."),
         ("to" = inline(Option<String>), Query, description = "Window end, RFC 3339, exclusive."),
-        ("by" = inline(Option<String>), Query, description = "Split each analyzer further: `recipe` (saved selection and its revision) or `kind` (payload kind)."),
+        ("by" = inline(Option<String>), Query, description = "Split each analyzer further: `recipe` (saved selection and its revision), `kind` (payload kind) or `size` (sample size band)."),
         ("X-Actor-Username" = inline(String), Header, description = "Operator identity the BFF forwards. The caller's own runs; a verified administrator's include every account's."),
     ),
     responses(
@@ -281,7 +314,8 @@ pub async fn performance(
         "" => SplitBy::Nothing,
         "recipe" => SplitBy::Recipe,
         "kind" => SplitBy::Kind,
-        _ => return Err((StatusCode::BAD_REQUEST, "by takes recipe or kind".into())),
+        "size" => SplitBy::Size,
+        _ => return Err((StatusCode::BAD_REQUEST, "by takes recipe, kind or size".into())),
     };
     // By the run's own scope, archived ones too. Not by the window: an attempt
     // is retried after its run was made.

@@ -550,6 +550,57 @@ pub struct ReputationQuery {
     pub tz: Option<String>,
 }
 
+/// What the answers of one request share: the services there are, the review
+/// windows and the reader's clock.
+pub(crate) struct Assessor {
+    meta_rows: Vec<Value>,
+    policy: relevance::Policy,
+    now: DateTime<Utc>,
+    pub(crate) clock: crate::display::TimeDisplay,
+}
+
+impl Assessor {
+    pub(crate) async fn load(state: &AppState, subject: Option<&str>, tz: Option<&str>) -> Self {
+        let (meta, config, clock) = futures::join!(
+            state.es.search_index(&[META_INDEX], json!({"size": 100, "_source": ["source", "types", "status"]})),
+            crate::config::load_config(state),
+            crate::preferences::time_display(state, subject, tz)
+        );
+        let config = config.unwrap_or_else(|error| {
+            tracing::warn!(%error, "reputation: dashboard configuration unreadable, using the default review windows");
+            None
+        });
+        let meta_rows = meta.map(|r| hits(&r)).unwrap_or_else(|error| {
+            tracing::debug!(%error, "source freshness rows unreadable");
+            vec![]
+        });
+        Self { meta_rows, policy: relevance::Policy::from_config(&config.unwrap_or(Value::Null)), now: Utc::now(), clock }
+    }
+
+    /// The row of each value some source knows, and whether every source was read in full.
+    pub(crate) async fn rows(&self, state: &AppState, kind: Kind, values: &[String]) -> (serde_json::Map<String, Value>, bool) {
+        let Read { rows: mut found, answered, whole } = read(state, kind, values).await;
+        let beside = relevance::beside(state, kind, values, whole).await;
+        // A withdrawn indicator may have no row left.
+        for value in relevance::withdrawn(kind, values, &beside) {
+            found.entry(value).or_insert_with(nothing_known);
+        }
+        if answered {
+            mark_not_looked_up(kind, values, &providers(kind, &self.meta_rows), &mut found);
+        }
+        let rows = found
+            .into_iter()
+            .map(|(value, rep)| {
+                let relevance = relevance::assess(kind, &value, &rep, &beside, &self.policy, self.now, &self.clock);
+                let mut row = serde_json::to_value(rep).unwrap_or(Value::Null);
+                row["relevance"] = json!(relevance);
+                (value, row)
+            })
+            .collect();
+        (rows, whole)
+    }
+}
+
 #[utoipa::path(get, path = "/api/v1/reputation", summary = "Reputation of IP addresses, payload SHA-256 hashes, domains, captured URLs and networks: every upstream feed and lookup service that knows them (#4339).",
     params(
         ("ips" = inline(Option<String>), Query, description = "Comma-separated IP addresses, at most 100."),
@@ -565,21 +616,7 @@ pub struct ReputationQuery {
     ), security(("serviceToken" = [])))]
 pub async fn reputation(State(state): State<AppState>, verified: Option<Extension<VerifiedActor>>, Query(query): Query<ReputationQuery>) -> Result<Json<Value>, (StatusCode, String)> {
     let subject = verified.as_ref().map(|Extension(actor)| actor.subject.as_str());
-    let (meta, config, clock) = futures::join!(
-        state.es.search_index(&[META_INDEX], json!({"size": 100, "_source": ["source", "types", "status"]})),
-        crate::config::load_config(&state),
-        crate::preferences::time_display(&state, subject, query.tz.as_deref())
-    );
-    let config = config.unwrap_or_else(|error| {
-        tracing::warn!(%error, "reputation: dashboard configuration unreadable, using the default review windows");
-        None
-    });
-    let policy = relevance::Policy::from_config(&config.unwrap_or(Value::Null));
-    let now = Utc::now();
-    let meta_rows = meta.map(|r| hits(&r)).unwrap_or_else(|error| {
-        tracing::debug!(%error, "source freshness rows unreadable");
-        vec![]
-    });
+    let assessor = Assessor::load(&state, subject, query.tz.as_deref()).await;
     let mut rows = serde_json::Map::new();
     let mut not_asked = Vec::new();
     for (kind, raw) in [(Kind::Ip, &query.ips), (Kind::Sha256, &query.hashes), (Kind::Domain, &query.domains), (Kind::Url, &query.url), (Kind::Asn, &query.asns)] {
@@ -596,21 +633,7 @@ pub async fn reputation(State(state): State<AppState>, verified: Option<Extensio
         if values.is_empty() {
             continue;
         }
-        let Read { rows: mut found, answered, whole } = read(&state, kind, &values).await;
-        let beside = relevance::beside(&state, kind, &values, whole).await;
-        // A withdrawn indicator may have no row left.
-        for value in relevance::withdrawn(kind, &values, &beside) {
-            found.entry(value).or_insert_with(nothing_known);
-        }
-        if answered {
-            mark_not_looked_up(kind, &values, &providers(kind, &meta_rows), &mut found);
-        }
-        for (value, rep) in found {
-            let relevance = relevance::assess(kind, &value, &rep, &beside, &policy, now, &clock);
-            let mut row = serde_json::to_value(rep).unwrap_or(Value::Null);
-            row["relevance"] = json!(relevance);
-            rows.insert(value, row);
-        }
+        rows.extend(assessor.rows(&state, kind, &values).await.0);
     }
     Ok(Json(json!({"checked_at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true), "rows": rows, "not_asked": not_asked})))
 }

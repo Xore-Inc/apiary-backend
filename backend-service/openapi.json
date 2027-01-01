@@ -1458,7 +1458,7 @@
             }
           },
           {
-            "description": "Split each analyzer further: `recipe` (saved selection and its revision) or `kind` (payload kind).",
+            "description": "Split each analyzer further: `recipe` (saved selection and its revision), `kind` (payload kind) or `size` (sample size band).",
             "in": "query",
             "name": "by",
             "required": false,
@@ -3878,7 +3878,7 @@
             "serviceToken": []
           }
         ],
-        "summary": "One CAPE analysis run.",
+        "summary": "One CAPE analysis run. `coverage` says what its record proves apart from the verdict: `[{id, label, state, state_label, detail, source, at}]`, as in the run viewer (APIARY#4723).",
         "tags": [
           "analysis"
         ]
@@ -5893,6 +5893,83 @@
         "summary": "Every record that shares one community_id flow hash.",
         "tags": [
           "investigate"
+        ]
+      }
+    },
+    "/api/v1/context": {
+      "get": {
+        "operationId": "get_api_v1_context",
+        "parameters": [
+          {
+            "description": "Comma-separated `ip:…`, `domain:…` or `sha256:…`; a bare value is read by its form. The first 100 different values are answered.",
+            "in": "query",
+            "name": "values",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "`clue` answers in the shape of Clue's bulk enrichment (`{type: {value: {source: {error, items}}}}`) instead. Clue asks for a confidence: a count of ours is 1, a source's opinion 0.5, as the sources give none.",
+            "in": "query",
+            "name": "format",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The browser's time zone, for the times in the labels; a zone set in the preferences wins.",
+            "in": "query",
+            "name": "tz",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "`{checked_at, runs_scope (own|all|none), rows: [{inputs, kind, value, outcome (known|no_record|incomplete|not_answered), outcome_label, sightings, alerts, runs, opinions}]}`, one row per different value in the order asked. Each part is `{state (found|none|unavailable|not_applicable), label, count, last_at, href}`; `sightings` also has `first_at` and `sensors`, `opinions` also `{level, outdated, complete, sources: [{source, kind, verdict, summary, looked_up_at}], not_looked_up, relevance}`. Sightings are our own observations, opinions the sources' assertions, relevance our interpretation of them. A row that is `not_answered` has no parts."
+          },
+          "400": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Too many entries, or no such format."
+          },
+          "401": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "What this installation already knows about several addresses, domains and checksums, in one call (APIARY#4725). Nothing is looked up outside.",
+        "tags": [
+          "other"
         ]
       }
     },
@@ -11285,6 +11362,53 @@
         ]
       }
     },
+    "/api/v1/mail-attachments": {
+      "get": {
+        "operationId": "get_api_v1_mail_attachments",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "`{mails, read, unreadable, with_attachments, attachments, left_out, distinct, states: [{state, label, count}], compared, stored, stored_percent, from, to}`. `compared` leaves out parts that cannot answer: empty ones, those of a cut message, and all when the inventory could not be read. `stored_percent` is null when nothing was compared. `read` below `mails`: only the newest were read."
+          },
+          "401": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "The stored mail could not be read."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "How many attachments of all stored mail the payload inventory holds (APIARY#4716). Administrators. Counted when it is asked for, nothing is stored.",
+        "tags": [
+          "other"
+        ]
+      }
+    },
     "/api/v1/mail/{session_id}": {
       "get": {
         "operationId": "get_api_v1_mail__session_id_",
@@ -13236,7 +13360,7 @@
                 "schema": {}
               }
             },
-            "description": "Success: `{sha256, direction, rows: [{sha256, kind, run, run_id, at, analyzer_version, evidence, operation, name, path, size, pid, same_as_parent?}], next, truncated}`. `sha256` of a row is the other end of the link, null for a run that opened a URL."
+            "description": "Success: `{sha256, direction, rows: [{sha256, kind, run, run_id, at, analyzer_version, evidence, operation, name, path, size, pid, process, reported_by, same_as_parent?}], next, truncated}`. `reported_by` is `host` or `guest`. `sha256` of a row is the other end of the link, null for a run that opened a URL."
           },
           "400": {
             "content": {

@@ -96,10 +96,35 @@ fn without_a_receipt_it_stays_unmeasured() {
     track(&mut r, t(66), nothing, |_| None);
     assert_eq!(states(&r)[0].1, UNMEASURED);
     assert!(!r.cleanup_pending);
-    let mut cape = run("cape");
-    end(&mut cape, "completed", "");
-    track(&mut cape, t(5), nothing, |_| None);
-    assert_eq!(states(&cape)[0].1, UNMEASURED);
+}
+
+/// apiary-sandbox#58: CAPE results name no job, so its receipt is named after
+/// the sample and lies in the CAPE results.
+#[test]
+fn a_cape_receipt_is_found_under_the_samples_name() {
+    let sha = "c".repeat(64);
+    let job = format!("cape-{sha}");
+    assert!(matches!(crate::run_zip::job_root(&job), crate::host_fs::Root::CapeResults));
+    for by_target in [true, false] {
+        let mut r = run("cape");
+        if by_target {
+            r.children[0].target_hash = sha.clone();
+        } else {
+            r.payload_sha256 = sha.clone();
+        }
+        end(&mut r, "completed", "");
+        track(&mut r, t(5), nothing, |_| None);
+        assert_eq!(states(&r), [("completed", PENDING)]);
+        track(&mut r, t(7), nothing, |asked| (asked == job).then(|| receipt(&job, 6, false)));
+        assert_eq!(states(&r), [("completed", FAILED)]);
+        assert_eq!(r.attempt_log[0].job, "", "a receipt names no job of the run");
+    }
+    let mut silent = run("cape");
+    silent.payload_sha256 = sha.clone();
+    end(&mut silent, "completed", "");
+    track(&mut silent, t(5), nothing, |_| None);
+    track(&mut silent, t(66), nothing, |_| None);
+    assert_eq!(states(&silent)[0].1, UNMEASURED);
 }
 
 #[test]
@@ -181,10 +206,20 @@ fn a_receipt_that_is_not_plain_is_not_read() {
         json!({"version": 1, "job": "j", "run_id": "run_b", "checked_at": at(1), "checks": {"a": true}}),
         json!({"version": 1, "job": "j", "attempt": 2, "checked_at": at(1), "checks": {"a": true}}),
     ] {
-        assert_eq!(from_receipt(&bad, "j", "run_a", 1), None, "{bad}");
+        assert_eq!(from_receipt(&bad, "j", "run_a", 1, &at(0)), None, "{bad}");
     }
     let odd = json!({"version": 1, "job": "j", "checked_at": at(1), "checks": {"a": "true"}});
-    assert_eq!(from_receipt(&odd, "j", "run_a", 1).unwrap().state, FAILED);
+    assert_eq!(from_receipt(&odd, "j", "run_a", 1, &at(0)).unwrap().state, FAILED);
+}
+
+/// A receipt without a run or an attempt fits every attempt of the sample by name.
+#[test]
+fn a_receipt_from_before_the_attempt_is_not_its_own() {
+    let plain = json!({"version": 1, "job": "j", "checked_at": at(5), "checks": {"a": true}});
+    assert_eq!(from_receipt(&plain, "j", "run_a", 2, &at(6)), None);
+    for queued in [5, 4] {
+        assert_eq!(from_receipt(&plain, "j", "run_a", 2, &at(queued)).unwrap().state, PASSED, "{queued}");
+    }
 }
 
 fn report(minute: i64, verified: bool, drops: u64) -> ReadinessReport {

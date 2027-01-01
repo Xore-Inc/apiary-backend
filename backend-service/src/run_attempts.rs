@@ -89,14 +89,9 @@ pub struct Attempt {
     pub cleanup: Cleanup,
 }
 
-/// The routes that start a guest. `None`: this route has none to clean up.
-/// `Some(false)`: its host does not write receipts.
-fn guest_route(analyzer_id: &str) -> Option<bool> {
-    match analyzer_id {
-        "linux-sandbox" | "windows-sandbox" | "browser-check" | "windows-ghosts" => Some(true),
-        "cape" => Some(false),
-        _ => None,
-    }
+/// The routes that start a guest, each of whose hosts writes a receipt.
+fn guest_route(analyzer_id: &str) -> bool {
+    matches!(analyzer_id, "linux-sandbox" | "windows-sandbox" | "browser-check" | "windows-ghosts" | "cape")
 }
 
 fn time(text: &str) -> Option<DateTime<Utc>> {
@@ -111,7 +106,7 @@ pub fn admission(child: &WorkbenchChild, report: Option<&ReadinessReport>, now: 
         decision: if admitted { "admitted" } else { "refused" }.into(),
         ..Default::default()
     };
-    if guest_route(route).is_none() {
+    if !guest_route(route) {
         out.observation = NOT_APPLICABLE.into();
         out.isolation = NOT_APPLICABLE.into();
         return out;
@@ -256,6 +251,14 @@ pub fn track(
         .map(|a| run.attempt_log.iter().find(|b| b.analyzer_id == a.analyzer_id && b.number == a.number + 1).map(|b| b.queued_at.clone()))
         .collect();
     let id = run.id.clone();
+    // A CAPE result names no job: its receipt is named after the sample.
+    let cape_receipt = run
+        .children
+        .iter()
+        .find(|c| c.analyzer_id == "cape")
+        .map(|c| if c.target_hash.is_empty() { &run.payload_sha256 } else { &c.target_hash })
+        .filter(|sha| !sha.is_empty())
+        .map(|sha| format!("cape-{sha}"));
     for (attempt, until) in run.attempt_log.iter_mut().zip(next_queued) {
         if attempt.cleanup.state != PENDING {
             continue;
@@ -266,8 +269,12 @@ pub fn track(
                 attempt.job = result["job"].as_str().unwrap_or("").to_string();
             }
         }
-        let read = Some(attempt.job.as_str()).filter(|job| !job.is_empty()).and_then(&receipt);
-        if let Some(cleanup) = read.and_then(|value| from_receipt(&value, &attempt.job, &id, attempt.number)) {
+        let job = match &cape_receipt {
+            Some(job) if attempt.analyzer_id == "cape" => job.as_str(),
+            _ => attempt.job.as_str(),
+        };
+        let read = Some(job).filter(|job| !job.is_empty()).and_then(&receipt);
+        if let Some(cleanup) = read.and_then(|value| from_receipt(&value, job, &id, attempt.number, &attempt.queued_at)) {
             attempt.cleanup = cleanup;
         } else if time(&attempt.finished_at).is_none_or(|end| now > end + RECEIPT_WAIT) {
             attempt.cleanup = Cleanup {
@@ -298,30 +305,32 @@ fn take_host_times(attempt: &mut Attempt, result: &Value, now: DateTime<Utc>) {
 }
 
 fn cleanup_at_end(attempt: &Attempt) -> Cleanup {
-    let (state, reason) = match guest_route(&attempt.analyzer_id) {
-        None => (NOT_APPLICABLE, "this analyzer starts no guest"),
+    let (state, reason) = if !guest_route(&attempt.analyzer_id) {
+        (NOT_APPLICABLE, "this analyzer starts no guest")
+    } else if attempt.started_at.is_empty()
+        && attempt.job.is_empty()
+        && matches!(attempt.state.as_str(), "cancelled" | "skipped" | "timed_out")
+    {
         // Given up while it was still waiting: the request was withdrawn.
-        Some(_)
-            if attempt.started_at.is_empty()
-                && attempt.job.is_empty()
-                && matches!(attempt.state.as_str(), "cancelled" | "skipped" | "timed_out") =>
-        {
-            (NOT_APPLICABLE, "no guest was started")
-        }
-        Some(false) => (UNMEASURED, "this route does not report its clean-up"),
-        Some(true) => (PENDING, "waiting for the host's clean-up check"),
+        (NOT_APPLICABLE, "no guest was started")
+    } else {
+        (PENDING, "waiting for the host's clean-up check")
     };
     Cleanup { state: state.into(), reason: reason.into(), ..Default::default() }
 }
 
 /// The outcome a receipt proves, or None when it is not this attempt's.
-fn from_receipt(value: &Value, job: &str, run_id: &str, number: i64) -> Option<Cleanup> {
+fn from_receipt(value: &Value, job: &str, run_id: &str, number: i64, queued_at: &str) -> Option<Cleanup> {
     let other_run = value["run_id"].as_str().is_some_and(|id| !id.is_empty() && id != run_id);
     let other_attempt = value["attempt"].as_i64().is_some_and(|n| n > 0 && n != number);
     if value["version"].as_i64() != Some(1) || value["job"].as_str() != Some(job) || other_run || other_attempt {
         return None;
     }
-    let checked_at = time(value["checked_at"].as_str()?)?.to_rfc3339();
+    let checked_at = time(value["checked_at"].as_str()?)?;
+    // A receipt that names no run is an earlier attempt's when it is older.
+    if time(queued_at).is_some_and(|queued| checked_at < queued) {
+        return None;
+    }
     let checks = value["checks"].as_object().filter(|c| !c.is_empty() && c.len() <= MAX_CHECKS)?;
     let mut failed: Vec<&str> = Vec::new();
     for (name, passed) in checks {
@@ -336,7 +345,7 @@ fn from_receipt(value: &Value, job: &str, run_id: &str, number: i64) -> Option<C
         true => (PASSED, String::new()),
         false => (FAILED, format!("not confirmed: {}", failed.join(", ").replace('_', " "))),
     };
-    Some(Cleanup { state: state.into(), checked_at, reason })
+    Some(Cleanup { state: state.into(), checked_at: checked_at.to_rfc3339(), reason })
 }
 
 #[cfg(test)]
