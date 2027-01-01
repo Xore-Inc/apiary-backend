@@ -99,6 +99,7 @@ pub mod keyset_cursor;
 pub mod health;
 pub mod host_fs;
 pub mod host_gateway;
+mod http_patterns;
 pub mod isolate;
 pub mod honeyfs_implant;
 pub mod investigate;
@@ -1350,6 +1351,7 @@ fn routes_of_the_charts(routes: ContractRouter) -> ContractRouter {
         // #1736/#1739: two surfaces for data that currently has no view at all.
         .routes(utoipa_axum::routes!(charts::ics_functions))
         .routes(utoipa_axum::routes!(charts::decoy_requests))
+        .routes(utoipa_axum::routes!(http_patterns::request_patterns))
         // #1765: the wire-tuple join in use -- Traefik requests meeting the
         // ClientHello fingerprints only the passive sniffer can see.
         .routes(utoipa_axum::routes!(charts::decoy_client_fingerprints))
