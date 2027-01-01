@@ -311,8 +311,9 @@ pub async fn summary(State(state): State<AppState>) -> Result<Json<Value>, (Stat
         for hit in answer["hits"]["hits"].as_array().into_iter().flatten() {
             let mail = &hit["_source"];
             read += 1;
-            match base64::engine::general_purpose::STANDARD.decode(mail["eml_base64"].as_str().unwrap_or("")) {
-                Ok(raw) if !raw.is_empty() => found.push((parts(&raw), cut.contains(mail["body_path"].as_str().unwrap_or("")))),
+            // A mail of no bytes is read: it has no attachment.
+            match mail["eml_base64"].as_str().and_then(|text| base64::engine::general_purpose::STANDARD.decode(text).ok()) {
+                Some(raw) => found.push((parts(&raw), cut.contains(mail["body_path"].as_str().unwrap_or("")))),
                 _ => unreadable += 1,
             }
         }
