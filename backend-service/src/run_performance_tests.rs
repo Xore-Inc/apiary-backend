@@ -101,6 +101,21 @@ fn rows_split_by_selection_revision_and_kind() {
     assert_eq!(splits(SplitBy::Kind), ["elf"]);
 }
 
+/// Two saved selections with one name and revision stay two groups, without an
+/// account's name or id; a retry stays in its run's group.
+#[test]
+fn selections_of_one_name_are_not_one_group() {
+    let mut quick = run(0, vec![attempt(1, 0, Some(1), Some(2), "failed"), attempt(2, 3, Some(4), Some(5), "completed")]);
+    let mut slow = run(0, vec![attempt(1, 0, Some(1), Some(1001), "completed")]);
+    for (run, id) in [(&mut quick, "recipe_a"), (&mut slow, "recipe_b")] {
+        (run.recipe_id, run.recipe_name, run.recipe_revision) = (id.into(), "Quick".into(), 1);
+    }
+    let rows = answer(&[slow.clone(), quick.clone()], &ALWAYS, SplitBy::Recipe)["rows"].clone();
+    let shown: Vec<_> = rows.as_array().unwrap().iter().map(|r| (r["split"].as_str().unwrap(), r["attempts"].as_u64().unwrap(), r["retries"].as_u64().unwrap())).collect();
+    assert_eq!(shown, [("Quick (revision 1), selection 1 of 2", 2, 1), ("Quick (revision 1), selection 2 of 2", 1, 0)]);
+    assert!(!rows.to_string().contains("recipe_"));
+}
+
 #[test]
 fn rows_split_by_sample_size_smallest_first() {
     let of = |bytes: Option<u64>| {
