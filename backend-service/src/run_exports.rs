@@ -183,17 +183,11 @@ impl IocSet {
                 }
                 value.to_ascii_lowercase()
             }
-            IocKind::Domain => {
-                let d = value.trim_end_matches('.').to_ascii_lowercase();
-                let ok = d.contains('.')
-                    && d.len() <= 253
-                    && d.parse::<IpAddr>().is_err()
-                    && d.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.' || b == b'_');
-                if !ok {
-                    return;
-                }
-                d
-            }
+            // What was recorded, a host or not; the lookup asks for hosts only.
+            IocKind::Domain => match crate::dns_name::classify(value).key() {
+                Some(key) => key,
+                None => return,
+            },
             IocKind::Ipv4 | IocKind::Ipv6 => match value.parse::<IpAddr>() {
                 Ok(ip) if public(ip) => {
                     let kind = if ip.is_ipv4() { IocKind::Ipv4 } else { IocKind::Ipv6 };
@@ -789,6 +783,15 @@ mod tests {
         assert_eq!(csv_field("=cmd|' /C calc'!A0"), "\"'=cmd|' /C calc'!A0\"");
         assert_eq!(csv_field("a,b"), "\"a,b\"");
         assert_eq!(csv_field("example.net"), "example.net");
+    }
+
+    #[test]
+    fn a_service_name_stays_evidence_and_an_address_is_no_domain() {
+        let mut iocs = IocSet::default();
+        for name in ["_Service._tcp.example.org", "www.example.org.", "WWW.example.org", "192.0.2.1", "www.example.org.."] {
+            iocs.add(IocKind::Domain, name, "resolved");
+        }
+        assert_eq!(iocs.done().into_iter().map(|ioc| ioc.value).collect::<Vec<_>>(), ["_service._tcp.example.org", "www.example.org"]);
     }
 
     #[test]
