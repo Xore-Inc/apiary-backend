@@ -59,6 +59,7 @@ pub enum Root {
     GhidraResults,
     RevdeckResults,
     CapeResults,
+    DocumentPages,
 }
 
 impl Root {
@@ -76,6 +77,7 @@ impl Root {
         Root::GhidraResults,
         Root::RevdeckResults,
         Root::CapeResults,
+        Root::DocumentPages,
     ];
 
     pub fn env(self) -> &'static str {
@@ -93,6 +95,7 @@ impl Root {
             Root::GhidraResults => "GHIDRA_RESULTS_DIR",
             Root::RevdeckResults => "REVDECK_RESULTS_DIR",
             Root::CapeResults => "CAPE_RESULTS_DIR",
+            Root::DocumentPages => "DOCUMENT_PAGES_DIR",
         }
     }
 

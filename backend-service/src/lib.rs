@@ -79,6 +79,7 @@ pub mod event_page;
 pub mod es_importer;
 pub mod exploits;
 mod dns_name;
+pub mod document_preview;
 pub mod domain_intel;
 pub mod feeds;
 pub mod detections;
@@ -1409,6 +1410,9 @@ fn routes_of_the_charts(routes: ContractRouter) -> ContractRouter {
         .routes(utoipa_axum::routes!(payloads_page::page))
         .routes(utoipa_axum::routes!(payload_detail::detail))
         .routes(utoipa_axum::routes!(payload_detail::raw))
+        // APIARY#4726: pictures of a document's pages.
+        .routes(utoipa_axum::routes!(document_preview::list))
+        .routes(utoipa_axum::routes!(document_preview::read))
         // apiary-dashboard#596: the Static tab's whole static analysis, one read.
         .routes(utoipa_axum::routes!(payload_static::static_analysis))
         // #4668: payloads signed with one certificate.
