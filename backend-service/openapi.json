@@ -3878,7 +3878,7 @@
             "serviceToken": []
           }
         ],
-        "summary": "One CAPE analysis run.",
+        "summary": "One CAPE analysis run. `coverage` says what its record proves apart from the verdict: `[{id, label, state, state_label, detail, source, at}]`, as in the run viewer (APIARY#4723).",
         "tags": [
           "analysis"
         ]
