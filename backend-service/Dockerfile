@@ -2,7 +2,7 @@
 # release build, then a slim runtime with just the binary. rustls-only
 # (no OpenSSL); ca-certificates + curl for TLS trust and the container
 # healthcheck.
-FROM ghcr.io/xore-inc/base-rust:1-slim-trixie@sha256:dbf73c402879e6a6db8badaa9be27e8dc1895b89c544756876f47411490d0af2 AS build
+FROM ghcr.io/xore-inc/base-rust:1-slim-trixie@sha256:197ae212c394eced7180be2dddc1850dde2e488fe38f12247973c18afe52bf2e AS build
 WORKDIR /src
 # #4995: compile the dependencies in a layer of their own. It is reused until
 # Cargo.toml, Cargo.lock or the base image changes; before, every source change
