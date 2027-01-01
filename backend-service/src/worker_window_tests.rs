@@ -340,3 +340,23 @@ async fn an_alert_resolved_while_held_is_not_in_the_windows_summary() {
     let sent = got.lock().unwrap().clone();
     assert!(sent.len() == 1 && sent[0].contains("cowrie is silent") && !sent[0].contains("dionaea"), "{sent:?}");
 }
+
+#[tokio::test]
+async fn a_condition_back_within_the_hour_is_noted_in_the_resolved_alerts_history() {
+    let store = Store::start().await;
+    let (hook, got) = webhook(200).await;
+    let mut notifier = test_notifier(&state(&store.url), &hook);
+    notifier.watching_since = chrono::Utc::now() - chrono::Duration::days(1);
+    let condition = Finding::new(AlertKind::DeadLetters, "");
+    pass(&mut notifier, std::slice::from_ref(&condition)).await;
+    let key = condition.key();
+    let mut record = store.get(ALERT_INDEX, &key);
+    let earlier = (chrono::Utc::now() - chrono::Duration::minutes(20)).to_rfc3339();
+    record["LastSeen"] = json!(earlier);
+    record["Review"] = json!({"state": "resolved", "occurrence": 1, "revision": 1, "since": earlier});
+    store.put(ALERT_INDEX, &key, record);
+
+    pass(&mut notifier, std::slice::from_ref(&condition)).await;
+    assert_eq!(got.lock().unwrap().len(), 1);
+    assert_eq!(store.get(ALERT_INDEX, &key)["Review"]["history"][0]["action"], "same-occurrence");
+}

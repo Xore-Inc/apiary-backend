@@ -250,3 +250,32 @@ async fn an_account_made_again_is_offered_once_as_it_was_seen_last() {
     let offered = crate::preferences::administrators(&state).await.unwrap();
     assert_eq!(offered, [("bob-now".to_string(), "bob".to_string())]);
 }
+
+/// Decided 1 January: gone and back within the hour is the same occurrence,
+/// and the page and the history say so.
+#[test]
+fn a_resolved_condition_back_within_the_hour_is_noted_and_stays_quiet() {
+    let now = Utc::now();
+    let decided = now - chrono::Duration::hours(3);
+    let watching = now - chrono::Duration::days(1);
+    let finding = Finding::new(AlertKind::DeadLetters, "");
+    let absent_after = chrono::Duration::minutes(3);
+    let back = |record: &mut Value, watching| back_within(record, &finding, absent_after, watching, now);
+    let minutes = |n| now - chrono::Duration::minutes(n);
+
+    // Seen a pass ago, gone for over an hour (that reopens), or a worker that
+    // was not watching all that time: nothing to note.
+    assert!(!back(&mut resolved_record(decided, minutes(1)), watching));
+    assert!(!back(&mut resolved_record(decided, minutes(90)), watching));
+    assert!(!back(&mut resolved_record(decided, minutes(20)), minutes(5)));
+
+    let mut record = resolved_record(decided, minutes(20));
+    assert!(back(&mut record, watching));
+    assert!(back(&mut record, watching), "once more");
+    let review = Review::of(&record);
+    assert_eq!((review.history.len(), review.state.as_str(), review.revision, review.since), (2, RESOLVED, 1, Some(decided)));
+    let entry = review.history.last().unwrap();
+    assert_eq!((entry.by.as_str(), action_label(entry)), ("system", "Back within an hour, counted as the same occurrence"));
+    let shown = standing(&review, &TimeDisplay::default());
+    assert!(shown["quiet"].as_str().unwrap().starts_with("It was back within an hour and counts as the same occurrence."), "{shown}");
+}
