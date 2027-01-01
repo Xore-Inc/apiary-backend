@@ -17918,6 +17918,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "Comma-separated names of the parts to read (APIARY#4683). A part that is not asked for is not read and not in the answer, so it cannot fail it. Empty: all nine.",
+            "in": "query",
+            "name": "parts",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
