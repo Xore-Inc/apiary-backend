@@ -1420,7 +1420,7 @@
             "serviceToken": []
           }
         ],
-        "summary": "Claim, hand over, release, resolve or open again an alert's review (APIARY#4709). Silences nothing.",
+        "summary": "Claim, hand over, release, resolve or open again an alert's review (APIARY#4709). Resolving keeps the alert quiet until there is new evidence; nothing else silences it.",
         "tags": [
           "stores"
         ]
