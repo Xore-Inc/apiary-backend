@@ -1,0 +1,139 @@
+{
+  "Event": {
+    "Attribute": [
+      {
+        "category": "Payload delivery",
+        "comment": "sample+dropped",
+        "disable_correlation": false,
+        "distribution": "5",
+        "timestamp": "1797124136",
+        "to_ids": true,
+        "type": "sha256",
+        "uuid": "518ebadd-c46c-55e2-ac2f-5802d211130f",
+        "value": "ef6c0e2b8f4ad1e1c3b4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f7081922"
+      },
+      {
+        "category": "Payload delivery",
+        "comment": "sample",
+        "disable_correlation": false,
+        "distribution": "5",
+        "timestamp": "1797124136",
+        "to_ids": true,
+        "type": "sha1",
+        "uuid": "d17954c0-f561-5655-85d7-21fed1b44c01",
+        "value": "ef6c0e2b8f4ad1e1c3b4d5e6f708192a3b4c5d6e"
+      },
+      {
+        "category": "Payload delivery",
+        "comment": "sample",
+        "disable_correlation": false,
+        "distribution": "5",
+        "timestamp": "1797124136",
+        "to_ids": true,
+        "type": "md5",
+        "uuid": "e64996cc-0096-5206-b30a-393849ab0704",
+        "value": "ef6c0e2b8f4ad1e1c3b4d5e6f708192a"
+      },
+      {
+        "category": "Network activity",
+        "comment": "contacted",
+        "disable_correlation": false,
+        "distribution": "5",
+        "timestamp": "1797124136",
+        "to_ids": true,
+        "type": "ip-dst",
+        "uuid": "d44b6892-a032-5c66-9f36-56e22dec4a89",
+        "value": "198.51.100.29"
+      },
+      {
+        "category": "Network activity",
+        "comment": "contacted",
+        "disable_correlation": false,
+        "distribution": "5",
+        "timestamp": "1797124136",
+        "to_ids": true,
+        "type": "ip-dst",
+        "uuid": "6cf45402-7391-55ab-9be0-93eccdf1e92c",
+        "value": "2001:db8:4729::7"
+      },
+      {
+        "category": "Network activity",
+        "comment": "asked",
+        "disable_correlation": false,
+        "distribution": "5",
+        "timestamp": "1797124136",
+        "to_ids": true,
+        "type": "domain",
+        "uuid": "58050475-c5e4-5e64-b619-73ae6f083052",
+        "value": "exchange.example.net"
+      },
+      {
+        "category": "Network activity",
+        "comment": "requested",
+        "disable_correlation": false,
+        "distribution": "5",
+        "timestamp": "1797124136",
+        "to_ids": true,
+        "type": "url",
+        "uuid": "b00fad14-6d84-59af-ab45-28143006e765",
+        "value": "http://exchange.example.net/?q='a'"
+      },
+      {
+        "category": "Artifacts dropped",
+        "comment": "created",
+        "disable_correlation": false,
+        "distribution": "5",
+        "timestamp": "1797124136",
+        "to_ids": true,
+        "type": "mutex",
+        "uuid": "c15a0ef0-b22c-50bb-afd2-aad0ff1188a9",
+        "value": "Local\\it's \"one\""
+      },
+      {
+        "category": "Persistence mechanism",
+        "comment": "written",
+        "disable_correlation": false,
+        "distribution": "5",
+        "timestamp": "1797124136",
+        "to_ids": true,
+        "type": "regkey",
+        "uuid": "bb52983e-acff-5907-a210-4f8081de0696",
+        "value": "HKEY_CURRENT_USER\\Software\\it's \"quoted\"\\Run"
+      },
+      {
+        "category": "Artifacts dropped",
+        "comment": "dropped",
+        "disable_correlation": false,
+        "distribution": "5",
+        "timestamp": "1797124136",
+        "to_ids": false,
+        "type": "filename",
+        "uuid": "e817b725-3369-52ca-83ad-57007a357b4a",
+        "value": "C:\\Users\\Public\\it's here.exe"
+      }
+    ],
+    "Orgc": {
+      "name": "APIARY",
+      "uuid": "a2f4de2d-41ab-56d1-9db1-66eb9849f630"
+    },
+    "Tag": [
+      {
+        "name": "tlp:amber"
+      },
+      {
+        "name": "mitre-attack:T1071"
+      },
+      {
+        "name": "mitre-attack:T1547.001"
+      }
+    ],
+    "analysis": "2",
+    "date": "2026-12-13",
+    "distribution": "0",
+    "info": "CAPE sandbox run: exchange.exe (Malicious activity)",
+    "published": false,
+    "threat_level_id": "1",
+    "timestamp": "1797124136",
+    "uuid": "ba8ead01-03dc-5733-bd05-504d216cea35"
+  }
+}

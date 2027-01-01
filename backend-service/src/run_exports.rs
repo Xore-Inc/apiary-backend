@@ -11,7 +11,7 @@
 //! files in `src/run_exports_golden/`, which a test here keeps equal to what
 //! this code renders.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use chrono::{DateTime, NaiveDateTime, SecondsFormat, Utc};
@@ -88,6 +88,9 @@ pub(crate) fn iocs(kind: &str, id: &str, record: &Value) -> Vec<Ioc> {
 #[derive(Default)]
 struct Facts {
     kind: String,
+    /// What the collector turned down or merged; `None` for a reduced profile,
+    /// which says itself what it left out.
+    tally: Option<Tally>,
     id: String,
     name: String,
     sha256: String,
@@ -151,66 +154,72 @@ impl IocKind {
 pub(crate) struct Ioc {
     pub(crate) kind: IocKind,
     pub(crate) value: String,
-    /// Where the record saw it: sample, target, contacted, resolved,
+    /// Where the record saw it: sample, target, contacted, what became of a
+    /// name (`dns_evidence::Seen`),
     /// requested, dropped, written, created or static (named by the static
     /// analysis only, never seen at run time).
     pub(crate) context: &'static str,
+    /// Its other roles in the same run, weaker ones later: a sample that also
+    /// dropped a copy of itself is both.
+    pub(crate) also: Vec<&'static str>,
 }
 
+/// Every context, the one that says most first. It decides which role of a
+/// value comes first, whatever order the record names them in.
+const CONTEXTS: [&str; 13] =
+    ["sample", "target", "contacted", "resolved", "answered", "simulated", "no-such-name", "asked", "requested", "dropped", "written", "created", "static"];
+/// What became of a name: one outcome, not several roles.
+const NAME_OUTCOMES: [&str; 5] = ["resolved", "answered", "simulated", "no-such-name", "asked"];
+
 impl Ioc {
+    /// Seen at run time, not only named by the static analysis.
     fn observed(&self) -> bool {
         self.context != "static"
     }
+
+    /// Its roles as one word for a table: `sample+dropped`.
+    fn roles(&self) -> String {
+        std::iter::once(self.context).chain(self.also.iter().copied()).collect::<Vec<_>>().join("+")
+    }
 }
 
-/// Collects IOCs, each (kind, value) once, the first context kept.
+/// What the collector was given and what it kept, without any value
+/// (APIARY#4729): two formats that agree say nothing about what was lost
+/// before either was written.
+#[derive(Default)]
+struct Tally {
+    submitted: usize,
+    /// Repeats of a value that is already there.
+    merged: usize,
+    rejected: BTreeMap<(IocKind, &'static str), usize>,
+}
+
+/// Collects IOCs, each (kind, value) once with every role it had.
 #[derive(Default)]
 struct IocSet {
-    seen: BTreeSet<(IocKind, String)>,
-    list: Vec<Ioc>,
+    found: BTreeMap<(IocKind, String), BTreeSet<usize>>,
+    tally: Tally,
 }
 
 impl IocSet {
     fn add(&mut self, kind: IocKind, value: &str, context: &'static str) {
         let value = value.trim();
-        let value = match kind {
-            IocKind::Sha256 | IocKind::Sha1 | IocKind::Md5 => {
-                let want = match kind {
-                    IocKind::Sha256 => 64,
-                    IocKind::Sha1 => 40,
-                    _ => 32,
-                };
-                if value.len() != want || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    return;
-                }
-                value.to_ascii_lowercase()
-            }
-            // What was recorded, a host or not; the lookup asks for hosts only.
-            IocKind::Domain => match crate::dns_name::classify(value).key() {
-                Some(key) => key,
-                None => return,
-            },
-            IocKind::Ipv4 | IocKind::Ipv6 => match value.parse::<IpAddr>() {
-                Ok(ip) if public(ip) => {
-                    let kind = if ip.is_ipv4() { IocKind::Ipv4 } else { IocKind::Ipv6 };
-                    return self.push(kind, ip.to_string(), context);
-                }
-                _ => return,
-            },
-            _ => {
-                if value.is_empty() || value.len() > 2048 || value.chars().any(char::is_control) {
-                    return;
-                }
-                value.to_string()
-            }
-        };
-        self.push(kind, value, context);
+        // A field the record leaves empty is no value that was turned down.
+        if value.is_empty() {
+            return;
+        }
+        self.tally.submitted += 1;
+        match accept(kind, value) {
+            Ok((kind, value)) => self.push(kind, value, context),
+            Err(reason) => *self.tally.rejected.entry((kind, reason)).or_default() += 1,
+        }
     }
 
     fn push(&mut self, kind: IocKind, value: String, context: &'static str) {
-        if self.seen.insert((kind, value.clone())) {
-            self.list.push(Ioc { kind, value, context });
-        }
+        let rank = CONTEXTS.iter().position(|known| *known == context).unwrap_or(CONTEXTS.len() - 1);
+        let roles = self.found.entry((kind, value)).or_default();
+        self.tally.merged += usize::from(!roles.is_empty());
+        roles.insert(rank);
     }
 
     fn add_all(&mut self, kind: IocKind, values: &[Value], context: &'static str) {
@@ -221,9 +230,42 @@ impl IocSet {
         }
     }
 
-    fn done(mut self) -> Vec<Ioc> {
-        self.list.sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.value.cmp(&b.value)));
-        self.list
+    fn done(self) -> Vec<Ioc> {
+        self.found
+            .into_iter()
+            .map(|((kind, value), ranks)| {
+                let mut outcome = false;
+                let mut roles = ranks.into_iter().map(|rank| CONTEXTS[rank]).filter(|role| !NAME_OUTCOMES.contains(role) || !std::mem::replace(&mut outcome, true));
+                Ioc { kind, value, context: roles.next().unwrap_or("static"), also: roles.collect() }
+            })
+            .collect()
+    }
+}
+
+/// The value as the exports write it, or why it is none.
+fn accept(kind: IocKind, value: &str) -> Result<(IocKind, String), &'static str> {
+    match kind {
+        IocKind::Sha256 | IocKind::Sha1 | IocKind::Md5 => {
+            let want = match kind {
+                IocKind::Sha256 => 64,
+                IocKind::Sha1 => 40,
+                _ => 32,
+            };
+            if value.len() != want || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err("not-a-hash");
+            }
+            Ok((kind, value.to_ascii_lowercase()))
+        }
+        // What was recorded, a host or not; the lookup asks for hosts only.
+        IocKind::Domain => crate::dns_name::classify(value).key().map(|name| (kind, name)).ok_or("not-a-domain-name"),
+        IocKind::Ipv4 | IocKind::Ipv6 => match value.parse::<IpAddr>() {
+            Ok(ip) if public(ip) => Ok((if ip.is_ipv4() { IocKind::Ipv4 } else { IocKind::Ipv6 }, ip.to_string())),
+            Ok(_) => Err("not-a-public-address"),
+            Err(_) => Err("not-an-address"),
+        },
+        _ if value.len() > 2048 => Err("too-long"),
+        _ if value.chars().any(char::is_control) => Err("control-characters"),
+        _ => Ok((kind, value.to_string())),
     }
 }
 
@@ -282,7 +324,8 @@ fn sandbox_facts(id: &str, record: &Value) -> Facts {
     let found = &s["iocs"];
     iocs.add_all(IocKind::Ipv4, list(found, "confirmed_remote_ips"), "contacted");
     iocs.add_all(IocKind::Ipv4, list(found, "remote_ips"), "contacted");
-    iocs.add_all(IocKind::Domain, list(found, "dns_domains"), "resolved");
+    // The record has the names only, never an answer (APIARY#4734).
+    iocs.add_all(IocKind::Domain, list(found, "dns_domains"), "asked");
     iocs.add_all(IocKind::Url, list(found, "download_urls"), "requested");
     iocs.add_all(IocKind::Ipv4, list(found, "static_remote_ips"), "static");
     iocs.add_all(IocKind::Domain, list(found, "static_dns_domains"), "static");
@@ -292,6 +335,7 @@ fn sandbox_facts(id: &str, record: &Value) -> Facts {
     }
     Facts {
         kind: "sandbox".into(),
+        tally: Some(std::mem::take(&mut iocs.tally)),
         id: id.into(),
         name: first(&[target_url, text(s, "capture_name"), text(&record["file"], "name"), &sha256]).into(),
         sha1: text(hashes, "sha1").to_ascii_lowercase(),
@@ -349,11 +393,8 @@ fn cape_facts(id: &str, record: &Value) -> Facts {
     for flow in list(net, "tcp").iter().chain(list(net, "udp")) {
         iocs.add(IocKind::Ipv4, text(flow, "dst"), "contacted");
     }
-    for d in list(net, "domains") {
-        iocs.add(IocKind::Domain, text(d, "domain"), "resolved");
-    }
-    for d in list(net, "dns") {
-        iocs.add(IocKind::Domain, text(d, "request"), "resolved");
+    for (name, seen) in crate::dns_evidence::cape_names(c) {
+        iocs.add(IocKind::Domain, name, seen.context());
     }
     for h in list(net, "http") {
         iocs.add(IocKind::Url, text(h, "uri"), "requested");
@@ -377,6 +418,7 @@ fn cape_facts(id: &str, record: &Value) -> Facts {
     }
     Facts {
         kind: "cape".into(),
+        tally: Some(std::mem::take(&mut iocs.tally)),
         id: id.into(),
         name: first(&[target_url, text(file, "name"), &sha256]).into(),
         sha1: text(file, "sha1").to_ascii_lowercase(),
@@ -436,6 +478,13 @@ impl Facts {
         first(&[&self.ended, &self.started, NO_TIME])
     }
 
+    /// Whether a consumer should look for this value: only what a malicious run
+    /// did itself. STIX and MISP both ask here, so neither turns context into
+    /// a detection the other does not make.
+    fn detects(&self, ioc: &Ioc) -> bool {
+        self.verdict == "malicious" && ioc.observed() && ioc.kind != IocKind::FilePath
+    }
+
     fn engine(&self) -> &'static str {
         if self.kind == "cape" { "CAPE sandbox" } else { "APIARY sandbox" }
     }
@@ -483,8 +532,44 @@ fn iocs_json(f: &Facts) -> Value {
         "id": f.uuid("iocs"),
         "generator": GENERATOR,
         "run": {"kind": f.kind, "id": f.id},
-        "iocs": f.iocs.iter().map(|i| json!({"type": i.kind.name(), "value": i.value, "context": i.context})).collect::<Vec<_>>(),
+        "iocs": f.iocs.iter().map(|i| {
+            let mut row = json!({"type": i.kind.name(), "value": i.value, "context": i.context});
+            if !i.also.is_empty() {
+                row["also"] = json!(i.also);
+            }
+            row
+        }).collect::<Vec<_>>(),
+        "accounting": accounting(f),
     })
+}
+
+/// How the indicators got into each format, in counts and reasons only.
+/// `MAPPING` changes when a rule here or in the two writers does.
+fn accounting(f: &Facts) -> Value {
+    const MAPPING: u32 = 1;
+    let mut omitted: BTreeMap<&str, usize> = BTreeMap::new();
+    for ioc in f.iocs.iter().filter(|ioc| !f.detects(ioc) && stix_observable(ioc).is_none()) {
+        *omitted.entry(ioc.kind.name()).or_default() += 1;
+    }
+    let detection = f.iocs.iter().filter(|ioc| f.detects(ioc)).count();
+    let context = f.iocs.len() - detection;
+    let left_out: usize = omitted.values().sum();
+    let mut out = json!({
+        "mapping": MAPPING,
+        "kept": f.iocs.len(),
+        "stix": {
+            "detection": detection,
+            "context": context - left_out,
+            "omitted": omitted.iter().map(|(kind, count)| json!({"type": kind, "reason": "not-mapped-to-stix", "count": count})).collect::<Vec<_>>(),
+        },
+        "misp": {"detection": detection, "context": context, "omitted": []},
+    });
+    if let Some(tally) = &f.tally {
+        out["submitted"] = json!(tally.submitted);
+        out["merged"] = json!(tally.merged);
+        out["rejected"] = tally.rejected.iter().map(|((kind, reason), count)| json!({"type": kind.name(), "reason": reason, "count": count})).collect();
+    }
+    out
 }
 
 /// One CSV field: quoted when it needs to be, and never read as a formula
@@ -501,7 +586,7 @@ fn csv_field(value: &str) -> String {
 fn iocs_csv(f: &Facts) -> String {
     let mut out = String::from("type,value,context\n");
     for i in &f.iocs {
-        out += &format!("{},{},{}\n", i.kind.name(), csv_field(&i.value), i.context);
+        out += &format!("{},{},{}\n", i.kind.name(), csv_field(&i.value), i.roles());
     }
     out
 }
@@ -547,7 +632,7 @@ fn text_report(f: &Facts) -> String {
     }
     out += &format!("\nIndicators of compromise ({})\n", f.iocs.len());
     for i in &f.iocs {
-        out += &format!("  {:<13}{:<10}{}\n", i.kind.name(), i.context, i.value);
+        out += &format!("  {:<12} {:<12} {}\n", i.kind.name(), i.roles(), i.value);
     }
     out += &format!("\nGenerated by {GENERATOR}; id {}.\n", f.uuid("report"));
     out
@@ -559,7 +644,11 @@ fn context_text(context: &str) -> &'static str {
         "sample" => "the submitted sample",
         "target" => "the submitted URL",
         "contacted" => "an address the run contacted",
-        "resolved" => "a name the run resolved",
+        "asked" => "a name the run asked for; no answer is recorded",
+        "no-such-name" => "a name the run asked for; the answer was that it does not exist",
+        "simulated" => "a name answered by the sandbox's simulated internet, not by the real one",
+        "answered" => "a name that got an answer; the record does not say whether from the real internet",
+        "resolved" => "a name the run asked for and got an answer to",
         "requested" => "a URL the run requested",
         "dropped" => "a file the run dropped",
         "written" => "a file the run wrote",
@@ -590,14 +679,38 @@ fn stix_pattern(ioc: &Ioc) -> Option<String> {
     })
 }
 
+/// STIX's own marking for TLP:AMBER, the restriction the MISP event is tagged
+/// with. Its id and content are fixed by the standard.
+const TLP_AMBER: &str = "marking-definition--f88d31f6-486f-44da-b317-01333bde0b82";
+/// The namespace STIX 2.1 gives for the ids of observables.
+const STIX_OBSERVABLES: [u8; 16] = [0x00, 0xab, 0xed, 0xb4, 0xaa, 0x42, 0x46, 0x6c, 0x9c, 0x01, 0xfe, 0xd2, 0x33, 0x15, 0xa9, 0xb7];
+
+/// A value as a plain observable: it says what was there and asks nobody to
+/// look for it.
+fn stix_observable(ioc: &Ioc) -> Option<Value> {
+    let hash = |name: &str| ("file", json!({"hashes": {name: ioc.value}}));
+    let (kind, mut object) = match ioc.kind {
+        IocKind::Sha256 => hash("SHA-256"),
+        IocKind::Sha1 => hash("SHA-1"),
+        IocKind::Md5 => hash("MD5"),
+        IocKind::Ipv4 => ("ipv4-addr", json!({"value": ioc.value})),
+        IocKind::Ipv6 => ("ipv6-addr", json!({"value": ioc.value})),
+        IocKind::Domain => ("domain-name", json!({"value": ioc.value})),
+        IocKind::Url => ("url", json!({"value": ioc.value})),
+        IocKind::Mutex => ("mutex", json!({"name": ioc.value})),
+        IocKind::RegistryKey => ("windows-registry-key", json!({"key": ioc.value})),
+        IocKind::FilePath => return None,
+    };
+    let id = uuid_v5(&STIX_OBSERVABLES, &object.to_string());
+    object["type"] = json!(kind);
+    object["spec_version"] = json!("2.1");
+    object["id"] = json!(format!("{kind}--{id}"));
+    Some(object)
+}
+
 fn stix_bundle(f: &Facts) -> Value {
     let time = f.time().to_string();
     let identity = format!("identity--{}", uuid_v5(&NAMESPACE, "identity:APIARY"));
-    let indicator_types = match f.verdict.as_str() {
-        "malicious" => vec!["malicious-activity"],
-        "suspicious" => vec!["anomalous-activity"],
-        _ => vec!["unknown"],
-    };
     let mut objects = vec![json!({
         "type": "identity",
         "spec_version": "2.1",
@@ -637,8 +750,31 @@ fn stix_bundle(f: &Facts) -> Value {
             "external_references": [{"source_name": "mitre-attack", "external_id": t, "url": format!("https://attack.mitre.org/techniques/{path}/")}],
         }));
     }
-    for ioc in &f.iocs {
+    // A STIX indicator is something to look for, and importers switch
+    // detection on for it. The rest are observables, with a note per role.
+    let mut roles: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    for ioc in f.iocs.iter().filter(|ioc| !f.detects(ioc)) {
+        let Some(observable) = stix_observable(ioc) else { continue };
+        roles.entry(ioc.roles()).or_default().push(observable["id"].clone());
+        objects.push(observable);
+    }
+    for (role, refs) in roles {
+        let words: Vec<&str> = role.split('+').map(context_text).collect();
+        objects.push(json!({
+            "type": "note",
+            "spec_version": "2.1",
+            "id": format!("note--{}", f.uuid(&format!("note:{role}"))),
+            "created": time,
+            "modified": time,
+            "created_by_ref": identity,
+            "abstract": role,
+            "content": format!("Context, not for detection: {}.", words.join("; also ")),
+            "object_refs": refs,
+        }));
+    }
+    for ioc in f.iocs.iter().filter(|ioc| f.detects(ioc)) {
         let Some(pattern) = stix_pattern(ioc) else { continue };
+        let words: Vec<&str> = std::iter::once(ioc.context).chain(ioc.also.iter().copied()).map(context_text).collect();
         objects.push(json!({
             "type": "indicator",
             "spec_version": "2.1",
@@ -646,9 +782,9 @@ fn stix_bundle(f: &Facts) -> Value {
             "created": time,
             "modified": time,
             "created_by_ref": identity,
-            "name": format!("{} {} ({})", ioc.kind.name(), ioc.value, ioc.context),
-            "description": format!("{} of {} by the {}: {}.", ioc.kind.name(), f.name, f.engine(), context_text(ioc.context)),
-            "indicator_types": if ioc.observed() { indicator_types.clone() } else { vec!["unknown"] },
+            "name": format!("{} {} ({})", ioc.kind.name(), ioc.value, ioc.roles()),
+            "description": format!("{} of {} by the {}: {}.", ioc.kind.name(), f.name, f.engine(), words.join("; also ")),
+            "indicator_types": ["malicious-activity"],
             "pattern": pattern,
             "pattern_type": "stix",
             "valid_from": time,
@@ -668,6 +804,21 @@ fn stix_bundle(f: &Facts) -> Value {
         "published": time,
         "object_refs": refs,
     }));
+    for object in &mut objects {
+        object["object_marking_refs"] = json!([TLP_AMBER]);
+    }
+    objects.insert(
+        0,
+        json!({
+            "type": "marking-definition",
+            "spec_version": "2.1",
+            "id": TLP_AMBER,
+            "created": "2017-01-20T00:00:00.000Z",
+            "definition_type": "tlp",
+            "name": "TLP:AMBER",
+            "definition": {"tlp": "amber"},
+        }),
+    );
     json!({"type": "bundle", "id": format!("bundle--{}", f.uuid("bundle")), "objects": objects})
 }
 
@@ -702,8 +853,8 @@ fn misp_event(f: &Facts) -> Value {
                 "type": kind,
                 "category": category,
                 "value": i.value,
-                "to_ids": f.verdict == "malicious" && i.observed() && i.kind != IocKind::FilePath,
-                "comment": i.context,
+                "to_ids": f.detects(i),
+                "comment": i.roles(),
                 "timestamp": stamp,
                 "distribution": "5",
                 "disable_correlation": false,
@@ -721,6 +872,8 @@ fn misp_event(f: &Facts) -> Value {
         "analysis": "2",
         "distribution": "0",
         "published": false,
+        // Who made it, as the STIX bundle says it.
+        "Orgc": {"name": "APIARY", "uuid": uuid_v5(&NAMESPACE, "identity:APIARY")},
         "Attribute": attributes,
         "Tag": tags,
     }})
@@ -767,6 +920,7 @@ mod tests {
         assert_eq!(summary(&facts)["run"]["engine"], "APIARY sandbox");
         let bundle = stix_bundle(&facts);
         assert!(list(&bundle, "objects").iter().any(|o| o["type"] == "malware-analysis" && o["result"] == "unknown"));
+        assert!(list(&bundle, "objects").iter().any(|o| o["type"] == "domain-name" && o["value"] == "example.org"));
         let event = misp_event(&facts);
         assert_eq!(event["Event"]["threat_level_id"], "4");
         assert_eq!(event["Event"]["Attribute"][0]["value"], "example.org");
@@ -792,11 +946,89 @@ mod tests {
         assert_eq!(got, vec![("ipv4", "203.0.113.7".to_string()), ("ipv6", "2001:db8::1".to_string())]);
     }
 
+    /// APIARY#4729: the first role a record named hid every other one.
+    #[test]
+    fn every_role_of_a_value_is_kept_whatever_the_order() {
+        let hash = "a".repeat(64);
+        let of = |roles: &[&'static str]| {
+            let mut set = IocSet::default();
+            for role in roles {
+                set.add(IocKind::Sha256, &hash, role);
+            }
+            let tally = std::mem::take(&mut set.tally);
+            let list = set.done();
+            assert_eq!((list.len(), tally.submitted, tally.merged), (1, roles.len(), roles.len() - 1));
+            list[0].roles()
+        };
+        assert_eq!(of(&["sample", "dropped"]), "sample+dropped");
+        assert_eq!(of(&["dropped", "sample", "dropped"]), "sample+dropped");
+        // A name has one outcome, and still the role the static analysis gives it.
+        assert_eq!(of(&["static", "asked", "resolved"]), "resolved+static");
+    }
+
+    #[test]
+    fn what_is_turned_down_is_counted_by_reason_and_adds_up() {
+        let mut set = IocSet::default();
+        for (kind, value) in [
+            (IocKind::Sha256, "abc"),
+            (IocKind::Ipv4, "10.0.0.1"),
+            (IocKind::Ipv4, "somewhere"),
+            (IocKind::Domain, "localhost"),
+            (IocKind::Mutex, "a\u{1}b"),
+            (IocKind::Mutex, "ok"),
+            (IocKind::Mutex, "ok"),
+            (IocKind::Md5, " "),
+        ] {
+            set.add(kind, value, "created");
+        }
+        let tally = std::mem::take(&mut set.tally);
+        let list = set.done();
+        let reasons: Vec<&str> = tally.rejected.keys().map(|(_, reason)| *reason).collect();
+        assert_eq!(reasons, ["not-a-hash", "not-a-public-address", "not-an-address", "not-a-domain-name", "control-characters"]);
+        assert_eq!(tally.submitted, list.len() + tally.merged + tally.rejected.values().sum::<usize>());
+    }
+
+    /// A STIX importer switches detection on for every indicator, so only what
+    /// the MISP event marks for detection may be one.
+    #[test]
+    fn stix_asks_to_look_for_exactly_what_misp_does() {
+        let mut record = json!({"sandbox": {"run_status": "completed", "risk_score": 90, "iocs": {
+            "dns_domains": ["a.example.org"], "static_dns_domains": ["a.example.org", "b.example.org"]}}});
+        let of = |record: &Value| {
+            let facts = sandbox_facts("job", record);
+            let bundle = stix_bundle(&facts);
+            let objects = list(&bundle, "objects").to_vec();
+            assert!(objects.iter().skip(1).all(|o| o["object_marking_refs"] == json!([TLP_AMBER])));
+            let count = |kind: &str| objects.iter().filter(|o| o["type"] == kind).count();
+            let event = misp_event(&facts);
+            let detected = list(&event["Event"], "Attribute").iter().filter(|a| a["to_ids"] == true).count();
+            assert_eq!(count("indicator"), detected);
+            (count("indicator"), count("domain-name"), count("note"))
+        };
+        assert_eq!(of(&record), (1, 1, 1));
+        record["sandbox"]["risk_score"] = json!(0);
+        assert_eq!(of(&record), (0, 2, 2), "nothing of a clean run is something to look for");
+    }
+
     #[test]
     fn a_csv_cell_never_starts_a_formula() {
         assert_eq!(csv_field("=cmd|' /C calc'!A0"), "\"'=cmd|' /C calc'!A0\"");
         assert_eq!(csv_field("a,b"), "\"a,b\"");
         assert_eq!(csv_field("example.net"), "example.net");
+    }
+
+    /// APIARY#4734: every name was called resolved, also one nobody answered.
+    #[test]
+    fn a_name_is_called_resolved_only_after_a_real_answer() {
+        let contexts = |kind: &str, record: &Value| iocs(kind, "x", record).into_iter().filter(|i| i.kind == IocKind::Domain).map(|i| (i.value, i.context)).collect::<Vec<_>>();
+        let sandbox = json!({"sandbox": {"network": "guarded", "iocs": {"dns_domains": ["a.example.org"]}}});
+        assert_eq!(contexts("sandbox", &sandbox), [("a.example.org".to_string(), "asked")]);
+        let cape = |mode: &str| json!({"cape": {"netgw": {"mode": mode}, "report": {"network": {
+            "domains": [{"domain": "a.example.org", "ip": "192.0.2.1"}],
+            "dns": [{"request": "A.example.org."}, {"request": "a.example.org", "answers": [{"type": "A", "data": "192.0.2.1"}]}]
+        }}}});
+        assert_eq!(contexts("cape", &cape("tor")), [("a.example.org".to_string(), "resolved")]);
+        assert_eq!(contexts("cape", &cape("isolated")), [("a.example.org".to_string(), "simulated")]);
     }
 
     #[test]
@@ -810,7 +1042,7 @@ mod tests {
 
     #[test]
     fn a_pattern_literal_escapes_quotes_and_backslashes() {
-        let ioc = Ioc { kind: IocKind::RegistryKey, value: "HKCU\\Run\\it's".into(), context: "written" };
+        let ioc = Ioc { kind: IocKind::RegistryKey, value: "HKCU\\Run\\it's".into(), context: "written", also: Vec::new() };
         assert_eq!(stix_pattern(&ioc).unwrap(), "[windows-registry-key:key = 'HKCU\\\\Run\\\\it\\'s']");
     }
 
@@ -822,10 +1054,15 @@ mod tests {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/run_exports_golden");
         let update = std::env::var_os("UPDATE_RUN_EXPORTS_GOLDEN").is_some();
         let mut stale = Vec::new();
-        for (kind, id) in [("sandbox", "windows-20261213T010000Z-0123456789ab"), ("cape", "ab6c0e2b8f4ad1e1c3b4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f7081920")] {
-            let record: Value = serde_json::from_str(&std::fs::read_to_string(dir.join(format!("{kind}.record.json"))).expect("fixture record")).expect("fixture JSON");
+        for (fixture, kind, id) in [
+            ("sandbox", "sandbox", "windows-20261213T010000Z-0123456789ab"),
+            ("cape", "cape", "ab6c0e2b8f4ad1e1c3b4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f7081920"),
+            // Two roles, IPv6, quotes, a path and values that are turned down (APIARY#4729).
+            ("exchange", "cape", "ef6c0e2b8f4ad1e1c3b4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f7081922"),
+        ] {
+            let record: Value = serde_json::from_str(&std::fs::read_to_string(dir.join(format!("{fixture}.record.json"))).expect("fixture record")).expect("fixture JSON");
             for file in downloads(kind, id, &record) {
-                let name = format!("{kind}.{}", file.path.trim_start_matches("report/"));
+                let name = format!("{fixture}.{}", file.path.trim_start_matches("report/"));
                 let path = dir.join(&name);
                 if update {
                     std::fs::write(&path, &file.bytes).expect("write golden");

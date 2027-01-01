@@ -142,6 +142,7 @@ pub mod run_purge;
 pub mod run_records;
 pub mod run_related;
 pub mod run_subscriptions;
+mod dns_evidence;
 pub mod run_exports;
 pub mod run_family_hints;
 pub mod run_zip;

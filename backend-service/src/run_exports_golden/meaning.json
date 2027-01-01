@@ -1,0 +1,206 @@
+{
+  "cape.handoff stix": {
+    "preserved domain same": 2,
+    "preserved ipv4 same": 2,
+    "preserved md5 same": 1,
+    "preserved restriction same": 1,
+    "preserved sha1 same": 1,
+    "preserved sha256 same": 2
+  },
+  "cape.handoff misp": {
+    "preserved domain same": 2,
+    "preserved ipv4 same": 2,
+    "preserved md5 same": 1,
+    "preserved restriction same": 1,
+    "preserved sha1 same": 1,
+    "preserved sha256 same": 2
+  },
+  "cape.handoff stix>misp": {
+    "preserved restriction same": 1,
+    "transformed domain converter-role-not-structured": 2,
+    "transformed ipv4 converter-role-not-structured": 2,
+    "transformed md5 converter-role-not-structured": 1,
+    "transformed sha1 converter-role-not-structured": 1,
+    "transformed sha256 converter-role-not-structured": 2
+  },
+  "cape.handoff misp>stix": {
+    "preserved restriction same": 1,
+    "transformed domain converter-role-not-structured": 2,
+    "transformed ipv4 converter-role-not-structured": 2,
+    "transformed md5 converter-role-not-structured": 1,
+    "transformed sha1 converter-role-not-structured": 1,
+    "transformed sha256 converter-role-not-structured": 2
+  },
+  "cape stix": {
+    "omitted file-path not-mapped-to-stix": 1,
+    "preserved domain same": 2,
+    "preserved ipv4 same": 2,
+    "preserved md5 same": 1,
+    "preserved mutex same": 1,
+    "preserved registry-key same": 1,
+    "preserved restriction same": 1,
+    "preserved sha1 same": 1,
+    "preserved sha256 same": 2,
+    "preserved url same": 1
+  },
+  "cape misp": {
+    "preserved domain same": 2,
+    "preserved file-path same": 1,
+    "preserved ipv4 same": 2,
+    "preserved md5 same": 1,
+    "preserved mutex same": 1,
+    "preserved registry-key same": 1,
+    "preserved restriction same": 1,
+    "preserved sha1 same": 1,
+    "preserved sha256 same": 2,
+    "preserved url same": 1
+  },
+  "cape stix>misp": {
+    "omitted file-path not-mapped-to-stix": 1,
+    "preserved restriction same": 1,
+    "transformed domain converter-role-not-structured": 2,
+    "transformed ipv4 converter-role-not-structured": 2,
+    "transformed md5 converter-role-not-structured": 1,
+    "transformed mutex converter-role-not-structured": 1,
+    "transformed registry-key converter-role-not-structured": 1,
+    "transformed sha1 converter-role-not-structured": 1,
+    "transformed sha256 converter-role-not-structured": 2,
+    "transformed url converter-role-not-structured": 1
+  },
+  "cape misp>stix": {
+    "preserved restriction same": 1,
+    "transformed domain converter-role-not-structured": 2,
+    "transformed file-path converter-role-not-structured": 1,
+    "transformed ipv4 converter-role-not-structured": 2,
+    "transformed md5 converter-role-not-structured": 1,
+    "transformed mutex converter-role-not-structured": 1,
+    "transformed registry-key converter-role-not-structured": 1,
+    "transformed sha1 converter-role-not-structured": 1,
+    "transformed sha256 converter-role-not-structured": 2,
+    "transformed url converter-role-not-structured": 1
+  },
+  "exchange stix": {
+    "omitted file-path not-mapped-to-stix": 1,
+    "preserved domain same": 1,
+    "preserved ipv4 same": 1,
+    "preserved ipv6 same": 1,
+    "preserved md5 same": 1,
+    "preserved mutex same": 1,
+    "preserved registry-key same": 1,
+    "preserved restriction same": 1,
+    "preserved sha1 same": 1,
+    "preserved sha256 same": 1,
+    "preserved url same": 1
+  },
+  "exchange misp": {
+    "preserved domain same": 1,
+    "preserved file-path same": 1,
+    "preserved ipv4 same": 1,
+    "preserved ipv6 same": 1,
+    "preserved md5 same": 1,
+    "preserved mutex same": 1,
+    "preserved registry-key same": 1,
+    "preserved restriction same": 1,
+    "preserved sha1 same": 1,
+    "preserved sha256 same": 1,
+    "preserved url same": 1
+  },
+  "exchange stix>misp": {
+    "omitted file-path not-mapped-to-stix": 1,
+    "preserved restriction same": 1,
+    "transformed domain converter-role-not-structured": 1,
+    "transformed ipv4 converter-role-not-structured": 1,
+    "transformed ipv6 converter-role-not-structured": 1,
+    "transformed md5 converter-role-not-structured": 1,
+    "transformed mutex converter-role-not-structured": 1,
+    "transformed registry-key converter-role-not-structured": 1,
+    "transformed sha1 converter-role-not-structured": 1,
+    "transformed sha256 converter-role-not-structured": 1,
+    "transformed url converter-role-not-structured": 1
+  },
+  "exchange misp>stix": {
+    "preserved restriction same": 1,
+    "transformed domain converter-role-not-structured": 1,
+    "transformed file-path converter-role-not-structured": 1,
+    "transformed ipv4 converter-role-not-structured": 1,
+    "transformed ipv6 converter-role-not-structured": 1,
+    "transformed md5 converter-role-not-structured": 1,
+    "transformed mutex converter-role-not-structured": 1,
+    "transformed registry-key converter-role-not-structured": 1,
+    "transformed sha1 converter-role-not-structured": 1,
+    "transformed sha256 converter-role-not-structured": 1,
+    "transformed url converter-role-not-structured": 1
+  },
+  "sandbox.handoff stix": {
+    "preserved domain same": 3,
+    "preserved ipv4 same": 3,
+    "preserved md5 same": 1,
+    "preserved restriction same": 1,
+    "preserved sha1 same": 1,
+    "preserved sha256 same": 1
+  },
+  "sandbox.handoff misp": {
+    "preserved domain same": 3,
+    "preserved ipv4 same": 3,
+    "preserved md5 same": 1,
+    "preserved restriction same": 1,
+    "preserved sha1 same": 1,
+    "preserved sha256 same": 1
+  },
+  "sandbox.handoff stix>misp": {
+    "preserved restriction same": 1,
+    "transformed domain converter-role-not-structured": 3,
+    "transformed ipv4 converter-role-not-structured": 3,
+    "transformed md5 converter-role-not-structured": 1,
+    "transformed sha1 converter-role-not-structured": 1,
+    "transformed sha256 converter-role-not-structured": 1
+  },
+  "sandbox.handoff misp>stix": {
+    "preserved restriction same": 1,
+    "transformed domain converter-role-not-structured": 3,
+    "transformed ipv4 converter-role-not-structured": 3,
+    "transformed md5 converter-role-not-structured": 1,
+    "transformed sha1 converter-role-not-structured": 1,
+    "transformed sha256 converter-role-not-structured": 1
+  },
+  "sandbox stix": {
+    "omitted file-path not-mapped-to-stix": 2,
+    "preserved domain same": 3,
+    "preserved ipv4 same": 3,
+    "preserved md5 same": 1,
+    "preserved restriction same": 1,
+    "preserved sha1 same": 1,
+    "preserved sha256 same": 1,
+    "preserved url same": 2
+  },
+  "sandbox misp": {
+    "preserved domain same": 3,
+    "preserved file-path same": 2,
+    "preserved ipv4 same": 3,
+    "preserved md5 same": 1,
+    "preserved restriction same": 1,
+    "preserved sha1 same": 1,
+    "preserved sha256 same": 1,
+    "preserved url same": 2
+  },
+  "sandbox stix>misp": {
+    "omitted file-path not-mapped-to-stix": 2,
+    "preserved restriction same": 1,
+    "transformed domain converter-role-not-structured": 3,
+    "transformed ipv4 converter-role-not-structured": 3,
+    "transformed md5 converter-role-not-structured": 1,
+    "transformed sha1 converter-role-not-structured": 1,
+    "transformed sha256 converter-role-not-structured": 1,
+    "transformed url converter-role-not-structured": 2
+  },
+  "sandbox misp>stix": {
+    "preserved restriction same": 1,
+    "transformed domain converter-role-not-structured": 3,
+    "transformed file-path converter-role-not-structured": 2,
+    "transformed ipv4 converter-role-not-structured": 3,
+    "transformed md5 converter-role-not-structured": 1,
+    "transformed sha1 converter-role-not-structured": 1,
+    "transformed sha256 converter-role-not-structured": 1,
+    "transformed url converter-role-not-structured": 2
+  }
+}

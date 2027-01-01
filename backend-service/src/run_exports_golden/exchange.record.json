@@ -1,0 +1,105 @@
+{
+  "@timestamp": "2026-12-13T01:09:00Z",
+  "file": {
+    "hash": {
+      "sha256": "ef6c0e2b8f4ad1e1c3b4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f7081922"
+    }
+  },
+  "cape": {
+    "sha256": "ef6c0e2b8f4ad1e1c3b4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f7081922",
+    "score": 7.0,
+    "started_at": "2026-12-13T01:07:40Z",
+    "completed_at": "2026-12-13T01:09:00Z",
+    "report": {
+      "malstatus": "Malicious",
+      "malscore": 7.0,
+      "info": {
+        "started": "2026-12-13 01:07:43",
+        "ended": "2026-12-13 01:08:56",
+        "id": 45,
+        "machine": {
+          "platform": "windows"
+        }
+      },
+      "target": {
+        "category": "file",
+        "file": {
+          "name": "exchange.exe",
+          "type": "PE32+ executable (GUI) x86-64, for MS Windows",
+          "sha256": "ef6c0e2b8f4ad1e1c3b4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f7081922",
+          "sha1": "ef6c0e2b8f4ad1e1c3b4d5e6f708192a3b4c5d6e",
+          "md5": "ef6c0e2b8f4ad1e1c3b4d5e6f708192a"
+        }
+      },
+      "network": {
+        "hosts": [
+          "2001:db8:4729::7",
+          "198.51.100.29",
+          "198.51.100.29",
+          "10.40.50.2"
+        ],
+        "domains": [],
+        "dns": [
+          {
+            "request": "exchange.example.net"
+          },
+          {
+            "request": "localhost"
+          }
+        ],
+        "http": [
+          {
+            "uri": "http://exchange.example.net/?q='a'"
+          }
+        ]
+      },
+      "dropped": [
+        {
+          "sha256": "ef6c0e2b8f4ad1e1c3b4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f7081922",
+          "guest_paths": [
+            "C:\\Users\\Public\\it's here.exe"
+          ]
+        },
+        {
+          "sha256": "none"
+        }
+      ],
+      "behavior": {
+        "summary": {
+          "mutexes": [
+            "Local\\it's \"one\""
+          ],
+          "write_keys": [
+            "HKEY_CURRENT_USER\\Software\\it's \"quoted\"\\Run"
+          ]
+        }
+      },
+      "ttps": [
+        {
+          "signature": "persistence_autorun",
+          "ttps": [
+            "T1547.001"
+          ]
+        },
+        {
+          "signature": "network_http",
+          "ttps": [
+            "T1071"
+          ]
+        }
+      ],
+      "signatures": [
+        {
+          "name": "persistence_autorun",
+          "description": "Installs itself for autorun at Windows startup",
+          "severity": 3
+        },
+        {
+          "name": "network_http",
+          "description": "Performs HTTP requests",
+          "severity": 2
+        }
+      ]
+    }
+  }
+}
