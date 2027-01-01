@@ -37,6 +37,9 @@ const QUIET: chrono::Duration = chrono::Duration::hours(1);
 /// lasts through a restart is seen in the first pass; this covers that pass
 /// failing. Longer would hide a return behind a resolved alert for good.
 const SETTLE: chrono::Duration = chrono::Duration::minutes(3);
+
+/// The history's entry for a return that is no new occurrence.
+const SAME_OCCURRENCE: &str = "same-occurrence";
 const MAX_REASON_CHARS: usize = 500;
 const MAX_EVIDENCE: usize = 10;
 /// How many references of a history are looked up when it is read.
@@ -191,6 +194,34 @@ pub(crate) fn reopen<K: Kind>(record: &mut Value, seen: &Finding<K>, watching_si
     true
 }
 
+/// Notes that a resolved condition without events went away and came back
+/// within the hour: the same occurrence, so it stays quiet, and the history
+/// says so, so that nobody takes it for lost. One entry, moved to the latest
+/// return; the decision, its time and its revision stay. Gone for longer than
+/// `absent_after` means a check did not find it, by a worker that was watching
+/// all that time.
+pub(crate) fn back_within<K: Kind>(record: &mut Value, seen: &Finding<K>, absent_after: chrono::Duration, watching_since: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+    let mut review = Review::of(record);
+    let Some(gone) = record["LastSeen"].as_str().and_then(parsed).map(|last| now - last) else { return false };
+    if review.state != RESOLVED || newest_evidence(seen).is_some() || gone <= absent_after || gone > QUIET || now - watching_since <= gone {
+        return false;
+    }
+    match review.history.last_mut().filter(|entry| entry.action == SAME_OCCURRENCE) {
+        Some(entry) => entry.at = Some(now),
+        None => review.history.push(Entry {
+            action: SAME_OCCURRENCE.into(),
+            by: "system".into(),
+            at: Some(now),
+            state: review.state.clone(),
+            owner: review.owner.clone(),
+            occurrence: review.occurrence,
+            ..Default::default()
+        }),
+    }
+    record["Review"] = json!(review);
+    true
+}
+
 /// Whether no message is sent for the alert: it is resolved, whatever its cause
 /// does, until [`reopen`] finds something new.
 pub(crate) fn silences(record: &Value) -> bool {
@@ -223,6 +254,7 @@ fn action_label(entry: &Entry) -> &'static str {
         return "Resolved it; quiet until there is new evidence";
     }
     match entry.action.as_str() {
+        SAME_OCCURRENCE => "Back within an hour, counted as the same occurrence",
         "claim" => "Took it",
         "takeover" => "Took it over",
         "assign" => "Assigned it",
@@ -587,7 +619,9 @@ fn standing(review: &Review, time: &TimeDisplay) -> Value {
         "since_label": review.since.map(|at| time.absolute(&at.to_rfc3339())),
     });
     if review.state == RESOLVED {
-        shown["quiet"] = json!("No message is sent for it until there is new evidence.");
+        let back = review.history.last().is_some_and(|entry| entry.action == SAME_OCCURRENCE);
+        let quiet = "No message is sent for it until there is new evidence.";
+        shown["quiet"] = json!(if back { format!("It was back within an hour and counts as the same occurrence. {quiet}") } else { quiet.into() });
     }
     shown
 }

@@ -566,6 +566,12 @@ impl Notifier {
             // APIARY#4709: a resolved alert with something new is open again. Not
             // in the first pass, which sends nothing.
             let reopened = existed && !mark_only && alert_review::reopen(&mut record, &finding, self.watching_since, chrono::Utc::now());
+            if existed && !mark_only && !reopened {
+                // The ingestion check runs on its own slower cadence.
+                let every = if finding.kind == AlertKind::IngestLag { INGEST_CHECK_EVERY } else { INTERVAL };
+                let absent_after = chrono::Duration::from_std(every * 3 / 2).unwrap_or_default().max(chrono::Duration::minutes(3));
+                alert_review::back_within(&mut record, &finding, absent_after, self.watching_since, chrono::Utc::now());
+            }
             let acknowledged = record["Acknowledged"].as_bool().unwrap_or(false);
             let last_notified = record["LastNotified"]
                 .as_str()
