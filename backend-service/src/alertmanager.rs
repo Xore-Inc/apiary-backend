@@ -924,6 +924,60 @@ mod tests {
         assert_eq!(email_counter(metrics, "alertmanager_notifications_failed_total"), 1);
     }
 
+    /// An Alertmanager that keeps the silences it is given.
+    async fn fake_alertmanager() -> (String, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
+        let held = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let seen = held.clone();
+        let app = axum::Router::new().fallback(move |method: axum::http::Method, uri: axum::http::Uri, body: String| {
+            let held = seen.clone();
+            async move {
+                let mut held = held.lock().unwrap();
+                match (method.as_str(), uri.path()) {
+                    ("GET", "/api/v2/silences") => axum::Json(json!(*held)),
+                    ("POST", "/api/v2/silences") => {
+                        let mut silence: Value = serde_json::from_str(&body).unwrap();
+                        silence["id"] = json!(format!("00000000-0000-0000-0000-{:012}", held.len()));
+                        silence["status"] = json!({"state": "active"});
+                        held.push(silence);
+                        axum::Json(json!({}))
+                    }
+                    ("DELETE", path) => {
+                        held.retain(|silence| !path.ends_with(silence["id"].as_str().unwrap()));
+                        axum::Json(json!({}))
+                    }
+                    _ => axum::Json(json!([])),
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url, held)
+    }
+
+    /// APIARY#4709: resolving the dashboard's alert also quiets the mail.
+    #[tokio::test]
+    async fn a_feed_whose_alert_is_resolved_is_silenced_until_it_is_open_again() {
+        let store = crate::alert_windows::tests::Store::start().await;
+        let es = Es::connect(&store.url).unwrap();
+        let (url, held) = fake_alertmanager().await;
+        observe(&es, "sensor", "f1", 2, 2, 1).await;
+        let key = crate::finding::Finding::new(AlertKind::IngestLag, "sensor").key();
+        let review = |state: &str| store.put(crate::worker::ALERT_INDEX, &key, json!({"Key": key, "Review": {"state": state}}));
+        let mine = || held.lock().unwrap().iter().filter(|s| s["createdBy"] == "apiary-backend-resolved").cloned().collect::<Vec<_>>();
+
+        review("resolved");
+        send(&es, &client(), &url).await.unwrap();
+        send(&es, &client(), &url).await.unwrap();
+        let silences = mine();
+        assert_eq!(silences.len(), 1, "one silence, not one a pass: {silences:?}");
+        assert!(silences[0]["matchers"].to_string().contains("\"f1\""), "{silences:?}");
+
+        review("unassigned");
+        send(&es, &client(), &url).await.unwrap();
+        assert!(mine().is_empty());
+    }
+
     /// Against a real Elasticsearch and Alertmanager with a local mail sink:
     /// `E2E_ES_URL=... ALERTMANAGER_URL=... cargo test e2e -- --ignored --nocapture`.
     #[tokio::test]

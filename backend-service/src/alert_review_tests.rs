@@ -217,3 +217,33 @@ fn the_list_filters_and_the_waiting_times_name_what_they_say() {
     assert_eq!(waiting[0]["severity"], "critical");
     assert_eq!(waiting[0]["oldest"], "2026-12-01T00:00:00Z");
 }
+
+#[test]
+fn resolving_is_recorded_as_what_silenced_it() {
+    let resolved = done(&Review::default(), "alice", &ask("resolve", 0, "our own scanner"));
+    let entry = resolved.history.last().unwrap();
+    assert_eq!((entry.action.as_str(), entry.by.as_str(), entry.silenced), ("resolve", "alice", true));
+    assert_eq!(action_label(entry), "Resolved it; quiet until there is new evidence");
+    let again = done(&resolved, "bob", &ask("reopen", 1, "not ours"));
+    assert!(!again.history.last().unwrap().silenced);
+}
+
+/// apiary-backend#263: an account made again in the identity provider is stored twice.
+#[tokio::test]
+async fn an_account_made_again_is_offered_once_as_it_was_seen_last() {
+    let store = Store::start().await;
+    let user = |subject: &str, name: &str, role: &str, month: u32| {
+        json!({"subject": subject, "last_username": name, "role_snapshot": role, "last_seen_at": format!("2026-{month:02}-01T00:00:00Z")})
+    };
+    store.put(
+        "dashboard-users-v1",
+        "users",
+        json!({"payload": {"users": [
+            user("bob-before", "bob", "admin", 1), user("bob-now", "bob", "admin", 12),
+            user("carl-before", "carl", "admin", 1), user("carl-now", "carl", "viewer", 12),
+        ]}}),
+    );
+    let state = crate::caller_limits_router_tests::state(&store.url);
+    let offered = crate::preferences::administrators(&state).await.unwrap();
+    assert_eq!(offered, [("bob-now".to_string(), "bob".to_string())]);
+}
