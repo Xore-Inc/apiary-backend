@@ -12,6 +12,13 @@ MD5         0123456789abcdef0123456789abcdef
 Started     2026-12-13T01:00:20.000Z
 Ended       2026-12-13T01:04:30.000Z
 
+What the record proves
+  The submitted file was seen starting: Partly. The sandbox launched it. No process of it was recorded.
+  The browser was seen opening a page: Does not apply. The run started a file.
+  Processes in the guest were recorded: Not known. No process list was kept. A quiet run and a missing collector look the same.
+  Start and end of the run were recorded: Confirmed. Both times are in the record.
+  The run's record is complete: Confirmed. The sandbox finished the run and stored it.
+
 ATT&CK techniques (2)
   T1059.001
   T1547.001

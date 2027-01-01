@@ -149,6 +149,7 @@ fn cut(full: Facts, hidden: &Hidden, own: &Own, revision: u32) -> (Facts, Vec<Va
         // Not listed: never carried over.
         file_type: String::new(),
         signatures: Vec::new(),
+        coverage: Vec::new(),
         // Written by this service from numbers and its own words, or checked.
         kind: full.kind,
         id: full.id,
