@@ -122,6 +122,185 @@ pub async fn behaviours(
     Ok(Json(behaviours_answer(record.as_ref().unwrap_or(&empty), webpages.as_ref(), &q)))
 }
 
+#[derive(serde::Deserialize, Default)]
+pub struct NavigationQuery {
+    order: Option<String>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/workbench/runs/{id}/viewer/{analyzer_id}/navigation",
+    summary = "The steps between the pages of a URL run (APIARY#4713, apiary-dashboard#735): every document request and visit of the run's navigation record, either nested under what it came from (`order=tree`, the default) or in order of time (`order=time`).",
+    params(
+        ("id" = inline(String), Path, description = "Workbench run id."),
+        ("analyzer_id" = inline(String), Path, description = "The sandbox analyzer of the run."),
+        ("order" = inline(Option<String>), Query, description = "`tree` or `time`."),
+        ("X-Actor-Username" = inline(String), Header, description = "Operator identity the BFF forwards."),
+    ),
+    responses(
+        (status = 200, description = "Success: `{state, text, count_text, omitted_text, tree: [step], unlinked: [step], rows: [step]}`. `state` is `not-kept` with its `text` for a run that did not record the steps. A step is `{key, from, kind, kind_label, title, url, at_text, how, analysis_href, request_href, children: [step]}`; `rows` are the steps in order of time, without `children`. `unlinked` are the steps whose origin the record does not prove, each with what followed from it. Addresses are text, never to be opened.", body = inline(serde_json::Value), content_type = "application/json"),
+        (status = 400, description = "Rejected: the query string is not acceptable.", body = String, content_type = "text/plain"),
+        (status = 401, description = "No actor identity.", body = inline(serde_json::Value), content_type = "application/json"),
+        (status = 404, description = "No such run in the caller's scope, or no sandbox analyzer of that id in it.", body = inline(serde_json::Value), content_type = "application/json"),
+        (status = 502, description = "Elasticsearch refused or failed the read, or the web-page analysis file could not be read.", body = inline(serde_json::Value), content_type = "application/json"),
+    ),
+    security(("serviceToken" = [])),
+)]
+pub async fn navigation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    verified: Option<Extension<VerifiedActor>>,
+    Path((id, analyzer_id)): Path<(String, String)>,
+    Query(q): Query<NavigationQuery>,
+) -> Result<Json<Value>, Failure> {
+    let verified = verified.as_ref().map(|Extension(v)| v);
+    let (run, child, record) = crate::run_viewer::load(&state, &headers, verified, &id, &analyzer_id).await?;
+    let webpages = read_webpages(&child).await?;
+    let empty = Value::Null;
+    let sandbox = record.as_ref().unwrap_or(&empty);
+    let order = q.order.as_deref().unwrap_or_default();
+    Ok(Json(navigation_answer(&run.id, &analyzer_id, sandbox, webpages.as_ref(), order, &child.job)))
+}
+
+/// Most levels the tree nests; what is deeper goes on beside its parent, which
+/// each step still names. JSON readers stop at about a hundred levels.
+const MAX_NESTED: usize = 24;
+
+fn navigation_answer(run_id: &str, analyzer: &str, sandbox: &Value, webpages: Option<&Value>, order: &str, job: &str) -> Value {
+    let empty = Value::Null;
+    let webpages_or = webpages.unwrap_or(&empty);
+    let recorded = webpages_or["navigation"]["entries"].is_array();
+    let entries = list(&webpages_or["navigation"], "entries");
+    let pages = list(webpages_or, "pages");
+    let text_of_state = if job.is_empty() {
+        "This analyzer has not started a sandbox job yet."
+    } else if webpages.is_none() {
+        "This run kept no web-page analysis: only URL runs open pages in the browser, and the analysis is written when the run ends."
+    } else if !recorded {
+        "This run did not record how its pages lead to each other."
+    } else if entries.is_empty() {
+        "The browser opened no page."
+    } else {
+        ""
+    };
+    let t0 = payload_start(sandbox);
+    let run = encode(run_id);
+    let page_of = |id: &str| pages.iter().find(|page| !id.is_empty() && text(page, "id") == id);
+    let index: std::collections::HashMap<&str, usize> = entries.iter().enumerate().map(|(n, entry)| (text(entry, "id"), n)).collect();
+    let from: Vec<Option<usize>> = entries.iter().map(|entry| index.get(text(entry, "from")).copied()).collect();
+    let name = |entry: &Value| {
+        let title = page_of(text(entry, "page")).map(|page| text(page, "title")).unwrap_or("");
+        if title.is_empty() { text(entry, "url").to_string() } else { title.to_string() }
+    };
+    let node = |n: usize| {
+        let entry = &entries[n];
+        let status = entry["status"].as_u64().unwrap_or(0);
+        let kind = text(entry, "kind");
+        let kind_label = match (kind, status) {
+            ("redirect", _) => format!("Redirect ({status})"),
+            ("frame", 0 | 200) => "Frame".to_string(),
+            (_, 0 | 200) => "Page".to_string(),
+            ("frame", _) => format!("Frame, answered {status}"),
+            _ => format!("Page, answered {status}"),
+        };
+        let how = match from[n] {
+            Some(parent) => step_text(text(entry, "relation"), text(entry, "confidence"), &name(&entries[parent])),
+            None if text(entry, "reason") == "browser-started" => "The browser itself started it, not a page.".to_string(),
+            None if text(entry, "reason_text").is_empty() => "Origin not known.".to_string(),
+            None => format!("Origin not known: {}.", text(entry, "reason_text")),
+        };
+        let page = text(entry, "page");
+        let analysis = page_of(page).map(|_| format!("/analysis/web/{run}/{}", encode(page)));
+        // The request is shown on the page whose list holds it.
+        let request = entry["request"].as_u64().and_then(|flow| {
+            let holds = |page: &&Value| list(page, "requests").iter().any(|i| i.as_u64() == Some(flow));
+            let page = pages.iter().find(holds)?;
+            let analyzer = if analyzer == "linux-sandbox" { "&analyzer=linux-sandbox" } else { "" };
+            Some(format!("/analysis/web/{run}/{}?tab=http&request={flow}{analyzer}", encode(text(page, "id"))))
+        });
+        json!({
+            "key": text(entry, "id"),
+            "from": from[n].map(|parent| text(&entries[parent], "id")),
+            "kind": kind,
+            "kind_label": kind_label,
+            "title": page_of(page).map(|page| text(page, "title")).unwrap_or(""),
+            "url": text(entry, "url"),
+            "at_text": entry["at"].as_f64().map(|s| offset_text(t0, &epoch_iso(s))).unwrap_or_default(),
+            "how": how,
+            "analysis_href": analysis,
+            "request_href": request,
+        })
+    };
+    let omitted = webpages_or["navigation"]["omitted"].as_u64().unwrap_or(0);
+    let mut answer = json!({
+        "state": if recorded { "recorded" } else { "not-kept" },
+        "text": text_of_state,
+        "count_text": format!("{} {}", count(entries.len() as u64), if entries.len() == 1 { "step" } else { "steps" }),
+        "omitted_text": if omitted > 0 { format!("{} more steps were beyond what the run keeps.", count(omitted)) } else { String::new() },
+        "tree": [],
+        "unlinked": [],
+        "rows": [],
+    });
+    if order == "time" {
+        let mut by_time: Vec<usize> = (0..entries.len()).collect();
+        by_time.sort_by(|a, b| entries[*a]["at"].as_f64().unwrap_or(0.0).total_cmp(&entries[*b]["at"].as_f64().unwrap_or(0.0)));
+        answer["rows"] = by_time.into_iter().map(node).collect();
+        return answer;
+    }
+    let mut children = vec![Vec::new(); entries.len()];
+    for (n, parent) in from.iter().enumerate() {
+        if let Some(parent) = parent {
+            children[*parent].push(n);
+        }
+    }
+    let mut listed = vec![false; entries.len()];
+    let (mut tree, mut unlinked) = (Vec::new(), Vec::new());
+    let roots = (0..entries.len()).filter(|n| from[*n].is_none());
+    // After the roots, whatever no root leads to: records that go in a circle.
+    for start in roots.chain(0..entries.len()) {
+        if listed[start] {
+            continue;
+        }
+        let proven = from[start].is_none() && (start == 0 || text(&entries[start], "reason") == "browser-started");
+        let found = nested(start, &children, &mut listed, &node);
+        if proven { &mut tree } else { &mut unlinked }.push((start, found));
+    }
+    unlinked.sort_by_key(|(start, _)| *start);
+    let found = |list: Vec<(usize, Value)>| list.into_iter().map(|(_, found)| found).collect::<Value>();
+    answer["tree"] = found(tree);
+    answer["unlinked"] = found(unlinked);
+    answer
+}
+
+/// A step with what followed from it. `listed` keeps each step to one place,
+/// so a record that goes in a circle ends.
+fn nested(start: usize, children: &[Vec<usize>], listed: &mut [bool], node: &dyn Fn(usize) -> Value) -> Value {
+    fn go(n: usize, depth: usize, children: &[Vec<usize>], listed: &mut [bool], node: &dyn Fn(usize) -> Value) -> Value {
+        let mut found = node(n);
+        let mut below = Vec::new();
+        let mut waiting: std::collections::VecDeque<usize> = children[n].iter().copied().collect();
+        while let Some(child) = waiting.pop_front() {
+            if std::mem::replace(&mut listed[child], true) {
+                continue;
+            }
+            if depth + 2 < MAX_NESTED {
+                below.push(go(child, depth + 1, children, listed, node));
+            } else {
+                below.push({
+                    let mut flat = node(child);
+                    flat["children"] = json!([]);
+                    flat
+                });
+                waiting.extend(children[child].iter().copied());
+            }
+        }
+        found["children"] = json!(below);
+        found
+    }
+    listed[start] = true;
+    go(start, 0, children, listed, node)
+}
+
 pub(crate) async fn read_webpages(child: &crate::workbench_domain::WorkbenchChild) -> Result<Option<Value>, Failure> {
     let bytes = crate::live_view::read_artifact(child, "webpages", WEBPAGES_CAP)
         .await
@@ -196,6 +375,18 @@ fn registration_facts(known: Option<&Value>) -> Vec<Fact> {
 /// Most redirects written out on the way to a page.
 const MAX_VIA: usize = 12;
 
+/// How one step left what it came from.
+fn step_text(relation: &str, confidence: &str, from: &str) -> String {
+    let step = match relation {
+        "redirect" => "Redirected from",
+        "new-tab" => "Opened in a new tab from",
+        "frame" => "Shown in a frame of",
+        _ => "Opened from",
+    };
+    let sure = if confidence == "likely" { " (likely: the browser named only the site)" } else { "" };
+    format!("{step} {from}{sure}")
+}
+
 /// How a page was reached and what it led to, from the run's navigation graph
 /// (webpage.py, APIARY#4713). Read over all pages, before any filter: `listed`
 /// says whether the page it came from is among those the filter keeps, which is
@@ -238,16 +429,10 @@ fn page_origin(webpages: &Value, page_id: &str, listed: &dyn Fn(&str) -> bool, a
     let confidence = text(at, "confidence");
     let id = text(parent, "page");
     let title = list(webpages, "pages").iter().find(|page| !id.is_empty() && text(page, "id") == id).map(|page| text(page, "title")).unwrap_or("");
-    let step = match relation {
-        "new-tab" => "Opened in a new tab from",
-        "frame" => "Shown in a frame of",
-        _ => "Opened from",
-    };
-    let sure = if confidence == "likely" { " (likely: the browser named only the site)" } else { "" };
     json!({
         "state": "linked",
         "reason": "",
-        "text": format!("{step} {}{sure}", if title.is_empty() { text(parent, "url") } else { title }),
+        "text": step_text(relation, confidence, if title.is_empty() { text(parent, "url") } else { title }),
         "relation": relation,
         "confidence": confidence,
         "parent": {
