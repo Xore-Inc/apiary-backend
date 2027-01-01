@@ -4,8 +4,9 @@
 //! keeps every record in CAPE's order with its types, and says where the flat
 //! map shows only one of several. Records are compared whole, before any cut.
 //!
-//! What a viewer may not read is blanked before anything else, so neither a
-//! value nor "the same as record 2" tells it.
+//! A viewer's copy has no password-named fields, as in the summary and the raw
+//! report, and its canarytoken values are blanked. Both happen before anything
+//! else, so neither a value nor "the same as record 2" tells them.
 
 use std::collections::HashMap;
 
@@ -103,7 +104,12 @@ fn shown(value: &Value) -> (String, bool) {
 }
 
 fn answer(report: &Value, page: usize) -> Value {
-    let all = records(&report["CAPE"]["configs"]);
+    // A viewer's copy has no password fields, as in the summary and the raw report (#3976).
+    let mut configs = report["CAPE"]["configs"].clone();
+    if crate::credential_view::accounts_only() {
+        crate::credential_view::strip_secrets(&mut configs);
+    }
+    let all = records(&configs);
     let mut flat: HashMap<String, usize> = HashMap::new();
     for record in &all {
         for (field, _) in settings(record.body) {
@@ -192,6 +198,43 @@ pub async fn cape_configs(State(state): State<AppState>, Path(sha): Path<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::trust::{testkit::Signer, AssertionMode, Rotating, Trust};
+    use tower::ServiceExt;
+
+    /// The signed route: a viewer's list has no password-named field, also not
+    /// inside another value, and an administrator's is whole.
+    #[tokio::test]
+    async fn a_viewers_list_has_no_password_fields() {
+        let sha = "a".repeat(64);
+        // Made-up words.
+        let configs = json!([{"Made": {"host": "h1.example", "smtp_password": "MADE-UP-1", "mail": {"Password": "MADE-UP-2", "port": 25}}}]);
+        let id: &'static str = Box::leak(format!("cape:{sha}").into_boxed_str());
+        let url = crate::test_store::serve(vec![("cape-analysis-v1", id, json!({"cape": {"report": {"CAPE": {"configs": configs}}}}))]).await;
+        let signer = Signer::generate();
+        let mut state = crate::caller_limits_router_tests::state(&url);
+        state.trust = std::sync::Arc::new(Trust {
+            bff: Some(Rotating::new("bff-token-for-limits".into())),
+            mode: AssertionMode::Enforce,
+            keys: Some(Rotating::new(signer.public())),
+            dev: None,
+            callers: Vec::new(),
+            identity: crate::service_identity::Identity::default(),
+        });
+        let app = crate::router(state);
+        let path = format!("/api/v1/cape/{sha}/configs");
+        for (role, whole) in [("viewer", false), ("admin", true)] {
+            let assertion = signer.mint_as("alice", role, "GET", &path, chrono::Utc::now().timestamp());
+            let request = axum::http::Request::builder().uri(&path).header("x-service-token", "bff-token-for-limits").header("x-actor-assertion", assertion).body(axum::body::Body::empty()).unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{role}");
+            let body = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            let text = String::from_utf8_lossy(&body);
+            assert!(text.contains("h1.example"), "{role}: {text}");
+            for word in ["MADE-UP-1", "MADE-UP-2"] {
+                assert_eq!(text.contains(word), whole, "{role} {word}: {text}");
+            }
+        }
+    }
 
     fn of(configs: Value) -> Value {
         answer(&json!({"info": {"version": "2.5"}, "CAPE": {"configs": configs}}), 1)
