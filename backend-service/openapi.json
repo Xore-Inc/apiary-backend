@@ -5896,6 +5896,83 @@
         ]
       }
     },
+    "/api/v1/context": {
+      "get": {
+        "operationId": "get_api_v1_context",
+        "parameters": [
+          {
+            "description": "Comma-separated `ip:…`, `domain:…` or `sha256:…`; a bare value is read by its form. The first 100 different values are answered.",
+            "in": "query",
+            "name": "values",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "`clue` answers in the shape of Clue's bulk enrichment (`{type: {value: {source: {error, items}}}}`) instead. Clue asks for a confidence: a count of ours is 1, a source's opinion 0.5, as the sources give none.",
+            "in": "query",
+            "name": "format",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The browser's time zone, for the times in the labels; a zone set in the preferences wins.",
+            "in": "query",
+            "name": "tz",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "`{checked_at, runs_scope (own|all|none), rows: [{inputs, kind, value, outcome (known|no_record|incomplete|not_answered), outcome_label, sightings, alerts, runs, opinions}]}`, one row per different value in the order asked. Each part is `{state (found|none|unavailable|not_applicable), label, count, last_at, href}`; `sightings` also has `first_at` and `sensors`, `opinions` also `{level, outdated, complete, sources: [{source, kind, verdict, summary, looked_up_at}], not_looked_up, relevance}`. Sightings are our own observations, opinions the sources' assertions, relevance our interpretation of them. A row that is `not_answered` has no parts."
+          },
+          "400": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Too many entries, or no such format."
+          },
+          "401": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "What this installation already knows about several addresses, domains and checksums, in one call (APIARY#4725). Nothing is looked up outside.",
+        "tags": [
+          "other"
+        ]
+      }
+    },
     "/api/v1/cred-reuse": {
       "get": {
         "operationId": "get_api_v1_cred_reuse",

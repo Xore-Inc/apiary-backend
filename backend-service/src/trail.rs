@@ -672,7 +672,7 @@ const ITSELF: &str = "itself";
 
 /// The alerts about a file with these names. One from before references were
 /// stored has the checksum in its key.
-fn file_alerts(names: &[String]) -> Value {
+pub(crate) fn file_alerts(names: &[String]) -> Value {
     let keys: Vec<String> = names.iter().flat_map(|name| ["yara:", "ghidra:flagged:", "ghidra:error:", "github-analysis:verdict:", "llm-analysis:flagged:"].map(|prefix| format!("{prefix}{name}"))).collect();
     json!({"bool": {"should": [{"terms": {"Refs.files.sha256": names}}, {"terms": {"Refs.files.md5": names}}, {"ids": {"values": keys}}], "minimum_should_match": 1}})
 }
