@@ -24790,6 +24790,111 @@
         ]
       }
     },
+    "/api/v1/workbench/runs/{id}/viewer/{analyzer_id}/navigation": {
+      "get": {
+        "operationId": "get_api_v1_workbench_runs__id__viewer__analyzer_id__navigation",
+        "parameters": [
+          {
+            "description": "Workbench run id.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The sandbox analyzer of the run.",
+            "in": "path",
+            "name": "analyzer_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "`tree` or `time`.",
+            "in": "query",
+            "name": "order",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Operator identity the BFF forwards.",
+            "in": "header",
+            "name": "X-Actor-Username",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Success: `{state, text, count_text, omitted_text, tree: [step], unlinked: [step], rows: [step]}`. `state` is `not-kept` with its `text` for a run that did not record the steps. A step is `{key, from, kind, kind_label, title, url, at_text, how, analysis_href, request_href, children: [step]}`; `rows` are the steps in order of time, without `children`. `unlinked` are the steps whose origin the record does not prove, each with what followed from it. Addresses are text, never to be opened."
+          },
+          "400": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Rejected: the query string is not acceptable."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "No such run in the caller's scope, or no sandbox analyzer of that id in it."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Elasticsearch refused or failed the read, or the web-page analysis file could not be read."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "The steps between the pages of a URL run (APIARY#4713, apiary-dashboard#735): every document request and visit of the run's navigation record, either nested under what it came from (`order=tree`, the default) or in order of time (`order=time`).",
+        "tags": [
+          "reports"
+        ]
+      }
+    },
     "/api/v1/workbench/runs/{id}/viewer/{analyzer_id}/network/{tab}": {
       "get": {
         "operationId": "get_api_v1_workbench_runs__id__viewer__analyzer_id__network__tab_",

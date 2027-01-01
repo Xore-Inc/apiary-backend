@@ -881,6 +881,7 @@ const ADMIN_READ_ROUTES: &[&str] = &[
     "/api/v1/workbench/runs/{id}/viewer/{analyzer_id}/debug",
     "/api/v1/workbench/runs/{id}/viewer/{analyzer_id}/pages",
     "/api/v1/workbench/runs/{id}/viewer/{analyzer_id}/behaviours",
+    "/api/v1/workbench/runs/{id}/viewer/{analyzer_id}/navigation",
     // APIARY#4666: analysts' notes.
     "/api/v1/workbench/runs/{id}/viewer/{analyzer_id}/notes",
     "/api/v1/config/history",

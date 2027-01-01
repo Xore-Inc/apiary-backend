@@ -1550,6 +1550,7 @@ fn routes_of_the_records(routes: ContractRouter) -> ContractRouter {
         .routes(utoipa_axum::routes!(run_compare::comparison))
         .routes(utoipa_axum::routes!(run_viewer_pages::pages))
         .routes(utoipa_axum::routes!(run_viewer_pages::behaviours))
+        .routes(utoipa_axum::routes!(run_viewer_pages::navigation))
         .routes(utoipa_axum::routes!(workbench_api::list_automation_profiles, workbench_api::create_automation_profile))
         .routes(utoipa_axum::routes!(workbench_api::update_automation_profile, workbench_api::delete_automation_profile))
         // #4222/#4223: operator uploads (admin only, streamed to disk).
