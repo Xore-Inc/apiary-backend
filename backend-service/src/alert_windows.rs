@@ -634,8 +634,15 @@ pub async fn preview(State(state): State<AppState>, Json(scope): Json<Scope>) ->
     }
     let count = matching.len();
     matching.truncate(PREVIEW_NAMED);
-    let complete = found["hits"]["total"]["value"].as_u64().unwrap_or(0) <= MOST_PREVIEWED as u64;
-    Ok(Json(json!({"since": since, "count": count, "complete": complete, "alerts": matching})))
+    // A failed shard or a timeout leaves alerts out without lowering anything else.
+    let incomplete = if crate::es::shards_failed(&found) > 0 || found["timed_out"] == true {
+        Some("The search answered only in part, so alerts can be missing here. Preview again.")
+    } else if found["hits"]["total"]["value"].as_u64().unwrap_or(0) > MOST_PREVIEWED as u64 {
+        Some("There were more alerts than one preview looks at.")
+    } else {
+        None
+    };
+    Ok(Json(json!({"since": since, "count": count, "complete": incomplete.is_none(), "incomplete_reason": incomplete, "alerts": matching})))
 }
 
 #[cfg(test)]
