@@ -421,10 +421,11 @@ mod tests {
     fn the_importers_list_is_reported_with_how_old_the_report_is() {
         let now = chrono::DateTime::parse_from_rfc3339("2027-01-01T12:00:00Z").unwrap().to_utc();
         let doc = |at: &str| json!({"@timestamp": at, "waiting": 5000, "waiting_max": 5000, "oldest_since": "2027-01-01T09:00:00Z",
-            "reading_paused": true, "refused": 2, "gone": 1, "last_error": "<urlopen error https://elasticsearch:9200>"});
+            "reading_paused": true, "refused": 2, "gone": 1, "unread_logs_removed": 3, "last_error": "<urlopen error https://elasticsearch:9200>"});
         let fresh = importer_state(&doc("2027-01-01T11:59:00Z"), now).unwrap();
         assert_eq!((fresh.waiting, fresh.waiting_max, fresh.refused, fresh.gone), (5000, 5000, 2, 1));
         assert_eq!((fresh.oldest_since.as_deref(), fresh.reading_paused, fresh.stale), (Some("2027-01-01T09:00:00Z"), true, false));
+        assert_eq!(fresh.unread_logs_removed, 3);
         assert!(importer_state(&doc("2027-01-01T11:00:00Z"), now).unwrap().stale, "an old report says nothing about now");
         assert!(!serde_json::to_string(&fresh).unwrap().contains("elasticsearch"), "the error text stays in the log");
         assert!(importer_state(&json!({}), now).is_none());
