@@ -353,7 +353,9 @@ fn problem(status: StatusCode, message: impl Into<String>) -> Response {
 
 /// The export directory a sandbox job's files are in, by its route.
 pub(crate) fn job_root(job: &str) -> Root {
-    if job.starts_with("windows-ghosts-") {
+    if job.starts_with("cape-") {
+        Root::CapeResults
+    } else if job.starts_with("windows-ghosts-") {
         Root::GhostsSandboxResults
     } else if job.starts_with("windows-") {
         Root::WindowsSandboxResults
