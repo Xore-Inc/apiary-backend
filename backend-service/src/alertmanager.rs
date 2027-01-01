@@ -379,16 +379,22 @@ async fn window_silences(client: &reqwest::Client, url: &str, windows: &[Window]
     Ok(())
 }
 
+/// The codes of the feeds whose dashboard alert is resolved.
+async fn resolved_codes(es: &Es, records: &[Lifecycle]) -> anyhow::Result<Vec<String>> {
+    let mut resolved = Vec::new();
+    for record in records {
+        let key = crate::finding::Finding::new(AlertKind::IngestLag, &record.feed).key();
+        if es.get_doc(crate::worker::ALERT_INDEX, &key).await?.is_some_and(|alert| crate::alert_review::silences(&alert)) {
+            resolved.push(record.code.clone());
+        }
+    }
+    Ok(resolved)
+}
+
 /// A silence in Alertmanager for each feed whose dashboard alert is resolved,
 /// and none for one that is open again (APIARY#4709: resolved stays quiet).
 async fn resolved_silences(es: &Es, client: &reqwest::Client, url: &str, now: DateTime<Utc>) -> anyhow::Result<()> {
-    let mut wanted = Vec::new();
-    for record in lifecycles(es).await? {
-        let key = crate::finding::Finding::new(AlertKind::IngestLag, &record.feed).key();
-        if es.get_doc(crate::worker::ALERT_INDEX, &key).await?.is_some_and(|alert| crate::alert_review::silences(&alert)) {
-            wanted.push(record.code);
-        }
-    }
+    let wanted = resolved_codes(es, &lifecycles(es).await?).await?;
     let silences: Vec<Value> = client.get(format!("{url}/api/v2/silences")).send().await?.error_for_status()?.json().await?;
     let mine: Vec<&Value> = silences.iter().filter(|s| s["createdBy"] == RESOLVED_BY && s["status"]["state"] != "expired").collect();
     let lasts = |silence: &Value| {
@@ -543,7 +549,9 @@ async fn service(url: Option<&str>) -> (Value, Vec<Value>) {
         .and_then(|body| serde_json::from_str::<Vec<Value>>(&body).ok())
         .unwrap_or_default()
         .iter()
-        .filter(|silence| silence["status"]["state"] != "expired" && silence["createdBy"] != MUTE_BY && silence["createdBy"] != WINDOW_BY)
+        .filter(|silence| silence["status"]["state"] != "expired")
+        // The backend's own silences are explained on the feed's row.
+        .filter(|silence| ![MUTE_BY, WINDOW_BY, RESOLVED_BY].iter().any(|own| silence["createdBy"] == *own))
         .map(|silence| {
             let feed = silence["matchers"]
                 .as_array()
@@ -587,6 +595,7 @@ pub async fn overview(State(state): State<AppState>, binding: ActorBinding) -> R
         silence["feed_name"] = json!(name);
     }
     let now = Utc::now();
+    let resolved = resolved_codes(&state.es, &records).await.map_err(bad_gateway)?;
     let held = alert_windows::all(&state.es).await.unwrap_or_default().iter().any(|window| window.open_at(now) && holds_feeds(window));
     let alerts: Vec<Value> = records
         .iter()
@@ -596,7 +605,8 @@ pub async fn overview(State(state): State<AppState>, binding: ActorBinding) -> R
             row["label"] = json!(label);
             row["tone"] = json!(tone);
             row["why"] = json!(why);
-            row["suppressed"] = json!(suppression(&settings).or(held.then_some("A maintenance window holds it.")));
+            let quiet = resolved.contains(&record.code).then_some("Its alert is resolved: nothing is sent until there is new evidence.");
+            row["suppressed"] = json!(suppression(&settings).or(held.then_some("A maintenance window holds it.")).or(quiet));
             row
         })
         .collect();

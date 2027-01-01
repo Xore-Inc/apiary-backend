@@ -32,6 +32,11 @@ pub(crate) const RESOLVED: &str = "resolved";
 /// How long a condition without events of its own must have been gone, with the
 /// worker watching, for its return to open a resolved alert again.
 const QUIET: chrono::Duration = chrono::Duration::hours(1);
+
+/// How long a worker watches before it says that a condition was gone. What
+/// lasts through a restart is seen in the first pass; this covers that pass
+/// failing. Longer would hide a return behind a resolved alert for good.
+const SETTLE: chrono::Duration = chrono::Duration::minutes(3);
 const MAX_REASON_CHARS: usize = 500;
 const MAX_EVIDENCE: usize = 10;
 /// How many references of a history are looked up when it is read.
@@ -163,7 +168,7 @@ pub(crate) fn reopen<K: Kind>(record: &mut Value, seen: &Finding<K>, watching_si
         Some(at) => at > decided,
         None => {
             let gone = record["LastSeen"].as_str().and_then(parsed).is_some_and(|last| now - last > QUIET);
-            gone && now - watching_since > QUIET
+            gone && now - watching_since > SETTLE
         }
     };
     if !new {
