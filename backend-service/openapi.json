@@ -1458,7 +1458,7 @@
             }
           },
           {
-            "description": "Split each analyzer further: `recipe` (saved selection and its revision) or `kind` (payload kind).",
+            "description": "Split each analyzer further: `recipe` (saved selection and its revision), `kind` (payload kind) or `size` (sample size band).",
             "in": "query",
             "name": "by",
             "required": false,

@@ -136,6 +136,10 @@ pub struct WorkbenchRun {
     pub id: String,
     pub payload_sha256: String,
     pub payload_kind: String,
+    /// APIARY#4708: the sample's size when the run was made, for the timing
+    /// split by size. None for a URL run and for runs from before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_bytes: Option<u64>,
     pub owner: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub recipe_id: String,

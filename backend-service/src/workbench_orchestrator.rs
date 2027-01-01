@@ -682,6 +682,8 @@ pub enum CreateRunError {
 /// comparison (run_groups.rs) shows both come from [`prepare`].
 pub(crate) struct Prepared {
     pub hash: String,
+    /// None for a URL run, which has no sample.
+    pub payload_bytes: Option<u64>,
     pub classification: PayloadClassification,
     pub url: Option<crate::run_target::UrlTarget>,
     pub tools: Vec<crate::run_tools::ToolRef>,
@@ -705,8 +707,8 @@ pub(crate) async fn prepare(state: &AppState, request: CreateRunRequest) -> Resu
         }
         Some(crate::run_target::url_target(&request.target_url, &request.url_mode).map_err(CreateRunError::Validation)?)
     };
-    let (hash, classification) = match &url_target {
-        Some(target) => (target.sha256.clone(), workbench_domain::url_classification()),
+    let (hash, classification, payload_bytes) = match &url_target {
+        Some(target) => (target.sha256.clone(), workbench_domain::url_classification(), None),
         None => {
             // #4030: a run opened by a Dionaea MD5 is keyed by the SHA-256 copy, so the
             // Ghidra and sandbox request markers carry the key those workers accept.
@@ -717,7 +719,7 @@ pub(crate) async fn prepare(state: &AppState, request: CreateRunRequest) -> Resu
             let payload = resolve_payload(&hash).map_err(|_| CreateRunError::NotFound)?;
             let (classification, ..) = crate::payload_paths::classify_captured(&payload)
                 .map_err(|_| CreateRunError::Validation("captured payload is unreadable".into()))?;
-            (hash, classification)
+            (hash, classification, Some(payload.size))
         }
     };
     let url_run = url_target.is_some();
@@ -851,6 +853,7 @@ pub(crate) async fn prepare(state: &AppState, request: CreateRunRequest) -> Resu
     );
     Ok(Prepared {
         hash,
+        payload_bytes,
         classification,
         url: url_target,
         tools,
@@ -979,6 +982,7 @@ pub(crate) fn planned_run(prepared: Prepared, id: String, owner: &str, registry:
         id,
         payload_sha256: prepared.hash,
         payload_kind: prepared.classification.code,
+        payload_bytes: prepared.payload_bytes,
         owner: owner.to_string(),
         recipe_id: prepared.recipe_id,
         recipe_revision: prepared.recipe_revision,
