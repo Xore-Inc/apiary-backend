@@ -206,10 +206,20 @@ fn a_receipt_that_is_not_plain_is_not_read() {
         json!({"version": 1, "job": "j", "run_id": "run_b", "checked_at": at(1), "checks": {"a": true}}),
         json!({"version": 1, "job": "j", "attempt": 2, "checked_at": at(1), "checks": {"a": true}}),
     ] {
-        assert_eq!(from_receipt(&bad, "j", "run_a", 1), None, "{bad}");
+        assert_eq!(from_receipt(&bad, "j", "run_a", 1, &at(0)), None, "{bad}");
     }
     let odd = json!({"version": 1, "job": "j", "checked_at": at(1), "checks": {"a": "true"}});
-    assert_eq!(from_receipt(&odd, "j", "run_a", 1).unwrap().state, FAILED);
+    assert_eq!(from_receipt(&odd, "j", "run_a", 1, &at(0)).unwrap().state, FAILED);
+}
+
+/// A receipt without a run or an attempt fits every attempt of the sample by name.
+#[test]
+fn a_receipt_from_before_the_attempt_is_not_its_own() {
+    let plain = json!({"version": 1, "job": "j", "checked_at": at(5), "checks": {"a": true}});
+    assert_eq!(from_receipt(&plain, "j", "run_a", 2, &at(6)), None);
+    for queued in [5, 4] {
+        assert_eq!(from_receipt(&plain, "j", "run_a", 2, &at(queued)).unwrap().state, PASSED, "{queued}");
+    }
 }
 
 fn report(minute: i64, verified: bool, drops: u64) -> ReadinessReport {

@@ -274,7 +274,7 @@ pub fn track(
             _ => attempt.job.as_str(),
         };
         let read = Some(job).filter(|job| !job.is_empty()).and_then(&receipt);
-        if let Some(cleanup) = read.and_then(|value| from_receipt(&value, job, &id, attempt.number)) {
+        if let Some(cleanup) = read.and_then(|value| from_receipt(&value, job, &id, attempt.number, &attempt.queued_at)) {
             attempt.cleanup = cleanup;
         } else if time(&attempt.finished_at).is_none_or(|end| now > end + RECEIPT_WAIT) {
             attempt.cleanup = Cleanup {
@@ -320,13 +320,17 @@ fn cleanup_at_end(attempt: &Attempt) -> Cleanup {
 }
 
 /// The outcome a receipt proves, or None when it is not this attempt's.
-fn from_receipt(value: &Value, job: &str, run_id: &str, number: i64) -> Option<Cleanup> {
+fn from_receipt(value: &Value, job: &str, run_id: &str, number: i64, queued_at: &str) -> Option<Cleanup> {
     let other_run = value["run_id"].as_str().is_some_and(|id| !id.is_empty() && id != run_id);
     let other_attempt = value["attempt"].as_i64().is_some_and(|n| n > 0 && n != number);
     if value["version"].as_i64() != Some(1) || value["job"].as_str() != Some(job) || other_run || other_attempt {
         return None;
     }
-    let checked_at = time(value["checked_at"].as_str()?)?.to_rfc3339();
+    let checked_at = time(value["checked_at"].as_str()?)?;
+    // A receipt that names no run is an earlier attempt's when it is older.
+    if time(queued_at).is_some_and(|queued| checked_at < queued) {
+        return None;
+    }
     let checks = value["checks"].as_object().filter(|c| !c.is_empty() && c.len() <= MAX_CHECKS)?;
     let mut failed: Vec<&str> = Vec::new();
     for (name, passed) in checks {
@@ -341,7 +345,7 @@ fn from_receipt(value: &Value, job: &str, run_id: &str, number: i64) -> Option<C
         true => (PASSED, String::new()),
         false => (FAILED, format!("not confirmed: {}", failed.join(", ").replace('_', " "))),
     };
-    Some(Cleanup { state: state.into(), checked_at, reason })
+    Some(Cleanup { state: state.into(), checked_at: checked_at.to_rfc3339(), reason })
 }
 
 #[cfg(test)]

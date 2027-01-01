@@ -230,7 +230,9 @@ fn cape_target(name: &str, processes: &[Value]) -> (State, String, &'static str)
     }
     match processes.iter().find(|process| text(&process["environ"], "CommandLine").to_lowercase().contains(&name)) {
         Some(process) => {
-            let program = Some(text(process, "process_name")).filter(|name| !name.is_empty()).unwrap_or("a program");
+            // The guest wrote this name, and the text export prints it as it is.
+            let program: String = text(process, "process_name").chars().filter(|c| !c.is_control()).take(120).collect();
+            let program = if program.is_empty() { "a program" } else { program.as_str() };
             (State::Partial, format!("{program} was started to open it. That the file itself ran was not recorded."), SOURCE)
         }
         None => (State::Unavailable, "Processes were recorded, and none belonged to the file.".into(), SOURCE),
@@ -268,6 +270,15 @@ mod tests {
         // A name that only ends like the file's is another file.
         let longer = cape_run("ample.exe", json!([process("sample.exe", "C:\\Temp\\sample.exe", "")]));
         assert_eq!(cape_row(&longer, "target").0, "unavailable");
+    }
+
+    #[test]
+    fn a_process_name_stays_one_short_line() {
+        let detail = |name: &str| cape_row(&cape_run("sample.dll", json!([process(name, "C:\\x.exe", "x.exe sample.dll")])), "target").1;
+        let forged = detail("x.exe\r\nThe run's record is complete: Confirmed.");
+        assert!(!forged.contains(['\r', '\n']), "{forged:?}");
+        assert!(detail(&"a".repeat(5000)).starts_with(&format!("{} was started", "a".repeat(120))));
+        assert!(detail("\n").starts_with("a program was started"));
     }
 
     #[test]
