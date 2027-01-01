@@ -431,3 +431,37 @@ pub async fn raw(
         data,
     ))
 }
+
+/// A file that is neither stored nor analysed, but that a run produced
+/// (apiary-sandbox#52): the links to it must not end in "no such payload".
+#[cfg(test)]
+mod produced_only_tests {
+    use super::*;
+    use crate::trust::{Role, VerifiedActor};
+
+    const SAMPLE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const PRODUCED: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+    async fn ask(role: Role, hash: &str) -> Result<PayloadDetail, StatusCode> {
+        let url = crate::test_store::serve(vec![(
+            "sandbox-analysis-v1",
+            "linux-1",
+            json!({"@timestamp": "2027-01-01T00:00:00Z", "sandbox": {"job": "linux-1", "sha256": SAMPLE, "target": {"kind": "file"},
+                "files_written": [{"path": "/tmp/x", "op": "written", "sha256": PRODUCED}]}}),
+        )])
+        .await;
+        let state = crate::caller_limits_router_tests::state(&url);
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("x-actor-username", "someone".parse().unwrap());
+        let actor = VerifiedActor { subject: "sub".into(), username: "someone".into(), role };
+        detail(State(state), headers, Some(axum::Extension(actor)), Path(hash.into())).await.map(|Json(page)| page).map_err(|(status, _)| status)
+    }
+
+    #[tokio::test]
+    async fn its_page_exists_for_those_who_may_see_the_link() {
+        let page = ask(Role::Admin, PRODUCED).await.expect("page");
+        assert!(!page.sample_in_store && page.analyses.is_empty());
+        assert_eq!(ask(Role::Viewer, PRODUCED).await.err(), Some(StatusCode::NOT_FOUND));
+        assert_eq!(ask(Role::Admin, &"e".repeat(64)).await.err(), Some(StatusCode::NOT_FOUND));
+    }
+}

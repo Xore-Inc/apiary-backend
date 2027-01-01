@@ -410,6 +410,69 @@ mod tests {
         assert!(read(&es, DROPPER_A, true).await.is_empty());
     }
 
+    /// A run whose runner took digests in the guest (apiary-sandbox#52), which
+    /// also kept a download that was hashed on the host.
+    fn guest_run(files: Value, downloads: Value) -> Value {
+        json!({"@timestamp": "2027-01-01T00:00:00Z", "sandbox": {"job": "linux-1", "sha256": DROPPER_A, "target": {"kind": "file"}, "files_written": files, "downloads": downloads}})
+    }
+
+    #[tokio::test]
+    async fn a_digest_the_guest_reports_links_and_says_so() {
+        let es = store(vec![guest_run(
+            json!([
+                {"path": "/tmp/x", "op": "written", "process": "pkg", "size": 3, "sha256": CHILD, "digest_by": "guest"},
+                {"path": "/tmp/big", "op": "written", "size": 60000000, "digest_missing": "too_large"}
+            ]),
+            json!([]),
+        )])
+        .await;
+        let children = read(&es, DROPPER_A, true).await;
+        assert_eq!(children.len(), 1, "{children:?}");
+        let row = &children[0];
+        assert_eq!((&row["sha256"], &row["operation"], &row["reported_by"]), (&json!(CHILD), &json!("written"), &json!("guest")));
+        assert_eq!((&row["path"], &row["process"], &row["size"]), (&json!("/tmp/x"), &json!("pkg"), &json!(3)));
+        assert_eq!(read(&es, CHILD, false).await[0]["sha256"], DROPPER_A);
+    }
+
+    #[tokio::test]
+    async fn only_what_the_sample_wrote_links_where_the_writer_is_known() {
+        let row = |sha: &str, op: &str, origin: &str| json!({"path": format!("C:\\{origin}-{op}"), "op": op, "origin": origin, "sha256": sha});
+        let es = store(vec![guest_run(
+            json!([
+                row(CHILD, "create", "sample"),
+                row(OTHER, "write", "system"),
+                row(OTHER, "write", "baseline"),
+                row(OTHER, "create", "tooling"),
+                row(OTHER, "delete", "sample"),
+            ]),
+            json!([]),
+        )])
+        .await;
+        let children = read(&es, DROPPER_A, true).await;
+        assert_eq!(children.iter().map(|row| row["sha256"].as_str().unwrap()).collect::<Vec<_>>(), [CHILD]);
+        assert!(read(&es, OTHER, false).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_hosts_digest_and_the_guests_stay_two_records() {
+        let es = store(vec![guest_run(
+            json!([
+                {"path": "/tmp/a", "op": "written", "sha256": CHILD},
+                {"path": "/tmp/b", "op": "written", "sha256": OTHER}
+            ]),
+            json!([{"sha256": CHILD, "name": "a", "kept": true}, {"sha256": DROPPER_B, "name": "b", "kept": true}]),
+        )])
+        .await;
+        let mut found: Vec<(String, String)> = read(&es, DROPPER_A, true)
+            .await
+            .iter()
+            .map(|row| (row["sha256"].as_str().unwrap()[..1].to_string(), row["reported_by"].as_str().unwrap().to_string()))
+            .collect();
+        found.sort();
+        let want = [("b", "host"), ("c", "guest"), ("c", "host"), ("d", "guest")].map(|(sha, by)| (sha.to_string(), by.to_string()));
+        assert_eq!(found, want);
+    }
+
     async fn get(state: &AppState, hash: &str, direction: &str, after: &str) -> Result<Value, StatusCode> {
         let asked = DerivationsQuery { direction: direction.into(), after: after.into() };
         derivations(State(state.clone()), Path(hash.into()), Query(asked)).await.map(|Json(body)| body).map_err(|(status, _)| status)
