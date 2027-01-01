@@ -13236,7 +13236,7 @@
                 "schema": {}
               }
             },
-            "description": "Success: `{sha256, direction, rows: [{sha256, kind, run, run_id, at, analyzer_version, evidence, operation, name, path, size, pid, same_as_parent?}], next, truncated}`. `sha256` of a row is the other end of the link, null for a run that opened a URL."
+            "description": "Success: `{sha256, direction, rows: [{sha256, kind, run, run_id, at, analyzer_version, evidence, operation, name, path, size, pid, process, reported_by, same_as_parent?}], next, truncated}`. `reported_by` is `host` or `guest`. `sha256` of a row is the other end of the link, null for a run that opened a URL."
           },
           "400": {
             "content": {

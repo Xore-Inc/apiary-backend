@@ -96,10 +96,35 @@ fn without_a_receipt_it_stays_unmeasured() {
     track(&mut r, t(66), nothing, |_| None);
     assert_eq!(states(&r)[0].1, UNMEASURED);
     assert!(!r.cleanup_pending);
-    let mut cape = run("cape");
-    end(&mut cape, "completed", "");
-    track(&mut cape, t(5), nothing, |_| None);
-    assert_eq!(states(&cape)[0].1, UNMEASURED);
+}
+
+/// apiary-sandbox#58: CAPE results name no job, so its receipt is named after
+/// the sample and lies in the CAPE results.
+#[test]
+fn a_cape_receipt_is_found_under_the_samples_name() {
+    let sha = "c".repeat(64);
+    let job = format!("cape-{sha}");
+    assert!(matches!(crate::run_zip::job_root(&job), crate::host_fs::Root::CapeResults));
+    for by_target in [true, false] {
+        let mut r = run("cape");
+        if by_target {
+            r.children[0].target_hash = sha.clone();
+        } else {
+            r.payload_sha256 = sha.clone();
+        }
+        end(&mut r, "completed", "");
+        track(&mut r, t(5), nothing, |_| None);
+        assert_eq!(states(&r), [("completed", PENDING)]);
+        track(&mut r, t(7), nothing, |asked| (asked == job).then(|| receipt(&job, 6, false)));
+        assert_eq!(states(&r), [("completed", FAILED)]);
+        assert_eq!(r.attempt_log[0].job, "", "a receipt names no job of the run");
+    }
+    let mut silent = run("cape");
+    silent.payload_sha256 = sha.clone();
+    end(&mut silent, "completed", "");
+    track(&mut silent, t(5), nothing, |_| None);
+    track(&mut silent, t(66), nothing, |_| None);
+    assert_eq!(states(&silent)[0].1, UNMEASURED);
 }
 
 #[test]

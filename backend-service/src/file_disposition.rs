@@ -241,11 +241,57 @@ pub struct Outcome {
     pub files: u64,
 }
 
+/// Where the file importer puts what it still holds (APIARY#5477).
+const STATUS: (&str, &str) = ("dashboard-extracted-files-status-v1", "importer");
+/// The importer writes each minute; older than this it says nothing about now.
+const STALE_MINUTES: i64 = 10;
+
+/// The importer's saved list of files it has read about and not stored yet.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct ImporterState {
+    /// When the importer said this.
+    pub as_of: String,
+    /// `as_of` is so old that the importer may not be running.
+    pub stale: bool,
+    pub waiting: u64,
+    /// The list's limit; when it is reached no further log lines are read.
+    pub waiting_max: u64,
+    pub oldest_since: Option<String>,
+    pub reading_paused: bool,
+    /// Since the importer's state began: documents the store refused for good,
+    /// and files given up because they stayed missing or unreadable.
+    pub refused: u64,
+    pub gone: u64,
+    /// Sensor logs their retention removed before they were read to the end.
+    pub unread_logs_removed: u64,
+}
+
+/// The status document, field by field: its error text stays with the log.
+fn importer_state(doc: &Value, now: chrono::DateTime<chrono::Utc>) -> Option<ImporterState> {
+    let as_of = doc["@timestamp"].as_str()?;
+    let number = |field: &str| doc[field].as_u64().unwrap_or_default();
+    let stale = chrono::DateTime::parse_from_rfc3339(as_of)
+        .map_or(true, |at| now.signed_duration_since(at) > chrono::Duration::minutes(STALE_MINUTES));
+    Some(ImporterState {
+        as_of: as_of.to_string(),
+        stale,
+        waiting: number("waiting"),
+        waiting_max: number("waiting_max"),
+        oldest_since: doc["oldest_since"].as_str().map(str::to_string),
+        reading_paused: doc["reading_paused"] == true,
+        refused: number("refused"),
+        gone: number("gone"),
+        unread_logs_removed: number("unread_logs_removed"),
+    })
+}
+
 /// The answer: how many files were seen, and the outcomes that are not zero.
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct DispositionReport {
     pub observed: u64,
     pub outcomes: Vec<Outcome>,
+    /// Null until the importer has reported, or when that could not be read.
+    pub importer: Option<ImporterState>,
 }
 
 impl FileDispositions {
@@ -273,14 +319,22 @@ impl FileDispositions {
                 .filter(|(_, _, files)| *files > 0)
                 .map(|(outcome, label, files)| Outcome { outcome, label, files })
                 .collect(),
+            importer: None,
         }
     }
 }
 
 /// The last 24 hours, or nothing when a read failed.
 pub async fn read(state: &AppState) -> Option<DispositionReport> {
-    match read_at(state, chrono::Utc::now()).await {
-        Ok(dispositions) => Some(dispositions.report()),
+    let now = chrono::Utc::now();
+    match read_at(state, now).await {
+        Ok(dispositions) => {
+            let status = state.es.get_doc(STATUS.0, STATUS.1).await.unwrap_or_else(|error| {
+                tracing::warn!(%error, "file-dispositions: importer status unread");
+                None
+            });
+            Some(DispositionReport { importer: status.and_then(|doc| importer_state(&doc, now)), ..dispositions.report() })
+        }
         Err(error) => {
             tracing::warn!(%error, "file-dispositions: read failed");
             None
@@ -363,5 +417,20 @@ mod tests {
         assert_eq!((before.pending, after.pending), (1 + 1, 1));
         assert_eq!((before.cut_off, before.gap, before.gap_and_cut_off), (after.cut_off, after.gap, after.gap_and_cut_off));
         assert_eq!(after, tally(&answer(), &set(&["aa", "bb", "cc", "dd"]), &set(&[]), 500));
+    }
+
+    /// APIARY#5477: what the importer says is waiting, as the page shows it.
+    #[test]
+    fn the_importers_list_is_reported_with_how_old_the_report_is() {
+        let now = chrono::DateTime::parse_from_rfc3339("2027-01-01T12:00:00Z").unwrap().to_utc();
+        let doc = |at: &str| json!({"@timestamp": at, "waiting": 5000, "waiting_max": 5000, "oldest_since": "2027-01-01T09:00:00Z",
+            "reading_paused": true, "refused": 2, "gone": 1, "unread_logs_removed": 3, "last_error": "<urlopen error https://elasticsearch:9200>"});
+        let fresh = importer_state(&doc("2027-01-01T11:59:00Z"), now).unwrap();
+        assert_eq!((fresh.waiting, fresh.waiting_max, fresh.refused, fresh.gone), (5000, 5000, 2, 1));
+        assert_eq!((fresh.oldest_since.as_deref(), fresh.reading_paused, fresh.stale), (Some("2027-01-01T09:00:00Z"), true, false));
+        assert_eq!(fresh.unread_logs_removed, 3);
+        assert!(importer_state(&doc("2027-01-01T11:00:00Z"), now).unwrap().stale, "an old report says nothing about now");
+        assert!(!serde_json::to_string(&fresh).unwrap().contains("elasticsearch"), "the error text stays in the log");
+        assert!(importer_state(&json!({}), now).is_none());
     }
 }

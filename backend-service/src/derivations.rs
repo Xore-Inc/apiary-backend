@@ -3,9 +3,12 @@
 //! produced. One hop per call, never recursive.
 //!
 //! Read straight from the run documents, so a run that is deleted takes its
-//! links with it. A link needs the SHA-256 of a whole file: CAPE's collected
-//! files and a browser run's kept downloads. A file name, a path, a URL's hash
-//! and a body a run received over the network establish nothing.
+//! links with it. A link needs the SHA-256 of a whole file. CAPE's collected
+//! files and a browser run's kept downloads are hashed on the host. A run's
+//! written files (`files_written`, apiary-sandbox#52) carry a digest the guest
+//! reported, which the sample can influence: every row says which it is, and
+//! the two are never merged. A file name, a path, a URL's hash and a body a
+//! run received over the network establish nothing.
 
 use std::collections::BTreeMap;
 use std::ops::Bound;
@@ -44,6 +47,10 @@ struct Child {
     path: String,
     size: Option<u64>,
     pid: Option<u64>,
+    /// The writing program, where the record names it and no process id.
+    process: String,
+    /// `host` or `guest`: who took the digest.
+    reported_by: &'static str,
 }
 
 struct Run {
@@ -94,6 +101,8 @@ fn run_of(hit: &Value) -> Option<Run> {
                         path: first(&file["guest_paths"]),
                         size,
                         pid: file["pid"].as_u64().filter(|pid| *pid > 0),
+                        process: String::new(),
+                        reported_by: "host",
                     })
                 })
                 .collect()
@@ -114,6 +123,22 @@ fn run_of(hit: &Value) -> Option<Run> {
         });
     }
     let sandbox = source.get("sandbox")?;
+    // Where the writer is known (Windows), only what the sample's own processes
+    // wrote: the rest is the guest system's background work and our tooling.
+    let written = items(&sandbox["files_written"])
+        .filter(|file| file["op"] != "delete" && matches!(file["origin"].as_str(), None | Some("") | Some("sample")))
+        .filter_map(|file| {
+            Some(Child {
+                sha256: sha256(&file["sha256"])?,
+                operation: "written",
+                name: String::new(),
+                path: first(&file["path"]),
+                size: file["size"].as_u64(),
+                pid: None,
+                process: first(&file["process"]),
+                reported_by: "guest",
+            })
+        });
     let children = items(&sandbox["downloads"])
         .filter(|file| file["kept"] == true)
         .filter_map(|file| {
@@ -124,8 +149,11 @@ fn run_of(hit: &Value) -> Option<Run> {
                 path: String::new(),
                 size: file["size"].as_u64(),
                 pid: None,
+                process: String::new(),
+                reported_by: "host",
             })
         })
+        .chain(written)
         .collect();
     Some(Run {
         kind: "sandbox",
@@ -140,7 +168,7 @@ fn run_of(hit: &Value) -> Option<Run> {
 }
 
 /// What orders the rows, newest run first, and tells two observations apart.
-type Key = (std::cmp::Reverse<String>, String, String, String, String, String, String, Option<u64>);
+type Key = (std::cmp::Reverse<String>, String, String, String, String, String, String, Option<u64>, String);
 
 /// One row per observation; the same one twice (a repeated export) is one.
 fn rows(runs: &[Run], hash: &str, children: bool) -> BTreeMap<Key, Value> {
@@ -165,12 +193,14 @@ fn rows(runs: &[Run], hash: &str, children: bool) -> BTreeMap<Key, Value> {
                 child.path.clone(),
                 child.name.clone(),
                 child.pid,
+                child.process.clone(),
             );
             let mut row = json!({
                 "sha256": other, "kind": run.kind, "run": run.run, "run_id": run.run_id, "at": run.at,
                 "analyzer_version": run.revision, "evidence": run.evidence,
                 "operation": child.operation, "name": child.name, "path": child.path,
                 "size": child.size, "pid": child.pid,
+                "process": child.process, "reported_by": child.reported_by,
             });
             if children {
                 row["same_as_parent"] = json!(child.sha256 == hash);
@@ -182,14 +212,14 @@ fn rows(runs: &[Run], hash: &str, children: bool) -> BTreeMap<Key, Value> {
 }
 
 fn cursor(key: &Key) -> String {
-    let parts = json!([key.0 .0, key.1, key.2, key.3, key.4, key.5, key.6, key.7]);
+    let parts = json!([key.0 .0, key.1, key.2, key.3, key.4, key.5, key.6, key.7, key.8]);
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(parts.to_string())
 }
 
 fn after(text: &str) -> Option<Key> {
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(text).ok()?;
-    let (at, kind, run, sha, operation, path, name, pid) = serde_json::from_slice(&bytes).ok()?;
-    Some((std::cmp::Reverse(at), kind, run, sha, operation, path, name, pid))
+    let (at, kind, run, sha, operation, path, name, pid, process) = serde_json::from_slice(&bytes).ok()?;
+    Some((std::cmp::Reverse(at), kind, run, sha, operation, path, name, pid, process))
 }
 
 /// The run documents that can hold a link of `hash` in this direction.
@@ -197,7 +227,7 @@ fn query(hash: &str, children: bool) -> Value {
     let fields: &[&str] = if children {
         &["sandbox.sha256", "cape.sha256"]
     } else {
-        &["sandbox.downloads.sha256", "cape.report.dropped.sha256", "cape.report.CAPE.payloads.sha256"]
+        &["sandbox.downloads.sha256", "sandbox.files_written.sha256", "cape.report.dropped.sha256", "cape.report.CAPE.payloads.sha256"]
     };
     let should: Vec<Value> = fields.iter().map(|field| json!({"term": {*field: hash}})).collect();
     let file = ["sha256", "name", "guest_paths", "size", "pid"];
@@ -219,6 +249,7 @@ fn query(hash: &str, children: bool) -> Value {
     for list in ["cape.report.dropped", "cape.report.CAPE.payloads"] {
         source.extend(file.iter().map(|field| format!("{list}.{field}")));
     }
+    source.extend(["sha256", "path", "op", "process", "origin", "size"].map(|field| format!("sandbox.files_written.{field}")));
     json!({
         "size": MAX_RUNS,
         "track_total_hits": true,
@@ -226,6 +257,17 @@ fn query(hash: &str, children: bool) -> Value {
         "query": {"bool": {"should": should, "minimum_should_match": 1}},
         "sort": [{"@timestamp": {"order": "desc", "unmapped_type": "date"}}]
     })
+}
+
+/// Whether a recorded run produced exactly these bytes, for a payload that is
+/// neither stored nor analysed: the links to it must lead to a page.
+pub(crate) async fn produced_by_a_run(state: &AppState, hash: &str) -> anyhow::Result<bool> {
+    if hash.len() != 64 {
+        return Ok(false);
+    }
+    let result = state.es.search_index(&["sandbox-analysis-v1", "cape-analysis-v1"], query(hash, false)).await?;
+    let runs: Vec<Run> = items(&result["hits"]["hits"]).filter_map(run_of).collect();
+    Ok(!rows(&runs, hash, false).is_empty())
 }
 
 fn store_failed(error: impl std::fmt::Display) -> (StatusCode, String) {
@@ -243,7 +285,7 @@ fn store_failed(error: impl std::fmt::Display) -> (StatusCode, String) {
         ("after" = inline(Option<String>), Query, description = "The `next` of the page before."),
     ),
     responses(
-        (status = 200, description = "Success: `{sha256, direction, rows: [{sha256, kind, run, run_id, at, analyzer_version, evidence, operation, name, path, size, pid, same_as_parent?}], next, truncated}`. `sha256` of a row is the other end of the link, null for a run that opened a URL.", body = inline(serde_json::Value), content_type = "application/json"),
+        (status = 200, description = "Success: `{sha256, direction, rows: [{sha256, kind, run, run_id, at, analyzer_version, evidence, operation, name, path, size, pid, process, reported_by, same_as_parent?}], next, truncated}`. `reported_by` is `host` or `guest`. `sha256` of a row is the other end of the link, null for a run that opened a URL.", body = inline(serde_json::Value), content_type = "application/json"),
         (status = 400, description = "Rejected: not a payload id, a direction, or a `next` of this route.", body = String, content_type = "text/plain"),
         (status = 502, description = "Elasticsearch failed.", body = String, content_type = "text/plain"),
     ),
@@ -408,6 +450,69 @@ mod tests {
         assert_eq!(parents.len(), 2);
         assert!(parents.iter().all(|row| row["sha256"].is_null()), "{parents:?}");
         assert!(read(&es, DROPPER_A, true).await.is_empty());
+    }
+
+    /// A run whose runner took digests in the guest (apiary-sandbox#52), which
+    /// also kept a download that was hashed on the host.
+    fn guest_run(files: Value, downloads: Value) -> Value {
+        json!({"@timestamp": "2027-01-01T00:00:00Z", "sandbox": {"job": "linux-1", "sha256": DROPPER_A, "target": {"kind": "file"}, "files_written": files, "downloads": downloads}})
+    }
+
+    #[tokio::test]
+    async fn a_digest_the_guest_reports_links_and_says_so() {
+        let es = store(vec![guest_run(
+            json!([
+                {"path": "/tmp/x", "op": "written", "process": "pkg", "size": 3, "sha256": CHILD, "digest_by": "guest"},
+                {"path": "/tmp/big", "op": "written", "size": 60000000, "digest_missing": "too_large"}
+            ]),
+            json!([]),
+        )])
+        .await;
+        let children = read(&es, DROPPER_A, true).await;
+        assert_eq!(children.len(), 1, "{children:?}");
+        let row = &children[0];
+        assert_eq!((&row["sha256"], &row["operation"], &row["reported_by"]), (&json!(CHILD), &json!("written"), &json!("guest")));
+        assert_eq!((&row["path"], &row["process"], &row["size"]), (&json!("/tmp/x"), &json!("pkg"), &json!(3)));
+        assert_eq!(read(&es, CHILD, false).await[0]["sha256"], DROPPER_A);
+    }
+
+    #[tokio::test]
+    async fn only_what_the_sample_wrote_links_where_the_writer_is_known() {
+        let row = |sha: &str, op: &str, origin: &str| json!({"path": format!("C:\\{origin}-{op}"), "op": op, "origin": origin, "sha256": sha});
+        let es = store(vec![guest_run(
+            json!([
+                row(CHILD, "create", "sample"),
+                row(OTHER, "write", "system"),
+                row(OTHER, "write", "baseline"),
+                row(OTHER, "create", "tooling"),
+                row(OTHER, "delete", "sample"),
+            ]),
+            json!([]),
+        )])
+        .await;
+        let children = read(&es, DROPPER_A, true).await;
+        assert_eq!(children.iter().map(|row| row["sha256"].as_str().unwrap()).collect::<Vec<_>>(), [CHILD]);
+        assert!(read(&es, OTHER, false).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_hosts_digest_and_the_guests_stay_two_records() {
+        let es = store(vec![guest_run(
+            json!([
+                {"path": "/tmp/a", "op": "written", "sha256": CHILD},
+                {"path": "/tmp/b", "op": "written", "sha256": OTHER}
+            ]),
+            json!([{"sha256": CHILD, "name": "a", "kept": true}, {"sha256": DROPPER_B, "name": "b", "kept": true}]),
+        )])
+        .await;
+        let mut found: Vec<(String, String)> = read(&es, DROPPER_A, true)
+            .await
+            .iter()
+            .map(|row| (row["sha256"].as_str().unwrap()[..1].to_string(), row["reported_by"].as_str().unwrap().to_string()))
+            .collect();
+        found.sort();
+        let want = [("b", "host"), ("c", "guest"), ("c", "host"), ("d", "guest")].map(|(sha, by)| (sha.to_string(), by.to_string()));
+        assert_eq!(found, want);
     }
 
     async fn get(state: &AppState, hash: &str, direction: &str, after: &str) -> Result<Value, StatusCode> {
