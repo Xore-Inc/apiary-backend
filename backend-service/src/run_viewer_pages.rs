@@ -539,6 +539,96 @@ mod tests {
         pages_answer("run_a", "windows-sandbox", &sandbox(), Some(webpages), &[], &q, "w-1")["pages"].as_array().unwrap().clone()
     }
 
+    fn nav(entries: Vec<Value>) -> Value {
+        json!({"pages": [{"id": "1", "title": "Start", "requests": [0, 1]}, {"id": "2", "title": "Second", "requests": [2]}],
+               "navigation": {"omitted": 0, "entries": entries}})
+    }
+
+    fn step(n: u64, kind: &str, page: &str, from: &str, relation: &str, reason: &str) -> Value {
+        json!({"id": format!("n{n}"), "kind": kind, "url": "https://example.test/same", "at": 1796508000.0 + n as f64, "page": page,
+               "status": if kind == "redirect" { 302 } else { 200 }, "request": n - 1,
+               "from": if from.is_empty() { Value::Null } else { json!(from) }, "relation": relation,
+               "confidence": if from.is_empty() { "" } else { "confirmed" }, "reason": reason,
+               "reason_text": if reason.is_empty() { "" } else { "no request was recorded for it" }})
+    }
+
+    fn navigation(webpages: &Value, order: &str) -> Value {
+        navigation_answer("run_a", "windows-sandbox", &sandbox(), Some(webpages), order, "w-1")
+    }
+
+    fn keys(nodes: &Value) -> Vec<&str> {
+        nodes.as_array().into_iter().flatten().map(|node| node["key"].as_str().unwrap()).collect()
+    }
+
+    /// APIARY#4713, apiary-dashboard#735: two tabs taking turns, one address
+    /// visited again and again, a frame, and a visit nothing was requested for.
+    #[test]
+    fn the_steps_are_listed_under_what_they_came_from_and_the_rest_apart() {
+        let graph = nav(vec![
+            step(1, "page", "1", "", "", "browser-started"),
+            step(2, "page", "2", "n1", "new-tab", ""),
+            step(3, "frame", "", "n1", "frame", ""),
+            step(4, "page", "", "n2", "link", ""),
+            step(5, "page", "", "", "", "no-request"),
+            step(6, "page", "", "n5", "link", ""),
+        ]);
+        let answer = navigation(&graph, "tree");
+        assert_eq!((&answer["state"], &answer["count_text"]), (&json!("recorded"), &json!("6 steps")));
+        assert_eq!((keys(&answer["tree"]), keys(&answer["unlinked"])), (vec!["n1"], vec!["n5"]));
+        let start = &answer["tree"][0];
+        assert_eq!(keys(&start["children"]), ["n2", "n3"]);
+        assert_eq!(keys(&start["children"][0]["children"]), ["n4"]);
+        assert_eq!(keys(&answer["unlinked"][0]["children"]), ["n6"]);
+        assert_eq!(start["how"], "The browser itself started it, not a page.");
+        assert_eq!(answer["unlinked"][0]["how"], "Origin not known: no request was recorded for it.");
+        assert_eq!(start["children"][0]["how"], "Opened in a new tab from Start");
+        assert_eq!(start["children"][1]["how"], "Shown in a frame of Start");
+        assert_eq!(start["children"][0]["children"][0]["how"], "Opened from Second");
+        assert_eq!((&start["kind_label"], &start["title"], &start["at_text"]), (&json!("Page"), &json!("Start"), &start["at_text"]));
+        // The request is opened on the page that lists it, and only there.
+        assert_eq!(start["request_href"], "/analysis/web/run_a/1?tab=http&request=0");
+        assert_eq!(start["children"][1]["request_href"], "/analysis/web/run_a/2?tab=http&request=2");
+        assert_eq!(start["children"][0]["children"][0]["request_href"], Value::Null);
+
+        let rows = navigation(&graph, "time");
+        assert_eq!(keys(&rows["rows"]), ["n1", "n2", "n3", "n4", "n5", "n6"]);
+        assert_eq!((&rows["rows"][3]["from"], rows["rows"][3].get("children")), (&json!("n2"), None));
+    }
+
+    #[test]
+    fn a_redirect_a_cached_answer_a_circle_and_a_long_chain_are_all_listed_once() {
+        let mut cached = step(3, "page", "", "n2", "redirect", "");
+        cached["status"] = json!(304);
+        let mut entries = vec![step(1, "page", "1", "", "", "browser-started"), step(2, "redirect", "", "n1", "link", ""), cached];
+        // A record that goes in a circle, and one whose parent is not there.
+        entries.extend([step(4, "page", "", "n5", "link", ""), step(5, "page", "", "n4", "link", ""), step(6, "page", "", "n99", "link", "")]);
+        let answer = navigation(&nav(entries), "tree");
+        let redirect = &answer["tree"][0]["children"][0];
+        assert_eq!((&redirect["kind_label"], &redirect["children"][0]["kind_label"]), (&json!("Redirect (302)"), &json!("Page, answered 304")));
+        assert_eq!(redirect["children"][0]["how"], "Redirected from https://example.test/same");
+        assert_eq!(keys(&answer["unlinked"]), ["n4", "n6"]);
+        assert_eq!(keys(&answer["unlinked"][0]["children"]), ["n5"]);
+
+        // A chain longer than the answer nests goes on side by side.
+        let mut chain = vec![step(1, "page", "1", "", "", "browser-started")];
+        chain.extend((2..=40).map(|n| step(n, "page", "", &format!("n{}", n - 1), "link", "")));
+        let answer = navigation(&nav(chain), "tree");
+        let mut at = &answer["tree"][0];
+        let mut deep = 1;
+        while keys(&at["children"]).len() == 1 {
+            at = &at["children"][0];
+            deep += 1;
+        }
+        assert_eq!((deep, keys(&at["children"]).len()), (MAX_NESTED - 1, 40 - (MAX_NESTED - 1)));
+    }
+
+    #[test]
+    fn a_run_without_the_record_says_so() {
+        let answer = navigation(&webpages(), "tree");
+        assert_eq!((&answer["state"], keys(&answer["tree"])), (&json!("not-kept"), vec![]));
+        assert_eq!(answer["text"], "This run did not record how its pages lead to each other.");
+    }
+
     #[test]
     fn a_page_names_the_page_before_its_redirects_and_what_it_led_to() {
         let pages = answer(&linked(), false);
