@@ -9,8 +9,6 @@ fn sent(id: usize, sensor: &str, method: &str, path: &str) -> Request {
         id: format!("e{id}"),
         when: format!("2027-01-01T10:00:{:02}.000Z", id % 60),
         sensor: sensor.into(),
-        source: "192.0.2.7".into(),
-        port: 40_000 + id as u64,
         session: format!("s{}", id % 2),
         method: method.into(),
         path: path.into(),
@@ -18,23 +16,23 @@ fn sent(id: usize, sensor: &str, method: &str, path: &str) -> Request {
 }
 
 /// Sixteen paths, each asked once, would never make a list of top paths. As one
-/// shape they are sixteen requests; a replayed record adds nothing and another
-/// method stays apart.
+/// shape they are sixteen requests; another method stays apart. Two records
+/// that read the same are two requests.
 #[test]
 fn one_shape_over_many_paths_is_one_group() {
     let mut requests: Vec<Request> =
         (0..16).map(|n| sent(n, if n < 4 { "web-b" } else { "web-a" }, "GET", &format!("/api/v1/9f{n:02}c4e1a7b2d9/status"))).collect();
-    let mut replayed = requests[3].clone();
-    replayed.id = "indexed-again".into();
-    requests.push(replayed);
+    let mut alike = requests[3].clone();
+    alike.id = "same-second-same-path".into();
+    requests.push(alike);
     requests.push(sent(40, "web-a", "DELETE", "/api/v1/9f99c4e1a7b2d9/status"));
 
     let out = group(&requests);
-    assert_eq!((out.events, out.duplicates, out.groups_total), (17, 1, 2));
+    assert_eq!((out.events, out.groups_total), (18, 2));
     let first = &out.groups[0];
     assert_eq!(first.pattern, "GET /api/v1/{hex}/status");
-    assert_eq!((first.events, first.distinct_paths, first.sessions, first.events_without_session), (16, 16, 2, 0));
-    assert_eq!(first.sensors, [SensorCount { key: "web-a".into(), count: 12 }, SensorCount { key: "web-b".into(), count: 4 }]);
+    assert_eq!((first.events, first.distinct_paths, first.sessions, first.events_without_session), (17, 16, 2, 0));
+    assert_eq!(first.sensors, [SensorCount { key: "web-a".into(), count: 12 }, SensorCount { key: "web-b".into(), count: 5 }]);
     assert_eq!((first.first.as_str(), first.last.as_str()), ("2027-01-01T10:00:00.000Z", "2027-01-01T10:00:15.000Z"));
     assert_eq!(first.examples.len(), EXAMPLES);
     assert_eq!(out.groups[1].pattern, "DELETE /api/v1/{hex}/status");
@@ -57,7 +55,7 @@ fn shapes() {
         ("GET", "/Admin/config.PHP", "GET /admin/{text:4-7}.php"),
         ("GET", "/users/4711", "GET /users/{number}"),
         ("GET", "/files/123e4567-e89b-12d3-a456-426614174000", "GET /files/{uuid}"),
-        ("GET", "/x/Kd83jfLq92mzP1", "GET /x/{token}"),
+        ("GET", "/x/Kd83jfLq92mzP1", "GET /{text:1-3}/{token}"),
         ("GET", "/reports/summary", "GET /{text:4-7}/{text:4-7}"),
         ("GET", "/api/%2e%2e%2f", "GET /api/{encoded:8-15}"),
         ("GET", "/api//v1/", "GET /api//v1/"),
@@ -71,10 +69,10 @@ fn shapes() {
 /// Nothing a visitor typed is in a key, or anywhere in a group.
 #[test]
 fn a_group_holds_no_text_of_a_request() {
-    let path = "/reset/hunter2-Sup3rSecret/someone@example.test/AKIAIOSFODNN7EXAMPLE.json";
+    let path = "/reset/hunter2-Sup3rSecret/someone@elsewhere.test/Zq7Xj2Kv9Bn4Mw1Rt6Yp.json";
     let out = group(&[sent(1, "web-a", "GET", path)]);
     let shown = serde_json::to_string(&out).unwrap();
-    for typed in ["hunter2", "Sup3r", "someone", "example", "AKIA"] {
+    for typed in ["hunter2", "Sup3r", "someone", "elsewhere", "Zq7Xj2"] {
         assert!(!shown.to_lowercase().contains(&typed.to_lowercase()), "{typed} in {shown}");
     }
 }

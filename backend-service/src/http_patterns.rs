@@ -5,6 +5,9 @@
 //! holds no text of the request: each part of a path is a word from a fixed
 //! list or the kind and length of what stood there.
 //!
+//! Every record is counted. Nothing identifies one request on every sensor, so
+//! no record is taken for a repeat of another.
+//!
 //! A shared shape says nothing about who sent the requests.
 
 use std::collections::{BTreeMap, HashSet};
@@ -30,6 +33,7 @@ const PAGE: u64 = 5_000;
 const SEGMENTS: usize = 8;
 const GROUPS: usize = 100;
 const EXAMPLES: usize = 3;
+const NOTE: &str = "Every record is counted. A request that was recorded twice counts twice.";
 
 const METHODS: &[&str] = &[
     "GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS", "PATCH", "TRACE", "CONNECT", "PROPFIND", "PROPPATCH", "MKCOL", "COPY", "MOVE",
@@ -116,18 +120,9 @@ struct Request {
     id: String,
     when: String,
     sensor: String,
-    source: String,
-    port: u64,
     session: String,
     method: String,
     path: String,
-}
-
-impl Request {
-    /// One request, however often it was indexed.
-    fn identity(&self) -> (String, String, String, u64, String, String) {
-        (self.sensor.clone(), self.when.clone(), self.source.clone(), self.port, self.method.clone(), self.path.clone())
-    }
 }
 
 #[derive(Serialize, Debug, PartialEq)]
@@ -162,7 +157,6 @@ struct Group {
 #[derive(Serialize, Debug, Default)]
 struct Grouped {
     events: u64,
-    duplicates: u64,
     without_path: u64,
     groups_total: u64,
     groups: Vec<Group>,
@@ -182,13 +176,8 @@ fn group(requests: &[Request]) -> Grouped {
         examples: Vec<&'a Request>,
     }
     let mut out = Grouped::default();
-    let mut seen = HashSet::new();
     let mut groups: BTreeMap<String, Collected> = BTreeMap::new();
     for request in requests {
-        if !seen.insert(request.identity()) {
-            out.duplicates += 1;
-            continue;
-        }
         if request.path.is_empty() {
             out.without_path += 1;
             continue;
@@ -238,7 +227,7 @@ fn group(requests: &[Request]) -> Grouped {
         })
         .collect();
     // Stable, so equal counts stay in the order of their keys.
-    rows.sort_by(|a, b| b.events.cmp(&a.events));
+    rows.sort_by_key(|row| std::cmp::Reverse(row.events));
     rows.truncate(GROUPS);
     out.groups = rows;
     out
@@ -258,6 +247,8 @@ fn default_range() -> String {
 pub struct Patterns {
     version: u32,
     range: String,
+    /// What the counts are, in words for a page.
+    note: &'static str,
     /// False when the window holds more than was read, or a shard failed.
     complete: bool,
     /// Requests with a path whose sensor records no method: they are in no group.
@@ -274,8 +265,6 @@ fn request(hit: &Value) -> Request {
         id: text(&hit["_id"]),
         when: text(&source["@timestamp"]),
         sensor: text(&source["event"]["sensor"]),
-        source: text(&source["source"]["ip"]),
-        port: source["source"]["port"].as_u64().unwrap_or(0),
         session: text(&source["session"]["id"]),
         method: text(&source["honeypot"]["method"]),
         path,
@@ -290,7 +279,7 @@ fn request(hit: &Value) -> Request {
         ("range" = inline(Option<String>), Query, description = "1h, 6h, 24h, 7d (default) or 30d."),
     ),
     responses(
-        (status = 200, description = "`{version, range, complete, without_method: [{key, count}], events, duplicates, without_path, groups_total, groups: [{pattern, events, distinct_paths, sessions, events_without_session, sensors: [{key, count}], first, last, examples: [{id, sensor, when}]}]}`. A pattern holds no text of a request beyond words of a fixed list. The newest 20,000 requests are read and at most 100 groups given; `complete` is false when there were more requests or a shard failed. A shared pattern says nothing about who sent the requests.", body = inline(serde_json::Value), content_type = "application/json"),
+        (status = 200, description = "`{version, range, note, complete, without_method: [{key, count}], events, without_path, groups_total, groups: [{pattern, events, distinct_paths, sessions, events_without_session, sensors: [{key, count}], first, last, examples: [{id, sensor, when}]}]}`. A pattern holds no text of a request beyond words of a fixed list. The newest 20,000 requests are read and at most 100 groups given; `complete` is false when there were more requests or a shard failed. Every record is counted, since no field identifies one request on every sensor; `note` says so for a page. A shared pattern says nothing about who sent the requests.", body = inline(serde_json::Value), content_type = "application/json"),
         (status = 400, description = "Rejected: the request was understood but its input is not acceptable.", body = String, content_type = "text/plain"),
         (status = 502, description = "Elasticsearch (or a sibling it proxies) refused or failed the query.", body = String, content_type = "text/plain"),
     ),
@@ -343,7 +332,7 @@ pub async fn request_patterns(
                 let mut body = json!({
                     "query": {"bool": {"filter": must, "must_not": not_ours}},
                     "sort": [{"@timestamp": {"order": "desc"}}],
-                    "_source": ["@timestamp", "event.sensor", "session.id", "source.ip", "source.port", "url.path", "honeypot.path", "honeypot.method"]
+                    "_source": ["@timestamp", "event.sensor", "session.id", "url.path", "honeypot.path", "honeypot.method"]
                 });
                 if let Some(after) = after {
                     body["search_after"] = after.clone();
@@ -358,7 +347,7 @@ pub async fn request_patterns(
     // The walk itself does not report failed shards: fewer than counted shows them.
     let complete = shards_failed(&counted) == 0 && total <= CAP && hits.len() as u64 >= total;
     let requests: Vec<Request> = hits.iter().map(request).collect();
-    Ok(Json(Patterns { version: VERSION, range: query.range, complete, without_method, grouped: group(&requests) }))
+    Ok(Json(Patterns { version: VERSION, range: query.range, note: NOTE, complete, without_method, grouped: group(&requests) }))
 }
 
 #[cfg(test)]
