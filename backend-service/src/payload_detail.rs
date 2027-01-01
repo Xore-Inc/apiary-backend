@@ -275,7 +275,14 @@ pub async fn detail(
         ("github", github.is_some()),
     ]);
     let sample_in_store = inventory.is_some() || bytes_source.is_some();
-    if !sample_in_store && analyses.is_empty() {
+    // A file a run produced has a page too, for those who may see that link
+    // (the derivations read is for administrators).
+    let admin = verified.as_ref().is_some_and(|actor| actor.0.role == crate::trust::Role::Admin);
+    let produced = !sample_in_store
+        && analyses.is_empty()
+        && admin
+        && crate::derivations::produced_by_a_run(&state, &hash).await.map_err(bad_gateway)?;
+    if !sample_in_store && analyses.is_empty() && !produced {
         if unavailable {
             return Err((StatusCode::BAD_GATEWAY, "sandbox lookup unavailable".into()));
         }
