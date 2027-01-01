@@ -13,7 +13,7 @@ use axum::{Extension, Json};
 use chrono::{DateTime, Duration, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::run_attempts::Attempt;
 use crate::trust::VerifiedActor;
@@ -146,12 +146,13 @@ struct Group {
     total: Spans,
 }
 
-fn split_value(run: &WorkbenchRun, by: SplitBy) -> String {
+/// A group's label, and the id that keeps two selections of one name apart.
+fn split_value(run: &WorkbenchRun, by: SplitBy) -> (String, String) {
     match by {
-        SplitBy::Nothing => String::new(),
-        SplitBy::Kind => run.payload_kind.clone(),
-        SplitBy::Recipe if run.recipe_name.is_empty() => "no saved selection".into(),
-        SplitBy::Recipe => format!("{} (revision {})", run.recipe_name, run.recipe_revision),
+        SplitBy::Nothing => Default::default(),
+        SplitBy::Kind => (run.payload_kind.clone(), String::new()),
+        SplitBy::Recipe if run.recipe_name.is_empty() => ("no saved selection".into(), String::new()),
+        SplitBy::Recipe => (format!("{} (revision {})", run.recipe_name, run.recipe_revision), run.recipe_id.clone()),
     }
 }
 
@@ -183,7 +184,7 @@ fn add_attempt(group: &mut Group, attempt: &Attempt) {
 
 /// The answer over `runs`, which the caller has already scoped.
 fn answer(runs: &[WorkbenchRun], window: &Window, by: SplitBy) -> Value {
-    let mut groups: BTreeMap<(String, String), Group> = BTreeMap::new();
+    let mut groups: BTreeMap<(String, (String, String)), Group> = BTreeMap::new();
     let mut first_result = Spans::default();
     let (mut attempts, mut without_record, mut counted_runs) = (0, 0, 0);
     for run in runs {
@@ -222,9 +223,19 @@ fn answer(runs: &[WorkbenchRun], window: &Window, by: SplitBy) -> Value {
             }
         }
     }
+    // Selections that share a label are numbered, the same in every analyzer's rows.
+    let mut same_label: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (_, (label, id)) in groups.keys() {
+        same_label.entry(label.clone()).or_default().insert(id.clone());
+    }
     let rows: Vec<Value> = groups
         .into_iter()
-        .map(|((analyzer_id, split), g)| {
+        .map(|((analyzer_id, (label, id)), g)| {
+            let ids = &same_label[&label];
+            let split = match ids.iter().position(|other| *other == id) {
+                Some(at) if ids.len() > 1 => format!("{label}, selection {} of {}", at + 1, ids.len()),
+                _ => label,
+            };
             json!({
                 "analyzer_id": analyzer_id,
                 "display_name": if g.name.is_empty() { analyzer_id.clone() } else { g.name },
