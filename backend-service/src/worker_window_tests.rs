@@ -360,3 +360,25 @@ async fn a_condition_back_within_the_hour_is_noted_in_the_resolved_alerts_histor
     assert_eq!(got.lock().unwrap().len(), 1);
     assert_eq!(store.get(ALERT_INDEX, &key)["Review"]["history"][0]["action"], "same-occurrence");
 }
+
+/// The ingestion checks, the delivery lag among them, run every ten minutes: a
+/// condition seen at the last one never left.
+#[tokio::test]
+async fn a_slow_check_that_finds_it_again_notes_no_return() {
+    let store = Store::start().await;
+    let (hook, _got) = webhook(200).await;
+    let mut notifier = test_notifier(&state(&store.url), &hook);
+    notifier.watching_since = chrono::Utc::now() - chrono::Duration::days(1);
+    notifier.checking_every = INGEST_CHECK_EVERY;
+    let condition = Finding::new(AlertKind::DeliveryLag, "");
+    pass(&mut notifier, std::slice::from_ref(&condition)).await;
+    let key = condition.key();
+    let mut record = store.get(ALERT_INDEX, &key);
+    let earlier = (chrono::Utc::now() - INGEST_CHECK_EVERY).to_rfc3339();
+    record["LastSeen"] = json!(earlier);
+    record["Review"] = json!({"state": "resolved", "occurrence": 1, "revision": 1, "since": earlier});
+    store.put(ALERT_INDEX, &key, record);
+
+    pass(&mut notifier, std::slice::from_ref(&condition)).await;
+    assert!(store.get(ALERT_INDEX, &key)["Review"]["history"].as_array().is_none_or(Vec::is_empty));
+}
