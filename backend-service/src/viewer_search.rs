@@ -2283,9 +2283,9 @@ mod tests {
         for text in ["destination.ip:\"203.0.113.0/28\"", "destination.ip:[203.0.113.0 TO 203.0.113.15]", "destination.ip:{203.0.112.255 TO 203.0.113.16}", "\"203.0.113.0/28\""] {
             let mut clause = viewer_clause(text, EVENTS, &fields).unwrap();
             assert_eq!(settled(&mut clause, true), Ok(()), "{text}");
-            assert_eq!(clause["bool"]["should"], around, "{text}: {clause}");
+            assert_eq!(clause["bool"]["should"], around, "{text}");
             let negated = viewer_clause(&format!("NOT {text}"), EVENTS, &fields).unwrap();
-            assert!(negated.to_string().contains(&around.to_string()), "{negated}");
+            assert!(negated.to_string().contains(&around.to_string()), "NOT {text}");
         }
         assert_eq!(viewer_clause("destination.ip:203.0.113.7", EVENTS, &fields).unwrap(), nothing());
         // A comparison leaves out ours too, and every other question stays.
@@ -2315,7 +2315,7 @@ mod tests {
         let captures = viewer_rule::captures().unwrap();
         let of_captures = |text: &str| {
             let clause = viewer_clause(text, EVENTS, &events()).unwrap();
-            let kinds = clause["bool"]["should"].as_array().cloned().unwrap_or_else(|| panic!("{text}: {clause}"));
+            let kinds = clause["bool"]["should"].as_array().cloned().unwrap_or_else(|| panic!("{text}: no clause for each kind of record"));
             kinds.iter().find(|kind| kind["bool"]["filter"][0] == captures).unwrap()["bool"]["filter"][1].clone()
         };
         for text in ["url.path:\"/x\"", "message:word", "suricata.eve.http.url.keyword:word", "suricata.eve.payload_printable:word", "honeypot.command:word"] {
