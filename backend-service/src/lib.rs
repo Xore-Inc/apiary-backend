@@ -37,6 +37,7 @@ pub mod alert_windows;
 pub mod alertmanager;
 pub mod alert_detail;
 pub mod alert_findings;
+pub mod alert_known;
 pub mod alert_refs;
 pub mod alert_review;
 pub mod analysis_runs;
@@ -100,6 +101,7 @@ pub mod keyset_cursor;
 pub mod health;
 pub mod host_fs;
 pub mod host_gateway;
+mod http_patterns;
 pub mod isolate;
 pub mod honeyfs_implant;
 pub mod investigate;
@@ -144,6 +146,7 @@ pub mod run_records;
 pub mod run_related;
 pub mod run_subscriptions;
 mod dns_evidence;
+pub mod dns_history;
 pub mod run_exports;
 pub mod run_family_hints;
 pub mod run_zip;
@@ -220,6 +223,9 @@ pub mod topology;
 pub mod trail;
 pub mod trust;
 pub mod typed_password;
+mod flow_ids;
+mod packed_files;
+mod viewer_rule;
 mod viewer_search;
 #[cfg(test)]
 mod error_scrub_router_tests;
@@ -1351,6 +1357,7 @@ fn routes_of_the_charts(routes: ContractRouter) -> ContractRouter {
         // #1736/#1739: two surfaces for data that currently has no view at all.
         .routes(utoipa_axum::routes!(charts::ics_functions))
         .routes(utoipa_axum::routes!(charts::decoy_requests))
+        .routes(utoipa_axum::routes!(http_patterns::request_patterns))
         // #1765: the wire-tuple join in use -- Traefik requests meeting the
         // ClientHello fingerprints only the passive sniffer can see.
         .routes(utoipa_axum::routes!(charts::decoy_client_fingerprints))
@@ -1540,6 +1547,7 @@ fn routes_of_the_records(routes: ContractRouter) -> ContractRouter {
         .routes(utoipa_axum::routes!(run_notes::list, run_notes::create))
         .routes(utoipa_axum::routes!(run_notes::edit, run_notes::delete))
         // apiary-dashboard#612: the sandbox run viewer's shell and Results menu.
+        .routes(utoipa_axum::routes!(dns_history::history))
         .routes(utoipa_axum::routes!(run_viewer::viewer))
         .routes(utoipa_axum::routes!(run_viewer::results))
         .routes(utoipa_axum::routes!(run_viewer_processes::processes))

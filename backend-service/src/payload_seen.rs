@@ -98,17 +98,10 @@ pub struct PayloadCaptureHealth {
     pub seen_not_captured: u64,
     /// "gap" when seen_not_captured > 0, "ok" otherwise, "idle" when nothing was seen.
     pub state: String,
-    /// For the alert, not for the page: which downloads are missing.
+    /// For the alert, not for the page: which downloads are missing, by the
+    /// file's checksum, or `url:` and the id of a download that failed.
     #[serde(skip)]
     pub missing: Vec<String>,
-}
-
-/// The names of missing files that are kept: enough to look at, in a list that
-/// can hold thousands.
-const MISSING_KEPT: usize = 10;
-
-fn first_missing(seen: &[String], found: &HashSet<String>) -> Vec<String> {
-    seen.iter().filter(|hash| !found.contains(*hash)).take(MISSING_KEPT).cloned().collect()
 }
 
 fn state_of(seen: u64, missing: u64) -> &'static str {
@@ -121,9 +114,21 @@ fn state_of(seen: u64, missing: u64) -> &'static str {
     }
 }
 
+/// A file that was seen this recently may still be on its way into the
+/// inventory: it is looked for every few minutes.
+const ARRIVES_WITHIN: chrono::Duration = chrono::Duration::minutes(30);
+
+/// What one sensor's events named in the last 24 hours.
+#[derive(Default)]
+struct Seen {
+    hashes: Vec<String>,
+    /// Those named for the first time within [`ARRIVES_WITHIN`].
+    recent: HashSet<String>,
+}
+
 /// Distinct values of `field` over `indices` in the last 24 hours, with an
 /// optional extra filter. Values come back as strings.
-async fn distinct_last_day(state: &AppState, indices: &[&str], field: &str, extra: Value) -> Vec<String> {
+async fn distinct_last_day(state: &AppState, indices: &[&str], field: &str, extra: Value) -> Read<Seen> {
     let mut filter = vec![json!({"range": {"@timestamp": {"gte": "now-24h"}}})];
     if let Some(clause) = extra.as_object() {
         if !clause.is_empty() {
@@ -133,57 +138,65 @@ async fn distinct_last_day(state: &AppState, indices: &[&str], field: &str, extr
     let body = json!({
         "size": 0,
         "query": {"bool": {"filter": filter}},
-        "aggs": {"v": {"terms": {"field": field, "size": HASH_LIMIT}}}
+        "aggs": {"v": {"terms": {"field": field, "size": HASH_LIMIT}, "aggs": {"first": {"min": {"field": "@timestamp"}}}}}
     });
+    let (response, whole) = search(state, indices, body, field).await;
+    let since = (chrono::Utc::now() - ARRIVES_WITHIN).timestamp_millis() as f64;
+    let mut seen = Seen::default();
+    for bucket in response["aggregations"]["v"]["buckets"].as_array().into_iter().flatten() {
+        let Some(hash) = bucket["key"].as_str() else { continue };
+        if bucket["first"]["value"].as_f64().is_some_and(|first| first > since) {
+            seen.recent.insert(hash.to_string());
+        }
+        seen.hashes.push(hash.to_string());
+    }
+    (seen, whole)
+}
+
+/// What was read, and whether that is all of it.
+type Read<T> = (T, bool);
+
+/// A search's answer; nothing when it failed.
+async fn search(state: &AppState, indices: &[&str], body: Value, what: &str) -> Read<Value> {
     match state.es.search_index(indices, body).await {
-        Ok(response) => response["aggregations"]["v"]["buckets"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|b| b["key"].as_str().map(str::to_string))
-            .collect(),
+        Ok(response) => {
+            let whole = crate::es::shards_failed(&response) == 0 && response["timed_out"] != json!(true);
+            (response, whole)
+        }
         Err(error) => {
-            tracing::warn!(%error, field, "payload-seen: 24h distinct query failed");
-            Vec::new()
+            tracing::warn!(%error, what, "payload-seen: a search failed");
+            (Value::Null, false)
         }
     }
 }
 
 /// The subset of `hashes` that the inventory holds (by document id).
-async fn inventory_has_ids(state: &AppState, hashes: &[String]) -> HashSet<String> {
-    let mut found = HashSet::new();
+async fn inventory_has_ids(state: &AppState, hashes: &[String]) -> Read<HashSet<String>> {
+    let (mut found, mut all) = (HashSet::new(), true);
     for chunk in hashes.chunks(1000) {
         let body = json!({"size": chunk.len(), "_source": false, "query": {"ids": {"values": chunk}}});
-        if let Ok(response) = state.es.search_index(&[INVENTORY_INDEX], body).await {
-            for hit in response["hits"]["hits"].as_array().into_iter().flatten() {
-                if let Some(id) = hit["_id"].as_str() {
-                    found.insert(id.to_string());
-                }
-            }
-        }
+        let (response, whole) = search(state, &[INVENTORY_INDEX], body, "inventory ids").await;
+        all &= whole;
+        found.extend(response["hits"]["hits"].as_array().into_iter().flatten().filter_map(|hit| hit["_id"].as_str().map(String::from)));
     }
-    found
+    (found, all)
 }
 
 /// The subset of `md5s` present in the inventory's `md5` alias field (a text
 /// field with a keyword subfield, so the match is on `md5.keyword`).
-async fn inventory_has_md5(state: &AppState, md5s: &[String]) -> HashSet<String> {
-    let mut found = HashSet::new();
+async fn inventory_has_md5(state: &AppState, md5s: &[String]) -> Read<HashSet<String>> {
+    let (mut found, mut all) = (HashSet::new(), true);
     for chunk in md5s.chunks(1000) {
         let body = json!({
             "size": 0,
             "query": {"terms": {"md5.keyword": chunk}},
             "aggs": {"m": {"terms": {"field": "md5.keyword", "size": chunk.len()}}}
         });
-        if let Ok(response) = state.es.search_index(&[INVENTORY_INDEX], body).await {
-            for bucket in response["aggregations"]["m"]["buckets"].as_array().into_iter().flatten() {
-                if let Some(key) = bucket["key"].as_str() {
-                    found.insert(key.to_string());
-                }
-            }
-        }
+        let (response, whole) = search(state, &[INVENTORY_INDEX], body, "inventory md5").await;
+        all &= whole;
+        found.extend(response["aggregations"]["m"]["buckets"].as_array().into_iter().flatten().filter_map(|bucket| bucket["key"].as_str().map(String::from)));
     }
-    found
+    (found, all)
 }
 
 /// Inventory documents from one sensor, modified in the last 24 hours:
@@ -207,92 +220,96 @@ async fn captured_last_day(state: &AppState, sensor: &str) -> (u64, u64) {
     }
 }
 
-/// Failed-download URLs whose last sighting is inside the last 24 hours.
-async fn failed_urls_last_day(state: &AppState, sensor: &str) -> u64 {
+/// Failed-download URLs whose last sighting is inside the last 24 hours: how
+/// many, and their ids ([`seen_id`]).
+async fn failed_urls_last_day(state: &AppState, sensor: &str) -> Read<(u64, Vec<String>)> {
     let body = json!({
-        "size": 0,
+        "size": URL_LIMIT,
+        "_source": false,
         "track_total_hits": true,
         "query": {"bool": {"filter": [
             {"term": {"Sensor": sensor}},
             {"range": {"LastSeen": {"gte": "now-24h"}}}
         ]}}
     });
-    match state.es.search_index(&[SEEN_INDEX], body).await {
-        Ok(response) => response["hits"]["total"]["value"].as_u64().unwrap_or(0),
-        Err(_) => 0,
-    }
+    let (response, whole) = search(state, &[SEEN_INDEX], body, "failed downloads").await;
+    let ids = response["hits"]["hits"].as_array().into_iter().flatten().filter_map(|hit| hit["_id"].as_str().map(String::from)).collect();
+    ((response["hits"]["total"]["value"].as_u64().unwrap_or(0), ids), whole)
+}
+
+/// One sensor's row, and what the alert has to know beside it.
+pub struct Captured {
+    pub health: PayloadCaptureHealth,
+    /// Of `health.missing`, the files that may still arrive.
+    pub recent: Vec<String>,
+    /// Every search was answered. Without that, files look missing that are
+    /// not, and their names say nothing about a resolved alert.
+    pub whole: bool,
+}
+
+async fn row(state: &AppState, sensor: &str, seen: Read<Seen>, found: Read<HashSet<String>>, failed: Read<(u64, Vec<String>)>) -> Captured {
+    let whole = seen.1 && found.1 && failed.1;
+    let (seen, found, (failed, urls)) = (seen.0, found.0, failed.0);
+    let (captured, truncated) = captured_last_day(state, sensor).await;
+    let mut missing: Vec<String> = seen.hashes.iter().filter(|hash| !found.contains(*hash)).cloned().collect();
+    let gap = missing.len() as u64 + failed;
+    let recent = missing.iter().filter(|hash| seen.recent.contains(*hash)).cloned().collect();
+    missing.extend(urls.iter().map(|id| format!("{}{id}", crate::alert_known::UNNAMED)));
+    let health = PayloadCaptureHealth {
+        sensor: sensor.into(),
+        seen_24h: seen.hashes.len() as u64,
+        captured_24h: captured,
+        truncated_24h: truncated,
+        seen_not_captured: gap,
+        state: state_of(seen.hashes.len() as u64 + failed, gap).into(),
+        missing,
+    };
+    Captured { health, recent, whole }
 }
 
 /// Per-sensor capture health for the source-health page: cowrie, dionaea and zeek.
 pub async fn capture_health(state: &AppState) -> Vec<PayloadCaptureHealth> {
-    let mut out = Vec::new();
+    capture_rows(state).await.into_iter().map(|row| row.health).collect()
+}
 
+pub async fn capture_rows(state: &AppState) -> Vec<Captured> {
+    let none_failed = || ((0, Vec::new()), true);
     // cowrie: download hashes reported in the last day, checked against the inventory.
-    let cowrie_seen = distinct_last_day(
+    let cowrie = distinct_last_day(
         state,
         COWRIE_EVENT_INDICES,
         "honeypot.shasum",
         json!({"term": {"honeypot.eventid": "cowrie.session.file_download"}}),
     )
     .await;
-    let cowrie_found = inventory_has_ids(state, &cowrie_seen).await;
-    let cowrie_missing = cowrie_seen.iter().filter(|h| !cowrie_found.contains(*h)).count() as u64;
-    let (cowrie_captured, cowrie_truncated) = captured_last_day(state, "cowrie").await;
+    let cowrie_found = inventory_has_ids(state, &cowrie.0.hashes).await;
     let cowrie_failed = failed_urls_last_day(state, "cowrie").await;
-    let cowrie_gap = cowrie_missing + cowrie_failed;
-    out.push(PayloadCaptureHealth {
-        sensor: "cowrie".into(),
-        seen_24h: cowrie_seen.len() as u64,
-        captured_24h: cowrie_captured,
-        truncated_24h: cowrie_truncated,
-        seen_not_captured: cowrie_gap,
-        state: state_of(cowrie_seen.len() as u64 + cowrie_failed, cowrie_gap).into(),
-        missing: first_missing(&cowrie_seen, &cowrie_found),
-    });
 
     // dionaea: MD5 names from incident events, matched on the inventory's md5 alias.
-    let dionaea_seen = distinct_last_day(
+    let dionaea = distinct_last_day(
         state,
         DIONAEA_INDICES,
         "canonical_shasum.keyword",
         json!({"exists": {"field": "canonical_shasum.keyword"}}),
     )
     .await;
-    let dionaea_found = inventory_has_md5(state, &dionaea_seen).await;
-    let dionaea_missing = dionaea_seen.iter().filter(|m| !dionaea_found.contains(*m)).count() as u64;
-    let (dionaea_captured, dionaea_truncated) = captured_last_day(state, "dionaea").await;
-    out.push(PayloadCaptureHealth {
-        sensor: "dionaea".into(),
-        seen_24h: dionaea_seen.len() as u64,
-        captured_24h: dionaea_captured,
-        truncated_24h: dionaea_truncated,
-        seen_not_captured: dionaea_missing,
-        state: state_of(dionaea_seen.len() as u64, dionaea_missing).into(),
-        missing: first_missing(&dionaea_seen, &dionaea_found),
-    });
+    let dionaea_found = inventory_has_md5(state, &dionaea.0.hashes).await;
 
     // zeek: extracted payload-type files (not text) in the last day.
-    let zeek_seen = distinct_last_day(
+    let zeek = distinct_last_day(
         state,
         ZEEK_INDICES,
         "file.hash.sha256",
         json!({"terms": {"file.mime_type": ZEEK_PAYLOAD_MIMES}}),
     )
     .await;
-    let zeek_found = inventory_has_ids(state, &zeek_seen).await;
-    let zeek_missing = zeek_seen.iter().filter(|h| !zeek_found.contains(*h)).count() as u64;
-    let (zeek_captured, zeek_truncated) = captured_last_day(state, "zeek-proxy-extract").await;
-    out.push(PayloadCaptureHealth {
-        sensor: "zeek-proxy-extract".into(),
-        seen_24h: zeek_seen.len() as u64,
-        captured_24h: zeek_captured,
-        truncated_24h: zeek_truncated,
-        seen_not_captured: zeek_missing,
-        state: state_of(zeek_seen.len() as u64, zeek_missing).into(),
-        missing: first_missing(&zeek_seen, &zeek_found),
-    });
+    let zeek_found = inventory_has_ids(state, &zeek.0.hashes).await;
 
-    out
+    vec![
+        row(state, "cowrie", cowrie, cowrie_found, cowrie_failed).await,
+        row(state, "dionaea", dionaea, dionaea_found, none_failed()).await,
+        row(state, "zeek-proxy-extract", zeek, zeek_found, none_failed()).await,
+    ]
 }
 
 #[cfg(test)]
@@ -306,6 +323,36 @@ mod tests {
         assert_eq!(id.len(), 64);
         assert!(!id.contains("192.0.2"));
         assert_eq!(id, seen_id(url));
+    }
+
+    /// apiary-backend#283: the alert gets every missing download by name, and
+    /// which of them may still arrive.
+    #[tokio::test]
+    async fn the_alert_knows_which_downloads_are_missing_and_whether_that_is_certain() {
+        let minutes = |n: i64| (chrono::Utc::now() - chrono::Duration::minutes(n)).to_rfc3339();
+        let download = |at: String, sha: &str| json!({"@timestamp": at, "event": {"sensor": "cowrie"}, "honeypot": {"eventid": "cowrie.session.file_download", "shasum": sha}});
+        const HELD: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+        let (lost, coming) = ("2".repeat(64), "3".repeat(64));
+        let docs = vec![
+            ("honeypot-v2-a", "e1", download(minutes(300), HELD)),
+            ("honeypot-v2-a", "e2", download(minutes(300), &lost)),
+            ("honeypot-v2-a", "e3", download(minutes(2), &lost)),
+            ("honeypot-v2-a", "e4", download(minutes(2), &coming)),
+            (INVENTORY_INDEX, HELD, json!({"Sources": ["cowrie"]})),
+            (SEEN_INDEX, "4444", json!({"Sensor": "cowrie", "LastSeen": minutes(60), "URL": "http://192.0.2.10/i"})),
+        ];
+        let state = crate::caller_limits_router_tests::state(&crate::test_store::serve(docs).await);
+        let rows = capture_rows(&state).await;
+        let cowrie = &rows[0];
+        let mut missing = cowrie.health.missing.clone();
+        missing.sort();
+        assert_eq!((missing, cowrie.health.seen_not_captured), (vec![lost, coming.clone(), "url:4444".to_string()], 3));
+        assert_eq!((cowrie.recent.clone(), rows.iter().all(|row| row.whole)), (vec![coming], true));
+
+        // Nothing answers: the page still has its rows, the alert no basis.
+        let state = crate::caller_limits_router_tests::state("http://127.0.0.1:1");
+        let rows = capture_rows(&state).await;
+        assert!(rows.len() == 3 && rows.iter().all(|row| !row.whole));
     }
 
     #[test]

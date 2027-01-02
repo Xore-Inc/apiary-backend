@@ -35,7 +35,7 @@ use crate::AppState;
 /// Undoes the walk for every alert it changed. The alerts of the worker's own
 /// making have no `LinkBefore` and stay.
 #[cfg(test)]
-const WAY_BACK: &str = r#"{"query": {"exists": {"field": "LinkBefore"}}, "script": {"lang": "painless", "source": "ctx._source.Link = ctx._source.remove('LinkBefore'); for (f in params.fields) ctx._source.remove(f)", "params": {"fields": ["Kind", "Title", "Reason", "Severity", "SeverityFrom", "EventCount", "EventCountOf", "Refs", "RefsVersion", "LookedUpFor"]}}}"#;
+const WAY_BACK: &str = r#"{"query": {"exists": {"field": "LinkBefore"}}, "script": {"lang": "painless", "source": "ctx._source.Link = ctx._source.remove('LinkBefore'); for (f in params.fields) ctx._source.remove(f)", "params": {"fields": ["Kind", "Title", "Reason", "Severity", "SeverityFrom", "EventCount", "EventCountOf", "Refs", "RefsVersion", "LookedUpFor", "Affected"]}}}"#;
 
 const ALERT_INDEX: &str = "dashboard-alert-state-v1";
 const BATCH: usize = 200;

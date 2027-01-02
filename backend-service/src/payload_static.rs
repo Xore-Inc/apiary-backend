@@ -75,6 +75,9 @@ pub struct Sources {
     pub size_bytes: u64,
     pub yara: Option<Value>,
     pub ghidra: Option<Value>,
+    /// The newest result of a run of the static tools alone, laid out like a
+    /// Ghidra document's static part (`standalone_result`).
+    pub statictools: Option<Value>,
     /// The newest Workbench deterministic card (payload_detail.rs).
     pub workbench: Option<Value>,
 }
@@ -213,7 +216,7 @@ fn file_region(src: &Sources, time: &TimeDisplay) -> Region {
         ),
         None => region.fact("SHA-1 and MD5", "Not computed: the sample's bytes are not in the store"),
     }
-    if let Some(g) = &src.ghidra {
+    if let Some((_, g)) = static_tools(src) {
         let fuzzy = &g["ghidra"]["fuzzy_hashes"];
         for (label, key) in [("ssdeep", "ssdeep"), ("TLSH", "tlsh")] {
             let value = text(&fuzzy[key]);
@@ -460,6 +463,93 @@ fn strings_region(src: &Sources, page: usize) -> Region {
 }
 
 const NO_STATICTOOLS: &str = "No Static tools or Ghidra run has analysed this payload.";
+const NO_GHIDRA: &str = "No Ghidra run has analysed this payload.";
+
+/// The static part of a static tools result (`_statictools.json`, mirrored as
+/// an artifact), under the names a Ghidra document gives the same values.
+fn standalone_result(artifact: &Value) -> Option<Value> {
+    let result: Value = serde_json::from_slice(&decode(artifact)?).ok()?;
+    let mut tools = result["statictools"].as_object()?.clone();
+    for key in ["completed_at", "exit_status", "error", "static_stages", "static_coverage"] {
+        if let Some(value) = result.get(key) {
+            tools.insert(key.into(), value.clone());
+        }
+    }
+    Some(json!({"ghidra": tools}))
+}
+
+/// Whether a result holds the value of any of the static tools.
+fn holds_values(doc: &Value) -> bool {
+    ["lief", "floss", "capa", "fuzzy_hashes"].iter().any(|key| !doc["ghidra"][key].is_null())
+}
+
+fn finished(doc: &Value) -> &str {
+    text(&doc["ghidra"]["completed_at"])
+}
+
+/// The result the static tools' regions show: of the Ghidra run and the static
+/// tools run, the one that finished last. A later one that holds no value hides
+/// no earlier finding.
+fn static_tools(src: &Sources) -> Option<(&'static str, &Value)> {
+    let says = |doc: &&Value| holds_values(doc) || !doc["ghidra"]["static_stages"].is_null();
+    let rank = |doc: &Value| (holds_values(doc), finished(doc).to_string());
+    let ghidra = src.ghidra.as_ref().filter(says).map(|doc| ("Ghidra run", doc));
+    let alone = src.statictools.as_ref().filter(says).map(|doc| ("Static tools run", doc));
+    match (ghidra, alone) {
+        (Some(a), Some(b)) if rank(b.1) > rank(a.1) => Some(b),
+        (a, b) => a.or(b),
+    }
+}
+
+/// Which run the tools' results come from, and how far each stage got (APIARY#5382).
+fn stages_region(src: &Sources, time: &TimeDisplay) -> Region {
+    let title = "Static tools stages";
+    let Some((from, doc)) = static_tools(src) else { return Region::absent("statictools", title, NO_STATICTOOLS) };
+    let result = &doc["ghidra"];
+    let mut region = Region::new("statictools", title).description("Which run the results of capa, FLOSS, LIEF and the fuzzy hashes come from, and how far each got.");
+    region.fact("From", from);
+    region.fact("Completed", time.absolute(text(&result["completed_at"])));
+    region.fact("Coverage", or_dash(text(&result["static_coverage"])));
+    if let Some(error) = result["error"].as_str().filter(|e| !e.is_empty()) {
+        region.fact("Error", error);
+    }
+    if let Some(later) = src.statictools.as_ref().filter(|later| finished(later) > finished(doc)) {
+        let error = text(&later["ghidra"]["error"]);
+        let outcome = if error.is_empty() { "no result" } else { error };
+        region.fact("Later Static tools run", format!("{}: {outcome}", time.absolute(finished(later))));
+    }
+    let rows: Vec<Row> = [("lief", "LIEF"), ("fuzzy_hashes", "Fuzzy hashes"), ("capa", "capa"), ("floss", "FLOSS")]
+        .into_iter()
+        .filter_map(|(key, name)| {
+            let stage = result["static_stages"][key].as_object().map(|_| &result["static_stages"][key])?;
+            let failed = &stage["refresh_failure"];
+            let mut reason = text(&stage["reason"]).to_string();
+            if let Some(at) = failed["observed_at"].as_str() {
+                reason = format!("Refresh failed {}: {}", time.absolute(at), or_dash(text(&failed["reason"])));
+            }
+            Some(Row::new(
+                key,
+                vec![
+                    ("stage", name.to_string()),
+                    ("state", or_dash(text(&stage["state"])).replace('_', " ")),
+                    ("established", stage["observed_at"].as_str().map(|at| time.absolute(at)).unwrap_or_else(|| display::UNKNOWN_TIME.into())),
+                    ("tool", or_dash(text(&stage["tool"]))),
+                    ("reason", or_dash(&reason)),
+                ],
+            ))
+        })
+        .collect();
+    region.tables.push(
+        Table::new(
+            "stages",
+            "Stages",
+            vec![Column::text("stage", "Stage"), Column::narrow("state", "State"), Column::text("established", "Established"), Column::code("tool", "Tool"), Column::text("reason", "Reason")],
+            rows,
+        )
+        .empty("The run recorded no stages."),
+    );
+    region
+}
 
 /// Why a tool recorded no result for this sample: it declined the input
 /// (`unsupported`) or failed (`error`), as Static tools writes it.
@@ -751,7 +841,7 @@ fn nested_outcome(child: &Value) -> String {
 
 fn embedded_region(ghidra: Option<&Value>) -> Region {
     let title = "Embedded artifacts";
-    let Some(g) = ghidra else { return Region::absent("embedded", title, NO_STATICTOOLS) };
+    let Some(g) = ghidra else { return Region::absent("embedded", title, NO_GHIDRA) };
     let embedded = &g["ghidra"]["embedded"];
     let from = g["ghidra"]["embedded_from"].as_array().cloned().unwrap_or_default();
     if embedded.is_null() && from.is_empty() {
@@ -888,7 +978,7 @@ fn embedded_region(ghidra: Option<&Value>) -> Region {
 
 fn crypto_region(ghidra: Option<&Value>) -> Region {
     let title = "Crypto constants";
-    let Some(g) = ghidra else { return Region::absent("crypto", title, NO_STATICTOOLS) };
+    let Some(g) = ghidra else { return Region::absent("crypto", title, NO_GHIDRA) };
     let rows: Vec<Row> = g["ghidra"]["findcrypt"]
         .as_array()
         .into_iter()
@@ -920,7 +1010,7 @@ fn crypto_region(ghidra: Option<&Value>) -> Region {
 
 fn ghidra_region(ghidra: Option<&Value>, time: &TimeDisplay) -> Region {
     let title = "Ghidra";
-    let Some(g) = ghidra else { return Region::absent("ghidra", title, "No Ghidra or Static tools run has analysed this payload.") };
+    let Some(g) = ghidra else { return Region::absent("ghidra", title, NO_GHIDRA) };
     let gh = &g["ghidra"];
     let mut region = Region::new("ghidra", title).description("The run itself. The decompiled functions and the call graph are on the Ghidra tab.");
     region.fact("Exit status", or_dash(text(&gh["exit_status"]).to_string().as_str()));
@@ -971,6 +1061,7 @@ fn triage_region(ghidra: Option<&Value>) -> Region {
 pub fn answer(src: &Sources, strings_page: usize, time: &TimeDisplay) -> Value {
     let names = yara_names(src);
     let ghidra = src.ghidra.as_ref();
+    let result = static_tools(src).map(|(_, doc)| doc);
     let regions = vec![
         file_region(src, time),
         preview_region(src),
@@ -979,11 +1070,12 @@ pub fn answer(src: &Sources, strings_page: usize, time: &TimeDisplay) -> Value {
         yara_region(src, time),
         indicators_region(src),
         strings_region(src, strings_page),
-        floss_region(ghidra, time),
-        capa_region(ghidra, time),
-        structure_region(ghidra, time),
+        floss_region(result, time),
+        capa_region(result, time),
+        structure_region(result, time),
         embedded_region(ghidra),
         crypto_region(ghidra),
+        stages_region(src, time),
         ghidra_region(ghidra, time),
         triage_region(ghidra),
     ];
@@ -1045,11 +1137,15 @@ pub async fn static_analysis(
                 &["ghidra-analysis-v1"],
                 json!({"size": 1, "_source": {"excludes": GHIDRA_EXCLUDES}, "query": {"term": {"file.hash.sha256": hash}}}),
             ),
+            state.es.search_index(
+                &["ghidra-report-artifacts-v1"],
+                json!({"size": 1, "query": {"bool": {"filter": [{"term": {"sha256": hash}}, {"term": {"kind": "statictools"}}]}}}),
+            ),
         )
     };
     let (read, workbench, time) =
         tokio::join!(reads, crate::payload_detail::workbench_static(&state, &hash), crate::preferences::time_display(&state, subject, q.tz.as_deref()));
-    let (inventory, bytes, yara, ghidra) = read.map_err(bad)?;
+    let (inventory, bytes, yara, ghidra, statictools) = read.map_err(bad)?;
     let mut bytes_doc = first_source(&bytes);
     if bytes_doc.is_none() {
         // The same self-heal as the payload detail (#1612): mirror on demand.
@@ -1065,12 +1161,14 @@ pub async fn static_analysis(
         bytes: bytes_doc.as_ref().and_then(decode),
         yara: first_source(&yara),
         ghidra: first_source(&ghidra),
+        statictools: first_source(&statictools).as_ref().and_then(standalone_result),
         workbench,
     };
     if src.inventory.is_none()
         && src.bytes.is_none()
         && src.yara.is_none()
         && src.ghidra.is_none()
+        && src.statictools.is_none()
         && src.workbench.is_none()
         // Known only by another analysis: the payload's page opens, so this
         // tab answers too, each region saying there is no record.
@@ -1120,6 +1218,179 @@ mod tests {
     }
 
 
+    /// An Elasticsearch that holds a Ghidra result, if given, and the mirrored
+    /// file of a static tools run.
+    async fn state_with_static_results(ghidra: Option<Value>, alone: Value) -> AppState {
+        use base64::Engine as _;
+        let artifact = json!({"kind": "statictools", "data_base64": base64::engine::general_purpose::STANDARD.encode(alone.to_string())});
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+            use axum::response::IntoResponse;
+            let path = uri.path();
+            let found = if path.starts_with("/ghidra-report-artifacts-v1/") {
+                Some(artifact.clone())
+            } else if path.starts_with("/ghidra-analysis-v1/") {
+                ghidra.clone()
+            } else {
+                None
+            };
+            let hits: Vec<Value> = found.into_iter().map(|source| json!({"_source": source})).collect();
+            let answer = if path.ends_with("/_search") {
+                axum::Json(json!({"took": 1, "timed_out": false, "_shards": {"total": 1, "successful": 1, "failed": 0}, "hits": {"total": {"value": hits.len(), "relation": "eq"}, "hits": hits}})).into_response()
+            } else {
+                (StatusCode::NOT_FOUND, axum::Json(json!({"found": false}))).into_response()
+            };
+            async move { answer }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind stub");
+        let url = format!("http://{}", listener.local_addr().expect("stub addr"));
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        crate::page_rollup_tests::state_at(&url)
+    }
+
+    fn alone(completed: &str, capability: &str) -> Value {
+        json!({
+            "sha256": "a".repeat(64), "kind": "statictools", "completed_at": completed, "exit_status": "ok", "static_coverage": "partial",
+            "requested_at": completed, "started_at": completed, "format": "PE", "capa_capabilities": 1, "floss_strings": 1,
+            "statictools": {
+                "capa": {"format": "pe", "capabilities": [{"name": capability, "namespace": "host", "matches": 2}]},
+                "floss": {"decoded_strings": ["decoded-at-run-time"], "decoded_strings_total": 1},
+                "lief": {"format": "PE", "section_count": 1, "sections": [{"name": ".text", "size": 512, "entropy": 6.1}]},
+                "fuzzy_hashes": {"ssdeep": "3:abc", "tlsh": null}
+            },
+            "static_stages": {
+                "capa": {"schema": 1, "state": "findings", "observed_at": completed, "tool": "capa 9"},
+                "floss": {"schema": 1, "state": "findings", "observed_at": completed, "tool": "floss 3", "refresh_failure": {"schema": 1, "state": "transient_failure", "observed_at": completed, "reason": "timed out"}},
+                "lief": {"schema": 1, "state": "findings", "observed_at": completed, "tool": "lief 0.17"},
+                "fuzzy_hashes": {"schema": 1, "state": "transient_failure", "observed_at": completed, "reason": "sidecar unreachable"}
+            }
+        })
+    }
+
+    /// A run in which no tool answered and nothing earlier could be kept.
+    fn failed(completed: &str) -> Value {
+        let stage = json!({"schema": 1, "state": "transient_failure", "observed_at": completed, "reason": "sidecar unreachable"});
+        json!({
+            "sha256": "a".repeat(64), "kind": "statictools", "requested_at": completed, "started_at": completed, "completed_at": completed,
+            "exit_status": "error", "error": "no static tool gave an answer", "static_coverage": "none", "format": "unknown",
+            "capa_capabilities": null, "floss_strings": null,
+            "statictools": {"lief": null, "fuzzy_hashes": null, "capa": null, "floss": null},
+            "static_stages": {"lief": stage, "fuzzy_hashes": stage, "capa": stage, "floss": stage}
+        })
+    }
+
+    /// Where `value` is not what `schema` says, as far as the workers' schemas
+    /// use JSON Schema.
+    fn against(schema: &Value, root: &Value, value: &Value, at: &str, wrong: &mut Vec<String>) {
+        if let Some(name) = schema["$ref"].as_str() {
+            return against(root.pointer(name.trim_start_matches('#')).expect("reference"), root, value, at, wrong);
+        }
+        let is = |kind: &str| match kind {
+            "object" => value.is_object(),
+            "array" => value.is_array(),
+            "string" => value.is_string(),
+            "integer" => value.is_i64() || value.is_u64(),
+            "boolean" => value.is_boolean(),
+            "null" => value.is_null(),
+            other => panic!("{at}: type {other}"),
+        };
+        let kinds: Vec<&str> = match &schema["type"] {
+            Value::String(one) => vec![one],
+            Value::Array(many) => many.iter().filter_map(Value::as_str).collect(),
+            _ => vec![],
+        };
+        if !kinds.is_empty() && !kinds.iter().any(|kind| is(kind)) {
+            wrong.push(format!("{at}: not {kinds:?}"));
+        }
+        if schema["enum"].as_array().is_some_and(|all| !all.contains(value)) || schema.get("const").is_some_and(|only| only != value) {
+            wrong.push(format!("{at}: {value} is not a listed value"));
+        }
+        if let Some(object) = value.as_object() {
+            for name in schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                if !object.contains_key(name) {
+                    wrong.push(format!("{at}: no {name}"));
+                }
+            }
+            // A key the schema does not name would be one the worker never writes.
+            if let Some(properties) = schema["properties"].as_object() {
+                for (name, inner) in object {
+                    match properties.get(name) {
+                        Some(of) => against(of, root, inner, &format!("{at}.{name}"), wrong),
+                        None => wrong.push(format!("{at}: {name} is not in the schema")),
+                    }
+                }
+            }
+        }
+        for (i, item) in value.as_array().into_iter().flatten().enumerate() {
+            against(&schema["items"], root, item, &format!("{at}[{i}]"), wrong);
+        }
+    }
+
+    #[test]
+    fn the_static_tools_results_of_these_tests_are_what_the_worker_publishes() {
+        let schema: Value = serde_json::from_str(include_str!("../contracts/analysis/statictools-result.schema.json")).unwrap();
+        for result in [alone("2026-12-24T10:00:00+00:00", "x"), failed("2026-12-24T10:00:00+00:00")] {
+            let mut wrong = Vec::new();
+            against(&schema, &schema, &result, "result", &mut wrong);
+            assert_eq!(wrong, Vec::<String>::new());
+        }
+    }
+
+    async fn static_tab(ghidra: Option<Value>, result: Value) -> Vec<Value> {
+        let state = state_with_static_results(ghidra, result).await;
+        let query = serde_json::from_value(json!({})).expect("query");
+        regions(&static_analysis(State(state), axum::http::HeaderMap::new(), None, Path("a".repeat(64)), Query(query)).await.expect("answered").0)
+    }
+
+    fn capability(regions: &[Value]) -> String {
+        region(regions, "capa")["tables"][0]["rows"][0]["cells"]["name"].as_str().unwrap_or("").to_string()
+    }
+
+    /// APIARY#5382.
+    #[tokio::test]
+    async fn a_static_tools_run_can_be_read_in_full() {
+        let tab = static_tab(None, alone("2026-12-24T10:00:00+00:00", "encrypt data")).await;
+        assert_eq!(capability(&tab), "encrypt data");
+        assert_eq!(region(&tab, "floss")["lists"][0]["items"][0], "decoded-at-run-time");
+        assert_eq!(region(&tab, "structure")["tables"][0]["rows"][0]["cells"]["name"], ".text");
+        assert_eq!(fact(region(&tab, "file"), "ssdeep"), "3:abc");
+        let stages = region(&tab, "statictools");
+        assert_eq!(fact(stages, "From"), "Static tools run");
+        assert_eq!(fact(stages, "Coverage"), "partial");
+        let rows = stages["tables"][0]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!((rows[1]["cells"]["state"].as_str(), rows[1]["cells"]["reason"].as_str()), (Some("transient failure"), Some("sidecar unreachable")));
+        assert!(rows[3]["cells"]["reason"].as_str().unwrap().starts_with("Refresh failed"), "{}", rows[3]);
+        assert_eq!(region(&tab, "crypto")["empty"], "No Ghidra run has analysed this payload.");
+    }
+
+    #[tokio::test]
+    async fn a_later_run_without_a_result_hides_no_earlier_findings() {
+        let ghidra = json!({"ghidra": {"completed_at": "2026-12-01T00:00:00+00:00", "exit_status": "ok", "capa": {"capabilities": [{"name": "from ghidra", "matches": 1}]}}});
+        let tab = static_tab(Some(ghidra), failed("2026-12-24T10:00:00+00:00")).await;
+        assert_eq!(capability(&tab), "from ghidra");
+        let stages = region(&tab, "statictools");
+        assert_eq!(fact(stages, "From"), "Ghidra run");
+        assert!(fact(stages, "Later Static tools run").ends_with(": no static tool gave an answer"), "{stages}");
+        // Alone, it says what went wrong.
+        let tab = static_tab(None, failed("2026-12-24T10:00:00+00:00")).await;
+        assert!(region(&tab, "capa")["empty"].as_str().unwrap().contains("did not finish"), "{tab:?}");
+        assert_eq!(fact(region(&tab, "statictools"), "Error"), "no static tool gave an answer");
+    }
+
+    #[tokio::test]
+    async fn the_result_that_finished_last_is_shown_whichever_run_wrote_it() {
+        let ghidra = |completed: &str| {
+            Some(json!({"ghidra": {"completed_at": completed, "exit_status": "ok", "capa": {"capabilities": [{"name": "from ghidra", "matches": 1}]}, "findcrypt": [{"name": "AES"}]}}))
+        };
+        let newer = static_tab(ghidra("2026-12-01T00:00:00+00:00"), alone("2026-12-24T10:00:00+00:00", "from static tools")).await;
+        assert_eq!(capability(&newer), "from static tools");
+        // What only a Ghidra run finds stays.
+        assert_eq!(region(&newer, "crypto")["title"], "Crypto constants (1)");
+        let older = static_tab(ghidra("2026-12-30T00:00:00+00:00"), alone("2026-12-24T10:00:00+00:00", "from static tools")).await;
+        assert_eq!(capability(&older), "from ghidra");
+        assert_eq!(fact(region(&older, "statictools"), "From"), "Ghidra run");
+    }
+
     fn regions(value: &Value) -> Vec<Value> {
         value["regions"].as_array().cloned().unwrap()
     }
@@ -1150,6 +1421,7 @@ mod tests {
                 "report": {"rules_release_version": "20261212T0528Z", "rules_release": {"active_total": 15012, "yara_version": "4.5.7"}, "errors": []}
             })),
             ghidra: None,
+            statictools: None,
             workbench: Some(json!({
                 "run_id": "run_b4d4", "state": "completed", "created_at": "2026-12-12T05:44:24Z", "summary": "risk 80/100",
                 "result": {"magic": "ELF executable/shared object", "entropy": 7.8148, "packed_likely": true, "truncated": false, "risk_score": 80,
@@ -1203,7 +1475,7 @@ mod tests {
         for id in ["floss", "capa", "structure", "embedded", "crypto", "ghidra", "triage"] {
             assert!(!region(&regions, id)["empty"].as_str().unwrap_or("").is_empty(), "{id} should be empty");
         }
-        assert_eq!(regions.len(), 14);
+        assert_eq!(regions.len(), 15);
     }
 
     #[test]

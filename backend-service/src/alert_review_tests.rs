@@ -90,17 +90,17 @@ fn only_something_newer_than_the_decision_opens_it_again() {
     };
     // A condition that lasts, and events a late look-up finds: both older.
     let mut record = resolved_record(decided, now);
-    assert!(!reopen(&mut record, &event(decided - chrono::Duration::minutes(1)), watching, now));
+    assert!(reopen(&mut record, &event(decided - chrono::Duration::minutes(1)), watching, now).is_none());
     assert_eq!(record["Acknowledged"], true);
 
-    assert!(reopen(&mut record, &event(decided + chrono::Duration::minutes(1)), watching, now));
+    assert!(reopen(&mut record, &event(decided + chrono::Duration::minutes(1)), watching, now).is_some());
     let review = Review::of(&record);
     assert_eq!((review.state.as_str(), review.occurrence, review.owner.as_str(), review.revision), (UNASSIGNED, 2, "", 2));
     assert_eq!((record["Acknowledged"].clone(), record["LastNotified"].clone()), (json!(false), Value::Null));
     let follows = review.history.last().unwrap().follows.clone().unwrap();
     assert_eq!((follows.by.as_str(), follows.reason.as_str(), follows.occurrence), ("alice", "seen", 1));
     // Already open: nothing more happens.
-    assert!(!reopen(&mut record, &event(now), watching, now));
+    assert!(reopen(&mut record, &event(now), watching, now).is_none());
 }
 
 #[test]
@@ -111,13 +111,13 @@ fn a_condition_without_events_opens_it_again_only_after_it_was_gone() {
     let finding = Finding::new(AlertKind::DeadLetters, "");
     let lasting = now - chrono::Duration::minutes(1);
     let gone = now - chrono::Duration::hours(2);
-    assert!(!reopen(&mut resolved_record(decided, lasting), &finding, watching, now));
+    assert!(reopen(&mut resolved_record(decided, lasting), &finding, watching, now).is_none());
     // A worker that was not running has not seen it gone.
-    assert!(!reopen(&mut resolved_record(decided, gone), &finding, now - chrono::Duration::minutes(2), now));
-    assert!(reopen(&mut resolved_record(decided, gone), &finding, watching, now));
+    assert!(reopen(&mut resolved_record(decided, gone), &finding, now - chrono::Duration::minutes(2), now).is_none());
+    assert!(reopen(&mut resolved_record(decided, gone), &finding, watching, now).is_some());
     // A worker a few passes old has seen what lasts: what it only now sees is
     // back. A resolved alert is quiet, so missing this would miss the outage.
-    assert!(reopen(&mut resolved_record(decided, gone), &finding, now - chrono::Duration::minutes(10), now));
+    assert!(reopen(&mut resolved_record(decided, gone), &finding, now - chrono::Duration::minutes(10), now).is_some());
 }
 
 fn app(url: &str, user: &Signer) -> axum::Router {
@@ -276,6 +276,66 @@ fn a_resolved_condition_back_within_the_hour_is_noted_and_stays_quiet() {
     assert_eq!((review.history.len(), review.state.as_str(), review.revision, review.since), (2, RESOLVED, 1, Some(decided)));
     let entry = review.history.last().unwrap();
     assert_eq!((entry.by.as_str(), action_label(entry)), ("system", "Back within an hour, counted as the same occurrence"));
-    let shown = standing(&review, &TimeDisplay::default());
+    let shown = standing(&review, None, &TimeDisplay::default());
     assert!(shown["quiet"].as_str().unwrap().starts_with("It was back within an hour and counts as the same occurrence."), "{shown}");
+}
+
+/// apiary-backend#283: the decision keeps what the alert said, the worker says
+/// what is new against it, and a viewer reads that, too.
+#[tokio::test]
+async fn resolving_keeps_what_was_affected_and_the_alert_says_what_is_new() {
+    let store = Store::start().await;
+    let mut record = crate::alert_findings::dead_letters(40).stored();
+    record["Key"] = json!("pipeline:dead-letters");
+    store.put(ALERT_INDEX, "pipeline:dead-letters", record);
+    let user = Signer::generate();
+    let app = app(&store.url, &user);
+    let uri = |name: &str| format!("/api/v1/alerts/pipeline%3Adead-letters/review?actor_subject={name}&actor_username={name}");
+    let resolve = |name: &'static str| {
+        let (app, user) = (&app, &user);
+        let uri = uri(name);
+        async move { call(app, user, name, "admin", "POST", &uri, json!({"action": "resolve", "revision": 0, "reason": "known", "request": format!("request-{name}")})).await }
+    };
+    // Two at once: one decides, the other one is told.
+    let (alice, bob) = tokio::join!(resolve("alice"), resolve("bob"));
+    let mut statuses = [alice.0, bob.0];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
+    let won = if alice.0 == StatusCode::OK { alice.1 } else { bob.1 };
+    assert_eq!(won["quiet"], "It was resolved with 40 rejected events. No message is sent for it until there is new evidence.");
+    let mut record = store.get(ALERT_INDEX, "pipeline:dead-letters");
+    assert_eq!((&record["Review"]["known"]["affected"]["count"], record["Review"]["history"].as_array().unwrap().len()), (&json!(40), 1));
+
+    let now = Utc::now();
+    assert_eq!(reopen(&mut record, &crate::alert_findings::dead_letters(59), now, now), None);
+    let news = reopen(&mut record, &crate::alert_findings::dead_letters(60), now, now);
+    assert_eq!(news.as_deref(), Some("New since it was resolved: 60 rejected events now, 40 then."));
+    assert!(record["Review"].get("known").is_none(), "only while it is resolved");
+    store.put(ALERT_INDEX, "pipeline:dead-letters", record);
+    let (_, page) = call(&app, &user, "eve", "viewer", "GET", "/api/v1/alerts/pipeline%3Adead-letters", Value::Null).await;
+    assert_eq!(page["review"]["new_evidence"].as_str(), news.as_deref(), "{page}");
+    assert!(page["review"].get("history").is_none());
+    let (_, page) = call(&app, &user, "bob", "admin", "GET", "/api/v1/alerts/pipeline%3Adead-letters", Value::Null).await;
+    assert_eq!(page["review"]["history"][0]["reason"].as_str(), news.as_deref());
+    let (_, list) = call(&app, &user, "eve", "viewer", "GET", "/api/v1/alerts", Value::Null).await;
+    assert!(list["rows"][0].get("Affected").is_none(), "{list}");
+}
+
+/// A pass of the worker that gets in between the reading and the writing of a
+/// decision: what it adds was not there to decide on.
+#[tokio::test]
+async fn what_the_worker_writes_while_somebody_decides_is_new() {
+    let store = Store::start().await;
+    let of = |count| {
+        let mut record = crate::alert_findings::dead_letters(count).stored();
+        record["Key"] = json!("pipeline:dead-letters");
+        record
+    };
+    store.put(ALERT_INDEX, "pipeline:dead-letters", of(40));
+    let url = store.meddled(ALERT_INDEX, "pipeline:dead-letters", move |_| of(400)).await;
+    let state = crate::caller_limits_router_tests::state(&url);
+    let review = changed(&state, &who("alice"), "pipeline:dead-letters", &mut ask("resolve", 0, "known")).await.expect("resolved");
+    let record = store.get(ALERT_INDEX, "pipeline:dead-letters");
+    assert_eq!(record["Affected"]["count"], 400, "the worker's write stays");
+    assert_eq!(review.known.unwrap().affected.unwrap().count, Some(40));
 }

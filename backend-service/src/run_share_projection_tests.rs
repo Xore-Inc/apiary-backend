@@ -5,6 +5,7 @@
 //! view.
 
 use crate::run_shares::{redacted_view, POLICY_REVISION};
+use crate::run_tags::RunTag;
 use crate::workbench_domain::{registry, url_classification, RunShare, WorkbenchChild, WorkbenchRun};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -15,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use tower::ServiceExt;
 
 const MARK: &str = "RESTRICTED-MARK";
+const TAG: &str = "triage";
 const CODE: &str = "ABCD234567";
 const STATES: [&str; 6] = ["queued", "running", "partial", "completed", "failed", "legacy"];
 
@@ -84,6 +86,11 @@ fn stored(analyzer: &str, state: &str, summary: &str, share: &RunShare) -> Value
         ..Default::default()
     })
     .unwrap();
+    // Never serialized from the struct: put in as the store holds it.
+    run["tag_log"] = json!([
+        RunTag { id: MARK.into(), label: TAG.into(), added_by: MARK.into(), added_at: MARK.into(), ..Default::default() },
+        RunTag { id: "gone".into(), label: MARK.into(), added_by: MARK.into(), removed_by: MARK.into(), removed_at: MARK.into(), ..Default::default() },
+    ]);
     // Fields a later version may add stay private until someone lists them.
     run["future_field"] = json!(MARK);
     run["children"][0]["future_field"] = json!({"text": MARK});
@@ -174,7 +181,7 @@ async fn every_analyzer_and_state_shows_the_approved_fact_and_nothing_restricted
     let share = share();
     let served = Served::start(&share).await;
     let reviewed: std::collections::BTreeSet<String> = [
-        "run.id", "run.payload_sha256", "run.state", "run.created_at", "run.updated_at",
+        "run.id", "run.payload_sha256", "run.state", "run.created_at", "run.updated_at", "run.tags[]",
         "run.children[].analyzer_id", "run.children[].display_name", "run.children[].state", "run.children[].summary",
         "share.id", "share.expires_at",
     ]
@@ -207,6 +214,24 @@ async fn every_analyzer_and_state_shows_the_approved_fact_and_nothing_restricted
         }
     }
     assert!(failures.is_empty(), "{} failing cases:\n{}", failures.len(), failures.into_iter().collect::<Vec<_>>().join("\n"));
+}
+
+/// APIARY#4399: everyone who may open the shared report reads the tags a run
+/// carries now; a link that is not one of the run's opens nothing.
+#[tokio::test]
+async fn a_shared_report_carries_the_live_tags_and_only_through_its_own_link() {
+    let share = share();
+    let served = Served::start(&share).await;
+    let run = stored("ghidra", "completed", approved("ghidra")[0], &share);
+    for (status, view) in served.views(run.clone(), &share).await {
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(view["run"]["tags"], json!([TAG]));
+    }
+    let other = crate::run_shares::new_share("owner", 7, "", chrono::Utc::now()).unwrap();
+    for (status, body) in served.views(run, &other).await {
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(!body.to_string().contains(TAG));
+    }
 }
 
 #[tokio::test]

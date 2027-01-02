@@ -110,6 +110,16 @@
         "type": "filename",
         "uuid": "e817b725-3369-52ca-83ad-57007a357b4a",
         "value": "C:\\Users\\Public\\it's here.exe"
+      },
+      {
+        "category": "Other",
+        "disable_correlation": true,
+        "distribution": "5",
+        "timestamp": "1797124136",
+        "to_ids": false,
+        "type": "comment",
+        "uuid": "5005a519-fbbc-5978-a3f7-0efe6c65b15f",
+        "value": "Left out: signatures: 2 (not part of this format); sha256: 1 (not-a-hash); ipv4: 1 (not-a-public-address); domain: 1 (not-a-domain-name)."
       }
     ],
     "Orgc": {

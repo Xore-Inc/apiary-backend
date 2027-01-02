@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "State of the Windows golden image (golden-image-status.json)",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "built_at": {
+          "type": "string",
+          "description": "ISO 8601 with zone"
+        },
+        "age_days": {
+          "type": "integer"
+        },
+        "checksum_written": {
+          "type": "boolean"
+        },
+        "checksum_verified": {
+          "type": "boolean"
+        },
+        "stale_monthly": {
+          "type": "boolean"
+        },
+        "stale_iso_eval": {
+          "type": "boolean"
+        },
+        "checked_at": {
+          "type": "string",
+          "description": "ISO 8601 with zone"
+        }
+      },
+      "required": [
+        "path",
+        "built_at",
+        "age_days",
+        "checksum_written",
+        "checksum_verified",
+        "stale_monthly",
+        "stale_iso_eval",
+        "checked_at"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "error": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "error",
+        "path"
+      ],
+      "additionalProperties": false
+    }
+  ]
+}

@@ -690,6 +690,49 @@ Under `enforce`, for requests on the BFF credential:
     lines that hold none.
   - A page cursor and an id must not carry a digest of the raw text:
     take it of what is shown.
+- **The names and the rule are in one place** (`viewer_rule.rs`). `by_name`
+  says whether a field holds a password, an access value or a message, however
+  the name is written (`accessToken`, `API key`, `smtp.pass`, `secret_b64`);
+  the answers and the search ask the same lists. `withhold` takes such values
+  out of a record another program wrote, such as an extracted configuration:
+  the field stays and reads `[redacted]`, and the call says whether anything
+  was withheld, because such a record cannot be compared with another. A new
+  name belongs into these lists and nowhere else.
+- **A message is withheld wherever it was recorded.** A sensor's description
+  that names a message field (`MESSAGE_NAMES`) also says on which ports
+  messages arrive. What the network sensor recorded on one of these ports, in
+  either direction, loses every captured text for a viewer: payload, packet,
+  request and response. Who, when, how much and which rule stay
+  (`KEPT_OF_A_CAPTURE`, one list for the answers and the search). It is taken
+  out where a viewer's request reads the document (`Es`), so a route has
+  nothing to call, and it is not searched. Until the installation's own
+  descriptions were read, every port counts as one.
+  A message says how long it is, as the sensor states it (`content_bytes`,
+  `content_cut`); a size that was not stated is called the one of the stored
+  form.
+- **A viewer does not read which addresses are ours** (`own_addresses::Ours`).
+  The listed addresses (`HONEYPOT_SELF_IPS`), both ends of the tunnel and the
+  names of `HONEYPOT_SELF_DOMAINS` read `our sensor` in every value, name,
+  header, stream and text download, in any spelling; in bytes and packets they
+  are overwritten. A link to a page about one of them is empty.
+  - A question that names one (in the path or the query) is answered like a
+    question about an address nobody knows, with what was asked in it. A
+    range of addresses goes around them.
+  - The flow hash (`network.community_id`) is made of both addresses. A viewer
+    reads an inner id (`flow-...`, `flow_ids.rs`), which works in every link
+    and filter in its place.
+  - A page cursor is encrypted: it carries values of a row.
+  - A packed download is unpacked and read first. One that holds something
+    withheld, or that cannot be unpacked (a password, another format than ZIP
+    and gzip, more than 64 MiB), is for administrators (403).
+  - A generated report is a file that every account may open. Messages of the
+    network sensor and our addresses are taken out for all when it is drawn.
+- **The DNS history** (`GET /api/v1/dns/history`, APIARY#4734) is an
+  administrator's read (`ADMIN_READ_ROUTES`), like related runs, because it
+  reads across runs. The runs are chosen before anything is read or counted. A
+  CAPE record is kept per sample; it is read for a run only if it was written
+  while that run was open.
+
 - **A viewer reads nothing that names a canarytoken** (`canary_values.rs`),
   whatever source holds it: the reverse proxy log, the network sensors, DNS,
   command lines, payload text, recordings. The canarytokens page answers a
@@ -707,8 +750,8 @@ Under `enforce`, for requests on the BFF credential:
     included), and text and byte downloads (overwritten with `x`, so they
     keep their length). The whole run of letters and digits around a value
     goes, also where only a part of it stands there or where it is written
-    in base64 or hex. Pictures, video and packed files are sent as they
-    are; a content type the backend does not know is not sent to a viewer.
+    in base64 or hex. Pictures, video and generated reports are sent
+    as they are; a content type the backend does not know is not sent to a viewer.
     A value the request itself carries whole stays, so that the answer to a
     guess does not say whether the guess is a token.
     Answers over 32 KiB are read outside the threads that answer requests,
@@ -790,9 +833,11 @@ Under `enforce`, for requests on the BFF credential:
     (`ACCESS_NAMES`). Both count inside a sensor's record only
     (`hide_record_values`): the field stays and says that something is there,
     a message also how long it is. A new sensor that keeps a message under
-    another name adds it to `MESSAGE_NAMES`.
-  - After a change to `credential_view.rs`, `secrets_boundary.rs` or
-    `viewer_search.rs`, and before an Elasticsearch upgrade, run the
+    another name adds it to `MESSAGE_NAMES` (`viewer_rule.rs`).
+    The `payload` of a sensor whose description names no protocol but HTTP(S) is
+    a request's body: it is readable like every body, without the passwords in it.
+  - After a change to `viewer_rule.rs`, `own_addresses.rs`,
+    `credential_view.rs`, `secrets_boundary.rs` or `viewer_search.rs`, and before an Elasticsearch upgrade, run the
     rehearsal. It plants documents in an empty cluster of its own and checks
     that every value is found exactly where a viewer reads it:
 

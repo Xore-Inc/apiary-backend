@@ -34,6 +34,29 @@ impl Store {
         Self { url, docs }
     }
 
+    /// The address of the same store with somebody else at work: just before
+    /// the first write of this document gets through, `change` writes it.
+    pub(crate) async fn meddled(&self, index: &'static str, id: &'static str, change: impl Fn(Value) -> Value + Send + Sync + 'static) -> String {
+        let docs = self.docs.clone();
+        let change = std::sync::Arc::new(change);
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let app = axum::Router::new().fallback(move |method: axum::http::Method, uri: axum::http::Uri, body: String| {
+            let (docs, change, done) = (docs.clone(), change.clone(), done.clone());
+            async move {
+                if method == axum::http::Method::POST && crate::trust::percent_decode(uri.path()) == format!("/{index}/_doc/{id}") && !done.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    let mut docs = docs.lock().unwrap();
+                    let (doc, seq) = docs.get(&(index.to_owned(), id.to_owned())).cloned().unwrap();
+                    docs.insert((index.to_owned(), id.to_owned()), (change(doc), seq + 1));
+                }
+                answer(&docs, method, uri, &body)
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url
+    }
+
     pub(crate) fn get(&self, index: &str, id: &str) -> Value {
         self.docs.lock().unwrap().get(&(index.to_owned(), id.to_owned())).map_or(Value::Null, |doc| doc.0.clone())
     }
@@ -95,7 +118,7 @@ fn search(docs: &BTreeMap<(String, String), (Value, i64)>, indices: &str, body: 
     // A test says a shard failed by writing ("failed-shard", index).
     let failed = u64::from(docs.keys().any(|(kind, index)| kind == "failed-shard" && indices.contains(index.as_str())));
     axum::Json(json!({"took": 1, "timed_out": false, "_shards": {"total": 1 + failed, "successful": 1, "failed": failed},
-        "hits": {"total": {"value": total, "relation": "eq"}, "hits": hits}, "aggregations": {"held": {"buckets": buckets}}}))
+        "hits": {"total": {"value": total, "relation": "eq"}, "hits": hits}, "aggregations": {"held": {"buckets": buckets}, "tokens": {"buckets": []}}}))
     .into_response()
 }
 

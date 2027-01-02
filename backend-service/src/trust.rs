@@ -856,6 +856,8 @@ const ADMIN_READ_ROUTES: &[&str] = &[
     "/api/v1/workbench/comparisons/{id}",
     // What a run shares with other samples' runs: files, mutexes, URLs (APIARY#4704).
     "/api/v1/workbench/runs/{id}/related",
+    // What the runs recorded about DNS names, across runs (APIARY#4734).
+    "/api/v1/dns/history",
     // Which runs produced a file and what they produced, with paths in the
     // guest (APIARY#4663).
     "/api/v1/payloads/{hash}/derivations",

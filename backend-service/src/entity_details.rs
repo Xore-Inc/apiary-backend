@@ -669,24 +669,46 @@ fn cve_variants(value: &str) -> Vec<String> {
     vec![dashed, underscored]
 }
 
-/// ES wildcard syntax: escape the three metacharacters.
-fn wildcard_escape(text: &str) -> String {
-    text.chars().fold(String::new(), |mut out, c| {
-        if matches!(c, '*' | '?' | '\\') {
-            out.push('\\');
+/// A regular expression for any value that holds `text`, letters in either
+/// case. Lucene takes a backslash before any other ASCII sign as that sign.
+fn holds_pattern(text: &str) -> String {
+    let mut pattern = String::from(".*");
+    for c in text.chars() {
+        if c.is_ascii() && !c.is_ascii_alphanumeric() {
+            pattern.extend(['\\', c]);
+            continue;
         }
-        out.push(c);
-        out
-    })
+        let mut cases: Vec<char> = Vec::new();
+        for case in c.to_lowercase().chain(c.to_uppercase()).chain([c]) {
+            if !cases.contains(&case) {
+                cases.push(case);
+            }
+        }
+        match cases.as_slice() {
+            [only] => pattern.push(*only),
+            _ => {
+                pattern.push('[');
+                pattern.extend(cases);
+                pattern.push(']');
+            }
+        }
+    }
+    pattern + ".*"
 }
 
-/// The catalogue's text filter on one field: any part of a value, and for a
-/// viewer a whole value (`viewer_search`).
-fn holds_text(path: &str, text: &str) -> Value {
-    if crate::credential_view::accounts_only() {
-        return json!({"match": {path: {"query": text, "operator": "and", "lenient": true}}});
-    }
-    json!({"wildcard": {path: {"value": format!("*{}*", wildcard_escape(text)), "case_insensitive": true}}})
+/// A viewer's text filter on one field: a whole value (`viewer_search`).
+fn holds_words(path: &str, text: &str) -> Value {
+    json!({"match": {path: {"query": text, "operator": "and", "lenient": true}}})
+}
+
+/// The text filter of a credential pair: either half holds the text. A pair has
+/// no `include`, and Elasticsearch refuses a wildcard on a key of a flattened
+/// field, so a script reads the two values of each event.
+fn pair_holds(text: &str) -> Value {
+    json!({"script": {"script": {
+        "source": "for (f in params.fields) { if (doc.containsKey(f)) { for (v in doc[f]) { if (v.toLowerCase().contains(params.text)) { return true; } } } } return false;",
+        "params": {"fields": [USER_FIELD, PASS_FIELD], "text": text.to_lowercase()}
+    }}})
 }
 
 fn field_presence(field: &IocField) -> Vec<Value> {
@@ -724,30 +746,41 @@ fn ioc_stats() -> Value {
 
 /// The `(aggregation name, aggregation)` pairs for one kind. A kind with two
 /// fields (cve) yields two; their buckets are merged by value on the way out.
+///
+/// `q` keeps the values that hold the text. A viewer's `q` keeps the events
+/// that have it as a whole value instead.
 fn catalog_aggs(def: &IocKindDef, q: Option<&str>, size: u64) -> Vec<(String, Value)> {
     let secret = if def.secret { secret_exclusion() } else { vec![] };
+    let words_only = crate::credential_view::accounts_only();
     match &def.shape {
         IocShape::Fields(fields) => fields
             .iter()
             .enumerate()
             .map(|(index, field)| {
                 let mut filters = field_presence(field);
-                if let Some(q) = q {
-                    filters.push(holds_text(field.path, q));
+                let mut terms = json!({"field": field.path, "size": size});
+                // `include` picks among the values themselves, before the
+                // largest are taken; a flattened field allows that.
+                match q {
+                    Some(q) if words_only => filters.push(holds_words(field.path, q)),
+                    Some(q) => terms["include"] = json!(holds_pattern(q)),
+                    None => {}
                 }
                 let mut must_not = secret.clone();
                 must_not.extend(field_exceptions(field));
                 let agg = json!({
                     "filter": {"bool": {"filter": filters, "must_not": must_not}},
-                    "aggs": {"v": {"terms": {"field": field.path, "size": size}, "aggs": ioc_stats()}}
+                    "aggs": {"v": {"terms": terms, "aggs": ioc_stats()}}
                 });
                 (format!("{}__{}", def.name, index), agg)
             })
             .collect(),
         IocShape::Credential => {
             let mut filters = vec![json!({"bool": {"should": [{"exists": {"field": USER_FIELD}}, {"exists": {"field": PASS_FIELD}}], "minimum_should_match": 1}})];
-            if let Some(q) = q {
-                filters.push(json!({"bool": {"should": [holds_text(USER_FIELD, q), holds_text(PASS_FIELD, q)], "minimum_should_match": 1}}));
+            match q {
+                Some(q) if words_only => filters.push(json!({"bool": {"should": [holds_words(USER_FIELD, q), holds_words(PASS_FIELD, q)], "minimum_should_match": 1}})),
+                Some(q) => filters.push(pair_holds(q)),
+                None => {}
             }
             let agg = json!({
                 "filter": {"bool": {"filter": filters, "must_not": secret}},
@@ -2628,15 +2661,82 @@ mod tests {
         assert!(clause.contains("client banner"), "{clause}");
     }
 
+    /// APIARY#5330: Elasticsearch refuses a wildcard on a key of a flattened
+    /// field (`honeypot.*`), so no such key may get one.
     #[test]
-    fn catalog_q_is_a_case_insensitive_escaped_substring() {
-        assert_eq!(wildcard_escape("a*b?c\\d"), "a\\*b\\?c\\\\d");
-        let body = catalog_body("now-7d", &[ioc_kind("command").unwrap()], Some("wget*"), 5);
-        let filter = rendered(&body["aggs"]["command__0"]["filter"]);
-        assert!(filter.contains("*wget\\\\*") || filter.contains("wget\\*"), "{filter}");
-        assert!(filter.contains("\"case_insensitive\":true"), "{filter}");
-        let credential = rendered(&catalog_body("now-7d", &[ioc_kind("credential").unwrap()], Some("root"), 5)["aggs"]["credential__0"]["filter"]);
-        assert!(credential.contains("honeypot.canonical_user") && credential.contains("honeypot.canonical_pass"), "{credential}");
+    fn catalog_q_asks_nothing_a_flattened_field_refuses() {
+        for def in all_defs() {
+            let body = rendered(&catalog_body("now-7d", &[def], Some("wget"), 5));
+            assert!(!body.contains("\"wildcard\""), "{}: {body}", def.name);
+        }
+    }
+
+    #[test]
+    fn catalog_q_keeps_the_values_that_hold_the_text_in_either_case() {
+        let body = catalog_body("now-7d", &[ioc_kind("command").unwrap()], Some("Wg*/1"), 5);
+        assert_eq!(body["aggs"]["command__0"]["aggs"]["v"]["terms"]["include"], ".*[wW][gG]\\*\\/1.*");
+        let plain = catalog_body("now-7d", &[ioc_kind("command").unwrap()], None, 5);
+        assert!(plain["aggs"]["command__0"]["aggs"]["v"]["terms"].get("include").is_none());
+        // A pair is kept when either half holds the text, and stays a pair.
+        let pair = catalog_body("now-7d", &[ioc_kind("credential").unwrap()], Some("Root"), 5);
+        let filter = rendered(&pair["aggs"]["credential__0"]["filter"]);
+        assert!(filter.contains("\"text\":\"root\""), "{filter}");
+        assert!(filter.contains("honeypot.canonical_user") && filter.contains("honeypot.canonical_pass"), "{filter}");
+    }
+
+    /// The catalogue's answer from a real Elasticsearch, with `honeypot` mapped
+    /// as the installation maps it. Run with
+    /// `CATALOG_SEARCH_TEST_ES=http://127.0.0.1:9200 cargo test --lib -- --ignored catalog_search_on`.
+    #[tokio::test]
+    #[ignore = "needs a disposable Elasticsearch in CATALOG_SEARCH_TEST_ES"]
+    async fn catalog_search_on_a_flattened_field_finds_parts_of_values() {
+        let base = std::env::var("CATALOG_SEARCH_TEST_ES").expect("CATALOG_SEARCH_TEST_ES");
+        let index = format!("{base}/catalog-search-test");
+        let client = reqwest::Client::new();
+        client.delete(&index).send().await.unwrap();
+        let mapping = json!({"mappings": {"properties": {"@timestamp": {"type": "date"}, "honeypot": {"type": "flattened", "ignore_above": 32000}}}});
+        client.put(&index).json(&mapping).send().await.unwrap().error_for_status().unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        // The value searched for is rarer than the others, and one event has a
+        // second value that does not hold the text.
+        let mut events = vec![
+            json!({"canonical_command": ["cat /etc/PassWd?*[1]", "uname -a"]}),
+            json!({"canonical_user": "Administrator", "canonical_pass": "x"}),
+            json!({"canonical_user": "bob", "canonical_pass": "my-admin-pw"}),
+            json!({"url": "/a/WP-Admin.php", "canonical_fingerprint": "Agent-ADMIN/1"}),
+        ];
+        for _ in 0..4 {
+            events.push(json!({"canonical_command": "ls", "canonical_user": "root", "canonical_pass": "root", "url": "/", "canonical_fingerprint": "curl"}));
+        }
+        let lines: String = events
+            .iter()
+            .map(|event| format!("{{\"index\":{{}}}}\n{}\n", json!({"@timestamp": now, "honeypot": event})))
+            .collect();
+        let sent = client.post(format!("{index}/_bulk?refresh=true")).header("content-type", "application/x-ndjson").body(lines);
+        sent.send().await.unwrap().error_for_status().unwrap();
+
+        // Through the backend's own client, which takes its marks off the query.
+        let es = std::sync::Arc::new(crate::es::Es::connect(&base).unwrap());
+        let values = |name: &'static str, q: Option<&'static str>| {
+            let es = es.clone();
+            async move {
+                let def = ioc_kind(name).unwrap();
+                let result = es.search_index(&["catalog-search-test"], catalog_body("now-1d", &[def], q, 1)).await.expect(name);
+                assert_eq!(result["_shards"]["failed"], 0, "{name} {q:?}: {result}");
+                let (rows, more) = catalog_rows(&result, def, 1);
+                (rows.into_iter().map(|row| row.value).collect::<Vec<_>>(), more)
+            }
+        };
+        assert_eq!(values("command", Some("c/passwd?*[1]")).await, (vec!["cat /etc/PassWd?*[1]".to_string()], false));
+        assert_eq!(values("url", Some("wp-admin")).await, (vec!["/a/WP-Admin.php".to_string()], false));
+        assert_eq!(values("fingerprint", Some("admin/")).await, (vec!["Agent-ADMIN/1".to_string()], false));
+        assert_eq!(values("username", Some("ministr")).await, (vec!["Administrator".to_string()], false));
+        // Two pairs match and one is asked for: the answer says there are more.
+        let (pairs, more) = values("credential", Some("ADMIN")).await;
+        assert!(more && (pairs == ["Administrator:x"] || pairs == ["bob:my-admin-pw"]), "{pairs:?} {more}");
+        assert_eq!(values("password", Some("admin-p")).await, (vec!["my-admin-pw".to_string()], false));
+        assert_eq!(values("command", Some("no such text")).await, (vec![], false));
+        assert_eq!(values("command", None).await, (vec!["ls".to_string()], true));
     }
 
     #[test]

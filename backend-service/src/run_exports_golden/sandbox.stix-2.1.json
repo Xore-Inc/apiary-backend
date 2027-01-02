@@ -277,7 +277,7 @@
     {
       "created": "2026-12-13T01:04:30.000Z",
       "created_by_ref": "identity--a2f4de2d-41ab-56d1-9db1-66eb9849f630",
-      "description": "APIARY sandbox of invoice-update.exe. Malicious activity, Risk 85 / 100",
+      "description": "APIARY sandbox of invoice-update.exe. Malicious activity, Risk 85 / 100. Left out: signatures: 2 (not part of this format); file-path: 2 (no STIX form); ipv4: 1 (not-a-public-address).",
       "id": "report--e1985734-1325-524e-a42f-04f69f09d82d",
       "modified": "2026-12-13T01:04:30.000Z",
       "name": "APIARY sandbox run: invoice-update.exe",

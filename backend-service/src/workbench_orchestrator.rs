@@ -2168,7 +2168,8 @@ pub fn plan_artifacts(run: &WorkbenchRun, others: &Referenced, completed_at: imp
             "windows-sandbox" | "browser-check" if crate::run_purge::is_windows_job_id(&child.job) => {
                 artifacts.push(Artifact::WindowsJob { job: child.job.clone() })
             }
-            "linux-sandbox" | "windows-sandbox" | "browser-check" => {
+            "windows-ghosts" if crate::run_purge::is_ghosts_job_id(&child.job) => artifacts.push(Artifact::GhostsJob { job: child.job.clone() }),
+            "linux-sandbox" | "windows-sandbox" | "windows-ghosts" | "browser-check" => {
                 if !child.job.is_empty() {
                     kept.push(format!("{id}: job id {} has no known shape", child.job));
                 }
@@ -2202,6 +2203,8 @@ pub fn plan_artifacts(run: &WorkbenchRun, others: &Referenced, completed_at: imp
             artifacts.push(Artifact::LinuxJob { job: attempt.job.clone() });
         } else if crate::run_purge::is_windows_job_id(&attempt.job) {
             artifacts.push(Artifact::WindowsJob { job: attempt.job.clone() });
+        } else if crate::run_purge::is_ghosts_job_id(&attempt.job) {
+            artifacts.push(Artifact::GhostsJob { job: attempt.job.clone() });
         }
     }
     for tool in &run.tools {
@@ -2235,18 +2238,23 @@ async fn delete_index_docs(state: &AppState, run: &WorkbenchRun, artifacts: &[cr
     };
     for artifact in artifacts {
         match artifact {
-            Artifact::LinuxJob { job } | Artifact::WindowsJob { job } => {
+            Artifact::LinuxJob { job } | Artifact::WindowsJob { job } | Artifact::GhostsJob { job } => {
                 note("sandbox-analysis-v1", state.es.delete_doc("sandbox-analysis-v1", &format!("sandbox:{job}")).await.is_ok());
             }
             Artifact::CapeResult { sha256 } => note("cape-analysis-v1", state.es.delete_doc("cape-analysis-v1", &format!("cape:{sha256}")).await.is_ok()),
             Artifact::GhidraResult { sha256 } => {
                 note("ghidra-analysis-v1", state.es.delete_doc("ghidra-analysis-v1", &format!("ghidra:{sha256}")).await.is_ok());
-                note("ghidra-report-artifacts-v1", state.es.delete_by_query("ghidra-report-artifacts-v1", json!({"term": {"sha256": sha256}})).await.is_ok());
+                // The static tools result of the same sample is another run's, unless it is listed itself.
+                let its_files = json!({"bool": {"filter": [{"term": {"sha256": sha256}}], "must_not": [{"term": {"kind": "statictools"}}]}});
+                note("ghidra-report-artifacts-v1", state.es.delete_by_query("ghidra-report-artifacts-v1", its_files).await.is_ok());
             }
             Artifact::RevdeckResult { sha256 } => {
                 note("revdeck-analysis-v1", state.es.delete_doc("revdeck-analysis-v1", &format!("revdeck:{sha256}")).await.is_ok());
             }
-            Artifact::StatictoolsResult { .. } | Artifact::Tool { .. } => {}
+            Artifact::StatictoolsResult { sha256 } => {
+                note("ghidra-report-artifacts-v1", state.es.delete_doc("ghidra-report-artifacts-v1", &format!("{sha256}:statictools")).await.is_ok());
+            }
+            Artifact::Tool { .. } => {}
         }
     }
     // Files a URL run's browser downloaded, as the host removed them.
@@ -3098,6 +3106,181 @@ mod tests {
 
         assert_eq!(result, Err("deterministic analysis failed".to_string()));
     }
+
+    /// The sandbox's published files (`contracts/sandbox/`, apiary-sandbox#45):
+    /// requests, states, results and receipts are where this backend looks, and
+    /// every field it reads has the type it reads it as.
+    #[test]
+    fn the_sandbox_contract_is_the_one_this_backend_speaks() {
+        use std::collections::BTreeSet;
+        let parse = |text: &str| -> Value { serde_json::from_str(text).unwrap() };
+        let runs = parse(include_str!("../contracts/sandbox/runs.json"));
+        let examples = parse(include_str!("../contracts/sandbox/examples.json"));
+        let linux = parse(include_str!("../contracts/sandbox/linux-result.schema.json"));
+        let windows = parse(include_str!("../contracts/sandbox/windows-result.schema.json"));
+        let ghosts = parse(include_str!("../contracts/sandbox/ghosts-result.schema.json"));
+        let cape = parse(include_str!("../contracts/sandbox/cape-result.schema.json"));
+        assert_eq!(runs["format"], 1);
+        assert_eq!(runs["version"].as_str().unwrap().split('.').next(), Some("1"), "a new first number means a removed or changed field");
+
+        // Where requests go and results come from.
+        let routes = [
+            ("linux-sandbox", "linux-result"),
+            ("windows-sandbox", "windows-result"),
+            ("browser-check", "windows-result"),
+            ("windows-ghosts", "ghosts-result"),
+            ("cape", "cape-result"),
+        ];
+        assert_eq!(runs["runs"].as_array().unwrap().len(), routes.len(), "a route this backend doesn't know");
+        for (route, example) in routes {
+            let run = runs["runs"].as_array().unwrap().iter().find(|run| run["route"] == route).unwrap_or_else(|| panic!("no {route}"));
+            assert_eq!(run["request"]["dir"], marker_root(route).unwrap().env(), "{route}");
+            assert_eq!(run["request"]["name"], "{sha256}.request", "{route}");
+            for (name, state) in run["states"].as_object().unwrap() {
+                // Read for its reason by `windows_rejection`.
+                if name == ".request.rejected" {
+                    continue;
+                }
+                assert!(MARKER_STATES.iter().any(|(n, s, _)| n == name && state == s), "{route}: {name} {state}");
+            }
+            if route == "cape" {
+                let (root, ending) = hash_result("cape").unwrap();
+                assert_eq!(run["result"]["dir"], root.env());
+                assert_eq!(run["result"]["name"], format!("{{sha256}}{ending}"));
+                assert_eq!(run["receipt"]["dir"], crate::run_zip::job_root("cape-x").env());
+                assert_eq!(run["receipt"]["name"], "cape-{sha256}.cleanup");
+            } else {
+                let job = examples[example]["job"].as_str().unwrap();
+                // A receipt is read beside the result, and both are named after the job.
+                assert_eq!(run["result"]["dir"], crate::run_zip::job_root(job).env(), "{route}");
+                assert_eq!(run["receipt"]["dir"], run["result"]["dir"], "{route}");
+                assert_eq!(run["result"]["name"], "{job}.json", "{route}");
+                assert_eq!(run["receipt"]["name"], "{job}.cleanup", "{route}");
+                assert!(is_result_since(&format!("{job}.json"), 1, None, 0), "{job}");
+            }
+        }
+
+        // The type a field is read as, "null" aside.
+        fn types(field: &Value) -> BTreeSet<&str> {
+            let of = |value: &Value| match value {
+                Value::String(_) => "string",
+                Value::Number(_) => "integer",
+                _ => "other",
+            };
+            if let Some(values) = field["enum"].as_array() {
+                return values.iter().map(of).collect();
+            }
+            if !field["const"].is_null() {
+                return BTreeSet::from([of(&field["const"])]);
+            }
+            let list = field["type"].as_array().cloned().unwrap_or_else(|| vec![field["type"].clone()]);
+            list.iter().map(|t| t.as_str().unwrap_or("none")).filter(|t| *t != "null").map(|t| match t {
+                "string" => "string",
+                "integer" => "integer",
+                "number" => "number",
+                "array" => "array",
+                "object" => "object",
+                "boolean" => "boolean",
+                _ => "other",
+            }).collect()
+        }
+        let check = |route: &str, schema: &Value, read: &[(&str, &str)], never: &[&str]| {
+            for (field, kind) in read {
+                let published = &schema["properties"][field];
+                if never.contains(field) {
+                    assert!(published.is_null(), "{route} now writes {field}");
+                } else {
+                    assert_eq!(types(published), BTreeSet::from([*kind]), "{route}: {field}");
+                }
+            }
+        };
+
+        // What settles a sandbox child and its attempt.
+        let settles = [
+            ("sha256", "string"), ("job", "string"), ("run_status", "string"), ("timeout_reason", "string"),
+            ("exit_status", "string"), ("failure_reason", "string"), ("requested_at", "string"),
+            ("completed_at", "string"), ("started_at", "string"), ("attempt", "integer"),
+            ("risk_score", "integer"), ("risk_level", "string"), ("techniques", "array"), ("route", "string"),
+            ("run_id", "string"), ("run_options", "object"),
+        ];
+        assert_eq!(
+            settles.iter().map(|(name, _)| *name).collect::<BTreeSet<_>>(),
+            SANDBOX_FIELDS.iter().map(|(name, _)| *name).collect(),
+            "list every field the reconcile reads"
+        );
+        check("linux", &linux, &settles, &["route"]);
+        check("windows", &windows, &settles, &[]);
+        check("ghosts", &ghosts, &settles, &["timeout_reason", "attempt", "risk_score", "risk_level", "techniques", "run_id", "run_options"]);
+
+        // What the report views read.
+        let shown = [
+            ("artifacts", "object"), ("behaviour", "object"), ("changed_files", "array"), ("classification", "object"),
+            ("duration_seconds", "number"), ("files_written", "array"), ("hashes", "object"), ("ids", "object"),
+            ("iocs", "object"), ("netgw", "object"), ("network_summary", "object"), ("recording", "object"),
+            ("replay", "object"), ("sample_process_found", "boolean"), ("screenshots", "array"), ("target", "object"),
+            ("webpages", "object"),
+        ];
+        check("linux", &linux, &shown, &["behaviour", "sample_process_found", "screenshots", "webpages"]);
+        check("windows", &windows, &shown, &[]);
+        for (route, schema) in [("linux", &linux), ("windows", &windows), ("cape", &cape)] {
+            let netgw = &schema["properties"]["netgw"]["properties"];
+            assert_eq!(types(&netgw["mode"]), BTreeSet::from(["string"]), "{route}");
+            assert_eq!(types(&netgw["mitm"]["properties"]["flows"]), BTreeSet::from(["array"]), "{route}");
+            assert_eq!(types(&netgw["mitm"]["properties"]["flow_count"]), BTreeSet::from(["integer"]), "{route}");
+            let replay = &schema["properties"]["replay"]["properties"];
+            assert_eq!(types(&replay["recorded"]), BTreeSet::from(["boolean"]), "{route}");
+            assert_eq!(types(&replay["file"]), BTreeSet::from(["string"]), "{route}");
+        }
+
+        // A run's own result and no other's.
+        let run_id = examples["linux-result"]["run_id"].as_str().unwrap();
+        for (route, example) in [("linux-sandbox", "linux-result"), ("windows-sandbox", "windows-result")] {
+            assert!(belongs_to_run(&examples[example], run_id, route), "{route}");
+            assert!(!belongs_to_run(&examples[example], "run_other", route), "{route}");
+        }
+        assert_eq!(named_run_id(&examples["ghosts-result"]), None);
+
+        // CAPE's result, read through the same envelope as the reconcile.
+        assert_eq!(
+            [("exit_status", "string"), ("requested_at", "string"), ("completed_at", "string"), ("score", "number"), ("category", "string"), ("signatures", "array"), ("error", "string")]
+                .iter()
+                .filter(|(field, kind)| types(&cape["properties"][field]) != BTreeSet::from([*kind]))
+                .count(),
+            0
+        );
+        let envelope = |name: &str| Value::Object(result_envelope::parse(examples[name].to_string().as_bytes(), RESULT_FIELDS).unwrap());
+        assert_eq!(cape_outcome(&envelope("cape-result")), ("completed".into(), String::new(), "malscore 1.5; 1 signature(s); file".into()));
+        let (state, reason, _) = cape_outcome(&envelope("cape-failure"));
+        assert_eq!((state.as_str(), reason.as_str()), ("failed", "the analysis could not start"));
+
+        // Why a Windows request was refused.
+        let rejection = &examples["rejection"];
+        let schema = parse(include_str!("../contracts/sandbox/rejection.schema.json"));
+        for code in schema["properties"]["code"]["enum"].as_array().unwrap() {
+            let mut refused = rejection.clone();
+            refused["code"] = code.clone();
+            assert!(windows_rejection(&refused, refused["run_id"].as_str().unwrap(), refused["route"].as_str().unwrap()).is_some(), "{code}");
+        }
+
+        // The queues.
+        let queue = parse(include_str!("../contracts/sandbox/queue-status.schema.json"));
+        let job = &queue["properties"]["jobs"]["items"]["properties"];
+        for state in job["state"]["enum"].as_array().unwrap() {
+            assert_ne!(normalize_queue_state(state.as_str().unwrap()), "unknown", "{state}");
+        }
+        for field in ["sha256", "requested_at", "run_id"] {
+            assert_eq!(types(&job[field]), BTreeSet::from(["string"]), "{field}");
+        }
+        for field in ["worker_state", "updated_at"] {
+            assert_eq!(types(&queue["properties"][field]), BTreeSet::from(["string"]), "{field}");
+        }
+        let capes = parse(include_str!("../contracts/sandbox/cape-status.schema.json"));
+        for field in ["queued", "running", "failed"] {
+            assert_eq!(types(&queue["properties"]["counts"]["properties"][field]), BTreeSet::from(["integer"]), "{field}");
+            assert_eq!(types(&capes["properties"][field]), BTreeSet::from(["integer"]), "{field}");
+        }
+        assert_eq!(types(&queue["properties"]["counts"]["properties"]["completed"]), BTreeSet::from(["integer"]));
+    }
 }
 
 #[cfg(test)]
@@ -3238,6 +3421,41 @@ mod named_result_tests {
         assert!(matches!(marker_root("cape"), Some(Root::CapeRequests)));
     }
 
+
+    /// APIARY#5382: the static tools result is a document of its own in the
+    /// report files' index. It goes with its own run, and only then.
+    #[tokio::test]
+    async fn a_purge_removes_the_static_tools_document_with_its_own_result_only() {
+        use crate::run_purge::Artifact;
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let seen = asked.clone();
+        let app = axum::Router::new().fallback(move |method: axum::http::Method, uri: axum::http::Uri, body: String| {
+            seen.lock().unwrap().push((format!("{method} {}", uri.path().replace("%3A", ":")), body));
+            async { axum::Json(json!({"result": "deleted", "deleted": 1})) }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind stub");
+        let url = format!("http://{}", listener.local_addr().expect("stub addr"));
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        let state = crate::page_rollup_tests::state_at(&url);
+        let sha = "d".repeat(64);
+        let sent = |artifact: Artifact| {
+            let (state, asked) = (state.clone(), asked.clone());
+            async move {
+                asked.lock().unwrap().clear();
+                delete_index_docs(&state, &WorkbenchRun::default(), &[artifact], &json!({})).await;
+                let found = asked.lock().unwrap().iter().filter(|(line, _)| line.contains("/ghidra-report-artifacts-v1/")).cloned().collect::<Vec<_>>();
+                found
+            }
+        };
+        let ghidra = sent(Artifact::GhidraResult { sha256: sha.clone() }).await;
+        assert_eq!(ghidra.len(), 1, "{ghidra:?}");
+        assert!(ghidra[0].0.ends_with("/_delete_by_query"), "{ghidra:?}");
+        let query: Value = serde_json::from_str(&ghidra[0].1).unwrap();
+        assert_eq!(query["query"]["bool"]["must_not"], json!([{"term": {"kind": "statictools"}}]), "{query}");
+        let alone = sent(Artifact::StatictoolsResult { sha256: sha.clone() }).await;
+        assert_eq!(alone.len(), 1, "{alone:?}");
+        assert_eq!(alone[0].0, format!("DELETE /ghidra-report-artifacts-v1/_doc/{sha}:statictools"));
+    }
 
     #[test]
     fn a_purge_plan_covers_every_analyzer_and_spares_shared_or_older_results() {

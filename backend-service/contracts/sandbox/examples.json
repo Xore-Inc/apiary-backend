@@ -1,0 +1,858 @@
+{
+  "request": {
+    "linux-sandbox": {
+      "version": 1,
+      "route": "linux-sandbox",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "options": {
+        "duration_seconds": 120,
+        "start_location": "home",
+        "change_extension": false,
+        "hide_source": false,
+        "command_line": "--help",
+        "browser": "none",
+        "auto_confirm_uac": false,
+        "elevate": false,
+        "software_set": "default",
+        "locale": "default",
+        "interactivity": "default",
+        "network_mode": "isolated",
+        "tls_intercept": false,
+        "tor_exit_country": "any",
+        "guest_image": "default",
+        "live_video": false,
+        "control_mode": "automatic",
+        "extend_max_seconds": 0,
+        "idle_fallback_seconds": 0,
+        "automation_profile": "",
+        "start_subfolder": "work",
+        "working_directory": "home"
+      },
+      "run_id": "run_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "attempt": 1,
+      "recording_expires_at": "2027-01-31T10:00:00Z",
+      "target": {
+        "kind": "file"
+      },
+      "tools": [
+        {
+          "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "name": "example-tool.txt",
+          "size": 12,
+          "kind": "file"
+        }
+      ]
+    },
+    "windows-sandbox": {
+      "version": 1,
+      "route": "windows-sandbox",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "options": {
+        "duration_seconds": 120,
+        "start_location": "downloads",
+        "change_extension": false,
+        "hide_source": false,
+        "command_line": "",
+        "browser": "none",
+        "auto_confirm_uac": false,
+        "elevate": false,
+        "software_set": "default",
+        "locale": "default",
+        "interactivity": "live",
+        "network_mode": "isolated",
+        "tls_intercept": false,
+        "tor_exit_country": "any",
+        "guest_image": "win11",
+        "live_video": true,
+        "control_mode": "hybrid",
+        "extend_max_seconds": 300,
+        "idle_fallback_seconds": 120,
+        "automation_profile": "builtin-installer",
+        "automation": {
+          "id": "builtin-installer",
+          "name": "Installer click-through",
+          "actions": {
+            "click_dialogs": true,
+            "extra_labels": [
+              "Next >",
+              "I Agree",
+              "Install",
+              "Finish"
+            ],
+            "move_mouse": true,
+            "scroll": false,
+            "type_text": false,
+            "open_documents": false,
+            "enable_macros": false,
+            "browse_urls": [],
+            "reboot": false
+          },
+          "timing": {
+            "start_delay_seconds": 0,
+            "interval_min_ms": 600,
+            "interval_max_ms": 1500,
+            "reboot_after_seconds": 60
+          }
+        }
+      },
+      "run_id": "run_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "attempt": 1,
+      "recording_expires_at": "2027-01-31T10:00:00Z",
+      "target": {
+        "kind": "file"
+      },
+      "tools": []
+    },
+    "browser-check": {
+      "version": 1,
+      "route": "browser-check",
+      "sha256": "3641c5f2274c5471278ab5bf1df6d1858d8aa392d85c51301abed2122a3c634f",
+      "options": {
+        "duration_seconds": 60,
+        "start_location": "downloads",
+        "change_extension": false,
+        "hide_source": false,
+        "command_line": "",
+        "browser": "edge",
+        "auto_confirm_uac": false,
+        "elevate": false,
+        "software_set": "default",
+        "locale": "default",
+        "interactivity": "off",
+        "network_mode": "guarded",
+        "tls_intercept": false,
+        "tor_exit_country": "any",
+        "guest_image": "win11",
+        "live_video": false,
+        "control_mode": "automatic",
+        "extend_max_seconds": 0,
+        "idle_fallback_seconds": 0,
+        "automation_profile": ""
+      },
+      "run_id": "run_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "attempt": 1,
+      "recording_expires_at": "2027-01-31T10:00:00Z",
+      "target": {
+        "kind": "url",
+        "url": "https://example.com/page",
+        "mode": "open"
+      },
+      "tools": []
+    },
+    "cape": {
+      "version": 1,
+      "route": "cape",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "options": {
+        "duration_seconds": 120,
+        "start_location": "default",
+        "change_extension": false,
+        "hide_source": false,
+        "command_line": "",
+        "browser": "none",
+        "auto_confirm_uac": false,
+        "elevate": false,
+        "software_set": "default",
+        "locale": "default",
+        "interactivity": "automated",
+        "network_mode": "isolated",
+        "tls_intercept": false,
+        "tor_exit_country": "any",
+        "guest_image": "default",
+        "live_video": false,
+        "control_mode": "automatic",
+        "extend_max_seconds": 0,
+        "idle_fallback_seconds": 0,
+        "automation_profile": ""
+      },
+      "run_id": "run_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "attempt": 1,
+      "recording_expires_at": "2027-01-31T10:00:00Z",
+      "target": {
+        "kind": "file"
+      },
+      "tools": []
+    }
+  },
+  "linux-result": {
+    "version": 2,
+    "job": "linux-20270101T100000Z-aaaaaaaaaaaa",
+    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "capture_name": "harmless.sh",
+    "source": "workbench",
+    "run_options": {
+      "requested": {
+        "run_id": "run_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "attempt": 1,
+        "duration_seconds": 120,
+        "network_mode": "mitm"
+      },
+      "applied": {
+        "applied": {
+          "user": "user",
+          "browser": "firefox"
+        }
+      },
+      "hide_source": false
+    },
+    "requested_at": "2027-01-01T10:00:00+00:00",
+    "run_id": "run_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "attempt": 1,
+    "started_at": "2027-01-01T09:59:00+00:00",
+    "completed_at": "2027-01-01T10:00:00+00:00",
+    "duration_seconds": 60.0,
+    "exit_status": "0",
+    "run_status": "completed",
+    "guest_started": true,
+    "failure_reason": "",
+    "timeout_reason": "",
+    "sample_window_reached": false,
+    "risk_score": 5,
+    "risk_level": "low",
+    "network": "mitm",
+    "netgw": {
+      "mode": "mitm",
+      "tls_intercept": false,
+      "tor_exit_country": "any",
+      "egress": {
+        "verdict": "",
+        "summary": {}
+      },
+      "guard": {},
+      "mitm": {
+        "flow_count": 1,
+        "flows": [
+          {
+            "url": "https://example.com/page"
+          }
+        ],
+        "ssl_keys": null
+      }
+    },
+    "recording": {
+      "bytes": 1,
+      "frames": null,
+      "fps": null,
+      "seconds": null,
+      "max_bytes": null,
+      "truncated": null,
+      "stopped_by": null,
+      "content_type": null,
+      "expires_at": null,
+      "started_at": null,
+      "run_id": "run_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "file": "linux-20270101T100000Z-aaaaaaaaaaaa.screen.webm"
+    },
+    "actions": [
+      {
+        "seq": 1,
+        "t": 0,
+        "action": "start"
+      }
+    ],
+    "live_monitor": null,
+    "fake_internet": "none",
+    "file_type": "",
+    "platform": "",
+    "analysis_path": "",
+    "execution_mode": "",
+    "classification": {
+      "code": "",
+      "label": "",
+      "platform": "",
+      "category": "",
+      "analysis_path": "",
+      "dynamic": false
+    },
+    "hashes": {
+      "md5": "",
+      "sha1": "",
+      "sha256": ""
+    },
+    "stdout": "",
+    "stderr": "",
+    "runner_log": "",
+    "changed_files": [
+      "/tmp/example.txt\t1\t1798797600"
+    ],
+    "sockets_before": [],
+    "sockets_after": [],
+    "top_syscalls": [
+      {
+        "name": "execve",
+        "count": 1
+      }
+    ],
+    "network_summary": {
+      "packets": 0,
+      "bytes": 0,
+      "protocols": {},
+      "events": [],
+      "attempts": [],
+      "guest_packets": 0,
+      "guest_pcap_bytes": 0,
+      "guest_protocols": {},
+      "guest_events": [],
+      "dns_queries": [],
+      "dns_events": [],
+      "remote_ips": [],
+      "connections": []
+    },
+    "iocs": {
+      "remote_ips": [],
+      "dns_domains": [],
+      "download_urls": [],
+      "static_remote_ips": [],
+      "static_dns_domains": [],
+      "static_download_urls": [],
+      "static_unc_paths": [],
+      "static_only_remote_ips": [],
+      "static_only_dns_domains": [],
+      "static_only_download_urls": [],
+      "confirmed_remote_ips": []
+    },
+    "windows_forensics": {},
+    "artifacts": {
+      "kernel": "",
+      "exiftool": "",
+      "pe_objdump": "",
+      "processes_before": [],
+      "processes_after": [],
+      "host_tcpdump_log": "",
+      "guest_tcpdump_log": "",
+      "classification_error": "",
+      "pe_forensics_error": "",
+      "console_log": "",
+      "qemu_log": "",
+      "domain_state": "",
+      "qemu_status": "",
+      "host_phase": "",
+      "inetsim_service_log": ""
+    },
+    "techniques": [
+      {
+        "id": "T1059",
+        "name": "Command and Scripting Interpreter",
+        "evidence": "execve/execveat observed",
+        "basis": "observed"
+      }
+    ],
+    "truncated": true,
+    "guest_image": "ubuntu-desktop",
+    "process_tree": [
+      {
+        "pid": 100,
+        "ppid": 0,
+        "image": "/bin/true",
+        "command_line": "true",
+        "user": "user",
+        "integrity": "",
+        "started_at": "2027-01-01T10:00:00.000000Z",
+        "ended_at": "",
+        "parent_image": "",
+        "origin": "sample"
+      }
+    ],
+    "payload_started_at": "2027-01-01T10:00:00.000000Z",
+    "files_written": [
+      {
+        "path": "/tmp/example.txt",
+        "process": "",
+        "at": "2027-01-01T10:00:00Z",
+        "op": "written"
+      }
+    ],
+    "ids": {
+      "status": "ok",
+      "alerts_total": 0
+    },
+    "evidence_cut": [
+      "capture: byte limit"
+    ],
+    "target": {
+      "kind": "url",
+      "url": "https://example.com/page",
+      "browser": "firefox"
+    },
+    "interaction": {
+      "clicks": 1
+    },
+    "replay": {
+      "file": "linux-20270101T100000Z-aaaaaaaaaaaa.feed.jsonl",
+      "events": 4,
+      "bytes": 1940,
+      "capped": false,
+      "first_event": 1798797600.0,
+      "last_event": 1798797600.0,
+      "recorded": true,
+      "extra_events": 3,
+      "sources": [
+        "actions",
+        "mitm"
+      ]
+    }
+  },
+  "windows-result": {
+    "version": 2,
+    "job": "windows-20270101T100000-aaaaaaaaaaaa",
+    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "capture_name": "harmless.exe",
+    "source": "",
+    "requested_at": "2027-01-01T10:00:00+00:00",
+    "started_at": "2027-01-01T10:00:00+00:00",
+    "completed_at": "2027-01-02T07:10:54.541359+00:00",
+    "duration_seconds": 76254.541,
+    "exit_status": "0",
+    "run_status": "completed",
+    "guest_started": true,
+    "failure_reason": "",
+    "timeout_reason": "",
+    "risk_score": 5,
+    "risk_level": "low",
+    "network": "guarded",
+    "route": "browser-check",
+    "file_type": "PE",
+    "platform": "Windows",
+    "analysis_path": "dynamic",
+    "execution_mode": "native",
+    "classification": {
+      "code": "pe",
+      "label": "Windows executable",
+      "platform": "Windows",
+      "category": "executable",
+      "analysis_path": "dynamic",
+      "dynamic": true
+    },
+    "hashes": {
+      "md5": "",
+      "sha1": "",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "stdout": "",
+    "stderr": "",
+    "runner_log": "",
+    "changed_files": [
+      "create C:\\Example\\a.txt"
+    ],
+    "sockets_before": [],
+    "sockets_after": [],
+    "top_syscalls": [],
+    "network_summary": {
+      "packets": 1,
+      "bytes": 60,
+      "protocols": {
+        "tcp": 1
+      },
+      "events": [],
+      "attempts": [],
+      "guest_packets": 0,
+      "guest_pcap_bytes": 0,
+      "guest_protocols": {},
+      "guest_events": [],
+      "dns_queries": [],
+      "dns_events": [],
+      "remote_ips": []
+    },
+    "iocs": {
+      "download_urls": [],
+      "download_cradle_count": 0,
+      "static_remote_ips": [],
+      "static_dns_domains": [],
+      "static_download_urls": [],
+      "static_unc_paths": [],
+      "static_only_remote_ips": [],
+      "static_only_dns_domains": [],
+      "static_only_download_urls": []
+    },
+    "windows_forensics": {
+      "detected": false
+    },
+    "artifacts": {
+      "kernel": "",
+      "exiftool": "",
+      "pe_objdump": "",
+      "processes_before": [],
+      "processes_after": [],
+      "host_tcpdump_log": "",
+      "guest_tcpdump_log": "",
+      "classification_error": "",
+      "pe_forensics_error": "",
+      "console_log": "",
+      "qemu_log": "",
+      "domain_state": "reverted to golden image",
+      "qemu_status": "",
+      "host_phase": "completed (procmon.csv missing -- export failed or timed out, #502)"
+    },
+    "techniques": [],
+    "truncated": true,
+    "guest_image": "win11",
+    "run_options": {
+      "requested": {
+        "run_id": "run_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "applied": {
+        "applied": {}
+      }
+    },
+    "process_tree": [],
+    "files_written": [
+      {
+        "op": "create",
+        "path": "C:\\Example\\a.txt"
+      }
+    ],
+    "registry_changes": [
+      "+ HKCU\\Software\\Example"
+    ],
+    "netgw": {
+      "mode": "guarded",
+      "tls_intercept": true,
+      "tor_exit_country": "any",
+      "egress": {
+        "match": true,
+        "packets": 1
+      },
+      "guard": {},
+      "mitm": {
+        "flow_count": 1,
+        "flows": [
+          {
+            "kind": "http",
+            "url": "https://example.com/page"
+          }
+        ],
+        "ssl_keys": null
+      }
+    },
+    "screenshots": [],
+    "sample_process_found": true,
+    "recording": {
+      "file": "windows-20270101T100000-aaaaaaaaaaaa.screen.webm",
+      "run_id": "run_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "bytes": 1
+    },
+    "target": {
+      "kind": "url",
+      "url": "https://example.com/page",
+      "mode": "open"
+    },
+    "browser": {
+      "id": "edge"
+    },
+    "downloads": [],
+    "tools": [],
+    "replay": {
+      "recorded": true,
+      "file": "windows-20270101T100000-aaaaaaaaaaaa.feed.jsonl"
+    },
+    "webpages": {
+      "pages": 1
+    },
+    "run_id": "run_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "attempt": 1,
+    "telemetry": {},
+    "behaviour": {
+      "techniques": []
+    },
+    "actions": [
+      {
+        "seq": 1,
+        "action": "start"
+      }
+    ],
+    "control_mode": "hybrid",
+    "automation_profile": {
+      "name": "Installer click-through",
+      "id": "builtin-installer",
+      "click_dialogs": true,
+      "move_mouse": true,
+      "scroll": false,
+      "type_text": false,
+      "open_documents": false,
+      "enable_macros": false,
+      "reboot": false,
+      "extra_labels": [
+        "Next >",
+        "I Agree",
+        "Install",
+        "Finish"
+      ],
+      "browse_urls": [],
+      "start_delay_seconds": 0,
+      "interval_min_ms": 600,
+      "interval_max_ms": 1500,
+      "reboot_after_seconds": 60
+    },
+    "ids": {
+      "status": "ok"
+    },
+    "evidence_cut": [
+      "capture: byte limit"
+    ]
+  },
+  "ghosts-result": {
+    "version": 1,
+    "job": "windows-ghosts-20270102T071054Z-98fc5211ecf5",
+    "sha256": "98fc5211ecf54bc9bd57f0045e0d0ee488c5472c94ee22cc1580b081d04cc4ac",
+    "capture_name": "sample.exe",
+    "source": "workbench",
+    "requested_at": "2027-01-02T07:10:54.542983+00:00",
+    "route": "windows-ghosts",
+    "platform": "Windows",
+    "network": "wan-permitted",
+    "guest_started": true,
+    "run_status": "completed",
+    "exit_status": "completed",
+    "started_at": "2027-01-02T07:10:54.543074+00:00",
+    "ghosts_activity": {
+      "machine": "example"
+    },
+    "completed_at": "2027-01-02T07:10:54.543180+00:00",
+    "duration_seconds": 0.000201
+  },
+  "cape-result": {
+    "version": 1,
+    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "requested_at": "2027-01-01T10:00:00+00:00",
+    "started_at": "2027-01-02T07:10:54+00:00",
+    "completed_at": "2027-01-02T07:10:54+00:00",
+    "exit_status": "ok",
+    "task_id": 1,
+    "cape_status": "reported",
+    "route": "none",
+    "score": 1.5,
+    "category": "file",
+    "signatures": [
+      {
+        "name": "example",
+        "description": "made up",
+        "severity": 1
+      }
+    ],
+    "report": {
+      "malscore": 1.5,
+      "target": {
+        "category": "file"
+      },
+      "signatures": [
+        {
+          "name": "example",
+          "description": "made up",
+          "severity": 1
+        }
+      ]
+    },
+    "ids": {
+      "status": "ok"
+    },
+    "control_mode": "hybrid",
+    "automation_profile": "builtin-console",
+    "actions": [
+      {
+        "seq": 1,
+        "action": "start"
+      }
+    ],
+    "run_options": {
+      "version": 1,
+      "requested": {
+        "duration_seconds": 120,
+        "start_location": "default",
+        "change_extension": false,
+        "hide_source": false,
+        "command_line": "",
+        "browser": "none",
+        "auto_confirm_uac": false,
+        "elevate": false,
+        "software_set": "default",
+        "locale": "default",
+        "interactivity": "live",
+        "network_mode": "mitm",
+        "tls_intercept": false,
+        "tor_exit_country": "any",
+        "guest_image": "default",
+        "live_video": true,
+        "control_mode": "hybrid",
+        "extend_max_seconds": 0,
+        "idle_fallback_seconds": 0,
+        "automation_profile": "builtin-console"
+      },
+      "applied": {
+        "task_timeout_seconds": 120,
+        "submitted_filename": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "cape_options": "apiary_control=hybrid",
+        "pe_kind": "exe",
+        "arguments_applied": false,
+        "appdata_applied": false,
+        "human_module": true,
+        "live_video": true,
+        "analyst_control": true,
+        "control_mode": "hybrid",
+        "who_drives": "CAPE's human module; the analyst can take control and hand it back",
+        "idle_fallback_seconds": 0,
+        "automation_profile": "not applied: CAPE's own human module drives a CAPE run; APIARY's automation profiles drive the Windows and Linux sandboxes",
+        "network_mode": "mitm",
+        "tls_intercept": false,
+        "tor_exit_country": "any"
+      }
+    },
+    "netgw": {
+      "mode": "mitm",
+      "tls_intercept": false,
+      "tor_exit_country": "any",
+      "egress": {
+        "verdict": "",
+        "summary": {}
+      },
+      "guard": {},
+      "mitm": {
+        "flow_count": 1,
+        "flows": [
+          {
+            "url": "https://example.com/page"
+          }
+        ],
+        "ssl_keys": null
+      }
+    },
+    "recording": {
+      "bytes": 7,
+      "frames": 1,
+      "fps": null,
+      "seconds": null,
+      "max_bytes": null,
+      "truncated": null,
+      "stopped_by": null,
+      "content_type": null,
+      "expires_at": null,
+      "started_at": null,
+      "run_id": "run_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "file": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.screen.webm"
+    },
+    "replay": {
+      "recorded": true,
+      "file": "cape-aaaaaaaaaaaa-20270102T071054Z.feed.jsonl",
+      "events": 1
+    }
+  },
+  "cape-failure": {
+    "version": 1,
+    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "requested_at": "2027-01-01T10:00:00+00:00",
+    "started_at": "2027-01-02T07:10:54+00:00",
+    "completed_at": "2027-01-02T07:10:54+00:00",
+    "exit_status": "error",
+    "error": "the analysis could not start",
+    "task_id": null,
+    "cape_status": null,
+    "route": "none",
+    "score": null,
+    "category": null,
+    "signatures": [],
+    "report": {}
+  },
+  "queue-status": {
+    "version": 1,
+    "updated_at": "2027-01-02T07:10:54.548615+00:00",
+    "worker_state": "idle",
+    "counts": {
+      "queued": 1,
+      "running": 0,
+      "completed": 0,
+      "failed": 1
+    },
+    "jobs": [
+      {
+        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "source": "workbench",
+        "capture_name": "",
+        "requested_at": "2027-01-01T10:00:00+00:00",
+        "run_id": "run_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "state": "queued"
+      },
+      {
+        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "source": "workbench",
+        "capture_name": "harmless.sh",
+        "requested_at": "2027-01-01T10:00:00+00:00",
+        "run_id": "",
+        "state": "failed"
+      }
+    ]
+  },
+  "cape-status": {
+    "done": 0,
+    "failed": 0,
+    "queued": 1,
+    "running": 0,
+    "updated_at": "2027-01-02T07:10:54+00:00",
+    "version": 1
+  },
+  "cleanup-receipt": {
+    "version": 1,
+    "job": "linux-20270101T100000Z-aaaaaaaaaaaa",
+    "run_id": "run_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "attempt": 1,
+    "checked_at": "2027-01-02T07:10:54.550276+00:00",
+    "checks": {
+      "guest_off": true,
+      "disk_reset": true
+    }
+  },
+  "rejection": {
+    "run_id": "run_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "route": "windows-sandbox",
+    "code": "missing-sample"
+  },
+  "purge": {
+    "version": 2,
+    "kind": "purge-run-artifacts",
+    "run_id": "run_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "dry_run": false,
+    "artifacts": [
+      {
+        "type": "linux-job",
+        "job": "linux-20270101T100000Z-aaaaaaaaaaaa"
+      },
+      {
+        "type": "windows-job",
+        "job": "windows-20270101T100000-aaaaaaaaaaaa"
+      },
+      {
+        "type": "ghosts-job",
+        "job": "windows-ghosts-20270101T100000Z-aaaaaaaaaaaa"
+      },
+      {
+        "type": "cape-result",
+        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    ]
+  },
+  "purge-receipt": {
+    "downloads_removed": [],
+    "dry_run": false,
+    "errors": [],
+    "job": "",
+    "kept": [],
+    "purged_at": "2027-01-02T07:10:54Z",
+    "reason": "",
+    "remaining": [],
+    "removed": [
+      "/example/linux-export/linux-20270101T100000Z-aaaaaaaaaaaa.json"
+    ],
+    "run_id": "run_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "verified": true,
+    "version": 2,
+    "would_remove": []
+  },
+  "golden-image-status": {
+    "path": "/example/golden.qcow2",
+    "built_at": "2027-01-02T07:10:54Z",
+    "age_days": 0,
+    "checksum_written": false,
+    "checksum_verified": false,
+    "stale_monthly": false,
+    "stale_iso_eval": false,
+    "checked_at": "2027-01-02T07:10:54Z"
+  }
+}

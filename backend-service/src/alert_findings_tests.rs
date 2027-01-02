@@ -325,3 +325,10 @@ fn a_file_only_zeek_saw_says_why_nothing_names_it() {
     assert!(why(true).starts_with("Zeek took this file from the network traffic."), "{}", why(true));
     assert!(why(false).starts_with("No stored event names this file."), "{}", why(false));
 }
+
+#[test]
+fn a_failed_job_without_an_origin_names_the_time_only() {
+    let at = "2026-12-24T10:00:00Z";
+    let finding = sandbox_failed(1, &[json!({"sha256": SHA, "source": "", "requested_at": at, "state": "failed"})]);
+    assert_eq!(finding.refs.facts.iter().find(|fact| fact.label == "Requested").map(|fact| fact.value.as_str()), Some(at));
+}

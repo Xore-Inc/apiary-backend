@@ -283,7 +283,7 @@ fn evidence(runs: &[&WorkbenchRun], records: &Records) -> Evidence {
     out
 }
 
-async fn fetch(es: &Es, index: &str, key: &str, ids: Vec<String>, fields: &[&str]) -> anyhow::Result<Vec<Value>> {
+pub(crate) async fn fetch(es: &Es, index: &str, key: &str, ids: Vec<String>, fields: &[&str]) -> anyhow::Result<Vec<Value>> {
     let mut hits = Vec::new();
     for ids in ids.chunks(BATCH) {
         let query = if key == "_id" { json!({"ids": {"values": ids}}) } else { json!({"terms": {key: ids}}) };

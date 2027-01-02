@@ -110,6 +110,10 @@ def from_misp(document: dict, native: bool = True) -> Document:
             attributes += item["Attribute"]
     facts = {}
     for row in attributes:
+        # The sentence about what was left out is no fact about the run. One
+        # that asks a consumer to look for it would be.
+        if row["type"] == "comment" and not row.get("to_ids"):
+            continue
         value = str(row["value"])
         is_address = row["type"] in ("ip-dst", "ip-src")
         kind = address(value) if is_address else MISP_TYPES.get(row["type"], row["type"])

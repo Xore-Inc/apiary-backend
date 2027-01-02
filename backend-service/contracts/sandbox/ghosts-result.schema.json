@@ -1,0 +1,86 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Result of a GHOSTS run ({job}.json)",
+  "description": "Names no run and no attempt.",
+  "type": "object",
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "job": {
+      "type": "string",
+      "pattern": "^windows-ghosts-"
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "capture_name": {
+      "type": "string"
+    },
+    "source": {
+      "type": "string"
+    },
+    "requested_at": {
+      "type": "string",
+      "description": "ISO 8601 with zone"
+    },
+    "route": {
+      "const": "windows-ghosts"
+    },
+    "platform": {
+      "type": "string"
+    },
+    "network": {
+      "type": "string"
+    },
+    "guest_started": {
+      "type": "boolean"
+    },
+    "run_status": {
+      "enum": [
+        "completed",
+        "failed"
+      ]
+    },
+    "exit_status": {
+      "enum": [
+        "completed",
+        "unknown"
+      ]
+    },
+    "started_at": {
+      "type": "string",
+      "description": "ISO 8601 with zone"
+    },
+    "ghosts_activity": {
+      "type": "object"
+    },
+    "failure_reason": {
+      "type": "string"
+    },
+    "completed_at": {
+      "type": "string",
+      "description": "ISO 8601 with zone"
+    },
+    "duration_seconds": {
+      "type": "number"
+    }
+  },
+  "required": [
+    "version",
+    "job",
+    "sha256",
+    "capture_name",
+    "source",
+    "requested_at",
+    "route",
+    "platform",
+    "network",
+    "guest_started",
+    "run_status",
+    "exit_status",
+    "completed_at",
+    "duration_seconds"
+  ]
+}

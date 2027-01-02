@@ -1,0 +1,83 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "What the host removed (purge-{run_id}.receipt)",
+  "type": "object",
+  "properties": {
+    "run_id": {
+      "type": "string"
+    },
+    "job": {
+      "type": "string"
+    },
+    "version": {
+      "enum": [
+        1,
+        2
+      ]
+    },
+    "dry_run": {
+      "type": "boolean"
+    },
+    "purged_at": {
+      "type": "string",
+      "description": "ISO 8601 with zone"
+    },
+    "removed": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "would_remove": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "downloads_removed": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "kept": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "errors": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "remaining": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "verified": {
+      "type": "boolean"
+    },
+    "reason": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "run_id",
+    "job",
+    "version",
+    "dry_run",
+    "purged_at",
+    "removed",
+    "would_remove",
+    "downloads_removed",
+    "kept",
+    "errors",
+    "remaining",
+    "verified",
+    "reason"
+  ]
+}

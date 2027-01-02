@@ -152,7 +152,11 @@ pub(crate) fn main_body() -> Value {
         // their `internal_probe` mark, and the fleet's own addresses,
         // tunnel endpoint included, by self_addresses().
         "top_ips": {"terms": {"field": "source.ip", "size": 15}},
-        "paths": {"terms": {"field": "url.path", "size": 15}},
+        "paths": {
+            // Without what the network sensor read of a message: the list has no port beside it.
+            "filter": {"bool": {"must_not": crate::viewer_rule::captures().into_iter().collect::<Vec<_>>()}},
+            "aggs": {"shown": {"terms": {"field": "url.path", "size": 15}}}
+        },
         "logins": {"filter": logins_filter()},
         "heatmap": {
             "filter": {"range": {"@timestamp": {"gte": "now-24h"}}},
@@ -489,7 +493,7 @@ pub(crate) fn listed(entries: &[String], ip: &str) -> bool {
     })
 }
 
-fn parse_entry(entry: &str) -> Option<(IpAddr, u8)> {
+pub(crate) fn parse_entry(entry: &str) -> Option<(IpAddr, u8)> {
     if entry.contains('/') {
         return parse_cidr(entry);
     }
@@ -759,7 +763,10 @@ fn top_creds_rows(behavior: &Value) -> Vec<Kv> {
 }
 
 fn kv_rows(result: &Value, agg: &str, link: impl Fn(&str) -> String) -> Vec<Kv> {
-    result["aggregations"][agg]["buckets"]
+    let rows = &result["aggregations"][agg];
+    // `paths` has its rows below a filter.
+    let rows = if rows["shown"].is_object() { &rows["shown"] } else { rows };
+    rows["buckets"]
         .as_array()
         .into_iter()
         .flatten()

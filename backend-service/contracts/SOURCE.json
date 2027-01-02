@@ -39,8 +39,8 @@
     "repo": "Xore-Inc/APIARY",
     "path": "modules/sensor-catalog.json",
     "why": "what each sensor is and which fields its events have; compiled into the backend",
-    "commit": "f4571477a38e3f5b04cb02b600423aab1dedb343",
-    "sha256": "076bc3ac5af3e1acd635f6a9458d9a9457e407a6bdabed4cd4ffd64a4e2e1a04"
+    "commit": "c32c1056bedcdf9a65d241580af0616d12703c41",
+    "sha256": "f4b399754f86817f210aba159d9119068569357c04cfeaf0b1e6ea1a3fc15e34"
   },
   "elasticsearch/security.json": {
     "repo": "Xore-Inc/APIARY",
@@ -90,5 +90,103 @@
     "why": "the run and sample pages read these fields of a static tools result",
     "commit": "28a5885ad58fb2d24174f052cf87e680b566d381",
     "sha256": "cc51a0cd389a3b91a262a796815665a1985fac0dfa36ba119f8ac7b9837c6b3c"
+  },
+  "sandbox/cape-result.schema.json": {
+    "repo": "Xore-Inc/apiary-sandbox",
+    "path": "contract/cape-result.schema.json",
+    "why": "the run and sample pages read these fields of a CAPE result",
+    "commit": "0393216e43d1f538eff3a681849506a1faf19aaf",
+    "sha256": "23afb463d39f360d332a3cb714c1638041f3f0263469276a8601c858ad4a91a0"
+  },
+  "sandbox/cape-status.schema.json": {
+    "repo": "Xore-Inc/apiary-sandbox",
+    "path": "contract/cape-status.schema.json",
+    "why": "the queue numbers of the CAPE worker",
+    "commit": "0393216e43d1f538eff3a681849506a1faf19aaf",
+    "sha256": "4d0ff760ff284bdd014c0cc63066b20b8f50d54ba513c73ad84e41deb8a753bc"
+  },
+  "sandbox/cleanup-receipt.schema.json": {
+    "repo": "Xore-Inc/apiary-sandbox",
+    "path": "contract/cleanup-receipt.schema.json",
+    "why": "the attempt record is closed by this receipt",
+    "commit": "0393216e43d1f538eff3a681849506a1faf19aaf",
+    "sha256": "45ac3f123b101d5a9fee25caf141a19d6c29ba67c9ec034714dbdaccef50671b"
+  },
+  "sandbox/examples.json": {
+    "repo": "Xore-Inc/apiary-sandbox",
+    "path": "contract/examples.json",
+    "why": "the requests this backend writes and the results its readers are tested with",
+    "commit": "0393216e43d1f538eff3a681849506a1faf19aaf",
+    "sha256": "f2a1ca767d29f38d78045773735b72aa5daff9e8d4ad8745611ec6ca4c5a9506"
+  },
+  "sandbox/ghosts-result.schema.json": {
+    "repo": "Xore-Inc/apiary-sandbox",
+    "path": "contract/ghosts-result.schema.json",
+    "why": "the reconcile reads these fields of a GHOSTS result",
+    "commit": "0393216e43d1f538eff3a681849506a1faf19aaf",
+    "sha256": "14057882708298b920b54e3289cc45c70e8a3c701939ad52f4f3ad9b5ba13311"
+  },
+  "sandbox/golden-image-status.schema.json": {
+    "repo": "Xore-Inc/apiary-sandbox",
+    "path": "contract/golden-image-status.schema.json",
+    "why": "the golden image state the backend passes on",
+    "commit": "0393216e43d1f538eff3a681849506a1faf19aaf",
+    "sha256": "4a39998248eba27baad51fa4108b195563a8df4efc37d43643f11ed87dbf4d18"
+  },
+  "sandbox/linux-result.schema.json": {
+    "repo": "Xore-Inc/apiary-sandbox",
+    "path": "contract/linux-result.schema.json",
+    "why": "the run pages read these fields of a Linux sandbox result",
+    "commit": "0393216e43d1f538eff3a681849506a1faf19aaf",
+    "sha256": "6a293b32c40900a2cf66f9fb36f7de90d37bc079e01786af9f5b38dc96f3b4ec"
+  },
+  "sandbox/purge-receipt.schema.json": {
+    "repo": "Xore-Inc/apiary-sandbox",
+    "path": "contract/purge-receipt.schema.json",
+    "why": "a run is deleted only after this receipt",
+    "commit": "0393216e43d1f538eff3a681849506a1faf19aaf",
+    "sha256": "2e38a708bffdd14f4c99d635377b1b55b1faf28b005054fe0e4ec3261058adb3"
+  },
+  "sandbox/purge.schema.json": {
+    "repo": "Xore-Inc/apiary-sandbox",
+    "path": "contract/purge.schema.json",
+    "why": "the purge request this backend writes",
+    "commit": "0393216e43d1f538eff3a681849506a1faf19aaf",
+    "sha256": "1d068de0dc48cf7567171053ee475416a4fe17016b47022ff2d989214b508654"
+  },
+  "sandbox/queue-status.schema.json": {
+    "repo": "Xore-Inc/apiary-sandbox",
+    "path": "contract/queue-status.schema.json",
+    "why": "the queue numbers and job states of the Linux sandbox",
+    "commit": "0393216e43d1f538eff3a681849506a1faf19aaf",
+    "sha256": "bbbfd8fc59c0fb3d30cc080cc21de345e65728a43c9318ea5f085da723c9a8df"
+  },
+  "sandbox/rejection.schema.json": {
+    "repo": "Xore-Inc/apiary-sandbox",
+    "path": "contract/rejection.schema.json",
+    "why": "the reason shown when the Windows host refuses a request",
+    "commit": "0393216e43d1f538eff3a681849506a1faf19aaf",
+    "sha256": "5207c31f5ddb47d605a00ca85746fc21983bb25392ca8a3a8206da1741c32056"
+  },
+  "sandbox/request.schema.json": {
+    "repo": "Xore-Inc/apiary-sandbox",
+    "path": "contract/request.schema.json",
+    "why": "the run options the runners accept",
+    "commit": "0393216e43d1f538eff3a681849506a1faf19aaf",
+    "sha256": "c931b8794fd5675fbeeb2fc22eae344a4023e67b5da6ac3af1002dbc375945c2"
+  },
+  "sandbox/runs.json": {
+    "repo": "Xore-Inc/apiary-sandbox",
+    "path": "contract/runs.json",
+    "why": "where sandbox runs are asked for and where their files are",
+    "commit": "0393216e43d1f538eff3a681849506a1faf19aaf",
+    "sha256": "9d4f7826a358b3965fa9a26cd4da8bc13f1d94ab8772e4278a06514d2b688109"
+  },
+  "sandbox/windows-result.schema.json": {
+    "repo": "Xore-Inc/apiary-sandbox",
+    "path": "contract/windows-result.schema.json",
+    "why": "the run pages read these fields of a Windows sandbox result",
+    "commit": "0393216e43d1f538eff3a681849506a1faf19aaf",
+    "sha256": "d7ead402520dcf4f34fb2455aaf211020bd65c5b103992a3b889107a3f094040"
   }
 }

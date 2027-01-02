@@ -116,6 +116,11 @@ fn page_of(drawn: &Drawn, total: u32) -> DocumentPage {
     DocumentPage { page: drawn.page, state, label, text, has_picture, width: drawn.width, height: drawn.height }
 }
 
+/// Free text of the manifest, as far as it is shown.
+fn short(text: &str) -> String {
+    text.chars().take(64).collect()
+}
+
 fn pages_of(found: Manifest) -> DocumentPages {
     let pages: Vec<DocumentPage> = found.pages.iter().map(|drawn| page_of(drawn, found.pages_total)).collect();
     let shown = pages.iter().filter(|page| page.has_picture).count();
@@ -135,7 +140,7 @@ fn pages_of(found: Manifest) -> DocumentPages {
     if !found.order_certain {
         note += " Its list of pages is damaged, so the numbers may differ from the document's own.";
     }
-    DocumentPages { state, label, note, pages_total: total, pages, renderer: Some(found.renderer), rendered_at: Some(found.rendered_at) }
+    DocumentPages { state, label, note, pages_total: total, pages, renderer: Some(short(&found.renderer)), rendered_at: Some(short(&found.rendered_at)) }
 }
 
 /// What there is to show for a stored file.

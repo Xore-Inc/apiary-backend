@@ -1,0 +1,350 @@
+{
+  "format": 1,
+  "version": "1.1",
+  "runs": [
+    {
+      "route": "linux-sandbox",
+      "request": {
+        "dir": "SANDBOX_REQUEST_DIR",
+        "name": "{sha256}.request",
+        "schema": "request.schema.json"
+      },
+      "states": {
+        ".request": "queued"
+      },
+      "result": {
+        "dir": "SANDBOX_RESULTS_DIR",
+        "name": "{job}.json",
+        "schema": "linux-result.schema.json"
+      },
+      "job": "linux-{YYYYMMDDTHHMMSSZ}-{sha256:12}",
+      "receipt": {
+        "dir": "SANDBOX_RESULTS_DIR",
+        "name": "{job}.cleanup",
+        "schema": "cleanup-receipt.schema.json"
+      },
+      "artifacts": [
+        {
+          "name": "{job}.diagnostics.zip",
+          "content_type": "application/zip",
+          "what": "logs of the run"
+        },
+        {
+          "name": "{job}.host.pcap",
+          "content_type": "application/vnd.tcpdump.pcap",
+          "what": "capture on the host side"
+        },
+        {
+          "name": "{job}.sslkeys.log",
+          "content_type": "text/plain",
+          "what": "TLS key log"
+        },
+        {
+          "name": "{job}.guest.pcap",
+          "content_type": "application/vnd.tcpdump.pcap",
+          "what": "capture on the guest side"
+        },
+        {
+          "name": "{job}.screen.webm",
+          "content_type": "video/webm",
+          "what": "screen recording"
+        },
+        {
+          "name": "{job}.screen.meta",
+          "content_type": "application/json",
+          "what": "its facts"
+        },
+        {
+          "name": "{job}.feed.jsonl",
+          "content_type": "application/x-ndjson",
+          "what": "recorded live feed"
+        },
+        {
+          "name": "{job}.stream-*.jsonl",
+          "content_type": "application/x-ndjson",
+          "what": "recorded connection streams"
+        }
+      ]
+    },
+    {
+      "route": "windows-sandbox",
+      "request": {
+        "dir": "WINDOWS_SANDBOX_REQUEST_DIR",
+        "name": "{sha256}.request",
+        "schema": "request.schema.json"
+      },
+      "states": {
+        ".request": "queued",
+        ".request.running": "running",
+        ".request.failed": "failed",
+        ".request.invalid": "failed",
+        ".request.rejected": "failed"
+      },
+      "rejection": {
+        "dir": "WINDOWS_SANDBOX_REQUEST_DIR",
+        "name": "{sha256}.request.rejected",
+        "schema": "rejection.schema.json"
+      },
+      "result": {
+        "dir": "WINDOWS_SANDBOX_RESULTS_DIR",
+        "name": "{job}.json",
+        "schema": "windows-result.schema.json"
+      },
+      "job": "windows-{YYYYMMDDTHHMMSS}-{sha256:12}",
+      "receipt": {
+        "dir": "WINDOWS_SANDBOX_RESULTS_DIR",
+        "name": "{job}.cleanup",
+        "schema": "cleanup-receipt.schema.json"
+      },
+      "artifacts": [
+        {
+          "name": "{job}.diagnostics.zip",
+          "content_type": "application/zip",
+          "what": "logs of the run"
+        },
+        {
+          "name": "{job}.host.pcap",
+          "content_type": "application/vnd.tcpdump.pcap",
+          "what": "capture on the host side"
+        },
+        {
+          "name": "{job}.sslkeys.log",
+          "content_type": "text/plain",
+          "what": "TLS key log"
+        },
+        {
+          "name": "{job}.guest.pcap",
+          "content_type": "application/vnd.tcpdump.pcap",
+          "what": "capture on the guest side"
+        },
+        {
+          "name": "{job}.screenshots.zip",
+          "content_type": "application/zip",
+          "what": "screenshots"
+        },
+        {
+          "name": "{job}.screenshots.png",
+          "content_type": "image/png",
+          "what": "contact sheet"
+        },
+        {
+          "name": "{job}.screen.webm",
+          "content_type": "video/webm",
+          "what": "screen recording"
+        },
+        {
+          "name": "{job}.screen.meta",
+          "content_type": "application/json",
+          "what": "its facts"
+        },
+        {
+          "name": "{job}.feed.jsonl",
+          "content_type": "application/x-ndjson",
+          "what": "recorded live feed"
+        },
+        {
+          "name": "{job}.stream-*.jsonl",
+          "content_type": "application/x-ndjson",
+          "what": "recorded connection streams"
+        }
+      ]
+    },
+    {
+      "route": "browser-check",
+      "request": {
+        "dir": "WINDOWS_SANDBOX_REQUEST_DIR",
+        "name": "{sha256}.request",
+        "schema": "request.schema.json"
+      },
+      "states": {
+        ".request": "queued",
+        ".request.running": "running",
+        ".request.failed": "failed",
+        ".request.invalid": "failed",
+        ".request.rejected": "failed"
+      },
+      "rejection": {
+        "dir": "WINDOWS_SANDBOX_REQUEST_DIR",
+        "name": "{sha256}.request.rejected",
+        "schema": "rejection.schema.json"
+      },
+      "result": {
+        "dir": "WINDOWS_SANDBOX_RESULTS_DIR",
+        "name": "{job}.json",
+        "schema": "windows-result.schema.json"
+      },
+      "job": "windows-{YYYYMMDDTHHMMSS}-{sha256:12}",
+      "receipt": {
+        "dir": "WINDOWS_SANDBOX_RESULTS_DIR",
+        "name": "{job}.cleanup",
+        "schema": "cleanup-receipt.schema.json"
+      },
+      "artifacts": [
+        {
+          "name": "{job}.diagnostics.zip",
+          "content_type": "application/zip",
+          "what": "logs of the run"
+        },
+        {
+          "name": "{job}.host.pcap",
+          "content_type": "application/vnd.tcpdump.pcap",
+          "what": "capture on the host side"
+        },
+        {
+          "name": "{job}.sslkeys.log",
+          "content_type": "text/plain",
+          "what": "TLS key log"
+        },
+        {
+          "name": "{job}.guest.pcap",
+          "content_type": "application/vnd.tcpdump.pcap",
+          "what": "capture on the guest side"
+        },
+        {
+          "name": "{job}.screenshots.zip",
+          "content_type": "application/zip",
+          "what": "screenshots"
+        },
+        {
+          "name": "{job}.screenshots.png",
+          "content_type": "image/png",
+          "what": "contact sheet"
+        },
+        {
+          "name": "{job}.screen.webm",
+          "content_type": "video/webm",
+          "what": "screen recording"
+        },
+        {
+          "name": "{job}.screen.meta",
+          "content_type": "application/json",
+          "what": "its facts"
+        },
+        {
+          "name": "{job}.feed.jsonl",
+          "content_type": "application/x-ndjson",
+          "what": "recorded live feed"
+        },
+        {
+          "name": "{job}.stream-*.jsonl",
+          "content_type": "application/x-ndjson",
+          "what": "recorded connection streams"
+        }
+      ]
+    },
+    {
+      "route": "windows-ghosts",
+      "request": {
+        "dir": "GHOSTS_SANDBOX_REQUEST_DIR",
+        "name": "{sha256}.request",
+        "schema": "request.schema.json"
+      },
+      "states": {
+        ".request": "queued",
+        ".request.running": "running",
+        ".request.failed": "failed",
+        ".request.invalid": "failed",
+        ".request.missing-sample": "failed"
+      },
+      "result": {
+        "dir": "GHOSTS_SANDBOX_RESULTS_DIR",
+        "name": "{job}.json",
+        "schema": "ghosts-result.schema.json"
+      },
+      "job": "windows-ghosts-{YYYYMMDDTHHMMSSZ}-{sha256:12}",
+      "receipt": {
+        "dir": "GHOSTS_SANDBOX_RESULTS_DIR",
+        "name": "{job}.cleanup",
+        "schema": "cleanup-receipt.schema.json"
+      },
+      "artifacts": []
+    },
+    {
+      "route": "cape",
+      "request": {
+        "dir": "CAPE_REQUEST_DIR",
+        "name": "{sha256}.request",
+        "schema": "request.schema.json"
+      },
+      "states": {
+        ".request": "queued",
+        ".request.running": "running",
+        ".request.failed": "failed",
+        ".request.invalid": "failed",
+        ".request.missing-sample": "failed"
+      },
+      "result": {
+        "dir": "CAPE_RESULTS_DIR",
+        "name": "{sha256}_cape.json",
+        "schema": "cape-result.schema.json"
+      },
+      "job": "cape-{sha256:12}-{YYYYMMDDTHHMMSSZ}",
+      "receipt": {
+        "dir": "CAPE_RESULTS_DIR",
+        "name": "cape-{sha256}.cleanup",
+        "schema": "cleanup-receipt.schema.json"
+      },
+      "artifacts": [
+        {
+          "name": "{sha256}.host.pcap",
+          "content_type": "application/vnd.tcpdump.pcap",
+          "what": "capture"
+        },
+        {
+          "name": "{sha256}.sslkeys.log",
+          "content_type": "text/plain",
+          "what": "TLS key log"
+        },
+        {
+          "name": "{sha256}.screen.webm",
+          "content_type": "video/webm",
+          "what": "screen recording"
+        },
+        {
+          "name": "{sha256}.screen.meta",
+          "content_type": "application/json",
+          "what": "its facts"
+        },
+        {
+          "name": "{job}.feed.jsonl",
+          "content_type": "application/x-ndjson",
+          "what": "recorded live feed"
+        },
+        {
+          "name": "{job}.stream-*.jsonl",
+          "content_type": "application/x-ndjson",
+          "what": "recorded connection streams"
+        }
+      ]
+    }
+  ],
+  "status": [
+    {
+      "dir": "SANDBOX_RESULTS_DIR",
+      "name": "status.json",
+      "schema": "queue-status.schema.json"
+    },
+    {
+      "dir": "CAPE_RESULTS_DIR",
+      "name": "status.json",
+      "schema": "cape-status.schema.json"
+    },
+    {
+      "dir": "WINDOWS_SANDBOX_RESULTS_DIR",
+      "name": "golden-image-status.json",
+      "schema": "golden-image-status.schema.json"
+    }
+  ],
+  "purge": {
+    "request": {
+      "dir": "SANDBOX_REQUEST_DIR",
+      "name": "{run_id}.purge",
+      "schema": "purge.schema.json"
+    },
+    "receipt": {
+      "dir": "SANDBOX_RESULTS_DIR",
+      "name": "purge-{run_id}.receipt",
+      "schema": "purge-receipt.schema.json"
+    }
+  }
+}

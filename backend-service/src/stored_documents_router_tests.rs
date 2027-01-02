@@ -59,6 +59,59 @@ fn elsewhere() -> Vec<Value> {
 }
 
 /// What a viewer's answer names a token with, if it does.
+/// Our address and name, and the hash of the connection to it.
+const OURS: &str = "203.0.113.7";
+const OUR_NAME: &str = "decoy.example";
+
+const NETWORK_INDEX: &str = "suricata-v2-2026.12.01";
+
+fn flow() -> String {
+    crate::flow_ids::hash(b"hash of both of them")
+}
+
+/// An alert of the network sensor on a port that messages arrive on, and a
+/// session that names us in every way.
+fn of_ours() -> Vec<Value> {
+    let document = |id: &str, sensor: &str, fields: Value| {
+        let mut source = json!({"@timestamp": "2026-12-01T10:00:00.000Z", "event": {"sensor": sensor, "kind": "event", "id": id}, "source": {"ip": "192.0.2.7", "port": 40012},
+            "network": {"community_id": flow()}, "note": "marigold"});
+        source.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+        let index = if sensor == "suricata" { NETWORK_INDEX } else { "honeypot-v2-2026.12.01" };
+        json!({"_index": index, "_id": id, "_source": source, "sort": [1, id]})
+    };
+    vec![
+        document("message-alert", "suricata", json!({
+            "destination": {"ip": OURS, "port": 5070, "domain": "hush-r"}, "url": {"path": "/hush-s", "original": "/hush-s"}, "user_agent": {"original": "hush-t"}, "message": "hush-u",
+            "suricata": {"eve": {"event_type": "alert", "proto": "TCP", "src_ip": "192.0.2.7", "src_port": 40012, "dest_ip": OURS, "dest_port": 5070, "community_id": flow(),
+                "alert": {"signature": "marigold rule", "severity": 2, "category": "marigold"}, "payload": coded(b"hush-v of a visitor"), "payload_printable": "hush-w",
+                "packet": coded(&[&[0x45, 0][..], &[203, 0, 113, 7], b"hush-x"].concat()),
+                "http": {"url": "/hush-y", "http_method": "POST", "http_request_body_printable": "hush-z", "http_response_body_printable": "hush-0"}}},
+        })),
+        document("answer-alert", "suricata", json!({
+            "source": {"ip": OURS, "port": 5070}, "destination": {"ip": "192.0.2.7", "port": 40012},
+            "suricata": {"eve": {"event_type": "alert", "proto": "TCP", "alert": {"signature": "marigold answer"}, "http": {"http_response_body_printable": "hush-1"}}},
+        })),
+        document("to-us", "cowrie", json!({
+            "destination": {"ip": OURS, "port": 22},
+            "honeypot": {"sensor": "cowrie", "src_ip": "192.0.2.7", "dst_ip": OURS, "session": "s-to-us", "eventid": "cowrie.command.input", "wire_community_id": flow(),
+                "input": format!("wget http://{OURS}/marigold; ping 203-0-113-7.dyn.example.net; ping www.{OUR_NAME}; curl http://3405803783/a"), "message": format!("CMD: marigold ::ffff:{OURS}"),
+                "canonical_command": format!("wget http://{OURS}/marigold"), "headers": {"Host": format!("{OUR_NAME}:443")}, "payload_printable": format!("Host: {OURS}")},
+        })),
+    ]
+}
+
+/// Where a text says who we are.
+fn names_us(text: &str) -> Option<usize> {
+    let lower = text.to_ascii_lowercase();
+    let flow = flow().to_ascii_lowercase();
+    [OURS, OUR_NAME, "203-0-113-7", "3405803783", flow.as_str(), &flow.replace('/', "\\/")].iter().filter_map(|ours| lower.find(ours)).min()
+}
+
+fn known_as_ours() -> crate::dashboard::SelfIpsOverride {
+    crate::own_addresses::override_domains(&[OUR_NAME]);
+    crate::dashboard::override_self_ips(OURS)
+}
+
 fn names_a_token(text: &str) -> Option<usize> {
     let lower = text.to_ascii_lowercase();
     ["hush", "veiledtoken", "never-minted."].iter().filter_map(|secret| lower.find(secret)).min()
@@ -101,8 +154,10 @@ fn planted() -> Vec<Value> {
         })),
         transport,
         event("sip", "dionaea", json!({"credentials": {"username": "marigold", "password": "hush-i"}, "data": {"from": {"uri": {"user": "marigold", "password": "hush-j"}}}})),
+        event("web-body", "elasticpot", json!({"eventid": "elasticpot.attack", "request": "POST", "url": "/_search", "payload": "{\"script\": \"readable body\", \"password\": \"hush-2\"}"})),
+        event("broker", "some-broker", json!({"proto": "mqtt", "topic": "marigold", "payload": "hush-4 of a message"})),
         event("firing", "canarytokens", json!({
-            "token": TOKEN_ID, "token_type": "web", "memo": "hush-note of the token", "manage_url": format!("https://canary.test/manage?token={TOKEN_ID}&auth=hush-k"),
+            "token": TOKEN_ID, "token_type": "web", "memo": "hush-note of the token", "payload": "hush-3", "manage_url": format!("https://canary.test/manage?token={TOKEN_ID}&auth=hush-k"),
             "additional_data": {"location": format!("https://canary.test/{TOKEN_ID}/x.gif")},
         })),
         json!({"_index": "attackers-v1", "_id": "identity", "sort": [1, "identity"], "_source": {
@@ -112,6 +167,7 @@ fn planted() -> Vec<Value> {
     ]
     .into_iter()
     .chain(elsewhere())
+    .chain(of_ours())
     .collect()
 }
 
@@ -181,8 +237,17 @@ fn kept_sensors(clause: &Value) -> Option<Vec<Value>> {
     })
 }
 
+/// Whether a clause leaves out what the network sensor recorded of a message.
+fn leaves_out_captures(clause: &Value) -> bool {
+    let bool = &clause["bool"];
+    let holds = |part: &Value, what: &dyn Fn(&Value) -> bool| part.as_array().map_or_else(|| what(part), |all| all.iter().any(what));
+    let captures = crate::viewer_rule::captures();
+    holds(&bool["must_not"], &|one| Some(one) == captures.as_ref()) || ["filter", "must"].iter().any(|part| !bool[*part].is_null() && holds(&bool[*part], &leaves_out_captures))
+}
+
 fn narrowed(docs: &[Value], clause: &Value) -> Vec<Value> {
-    let Some(sensors) = kept_sensors(clause) else { return docs.to_vec() };
+    let docs: Vec<Value> = docs.iter().filter(|doc| doc["_index"] != NETWORK_INDEX || !leaves_out_captures(clause)).cloned().collect();
+    let Some(sensors) = kept_sensors(clause) else { return docs };
     docs.iter().filter(|doc| sensors.contains(&doc["_source"]["event"]["sensor"])).cloned().collect()
 }
 
@@ -273,7 +338,12 @@ type Asked = Arc<std::sync::Mutex<Vec<(String, String)>>>;
 async fn stub(asked: Asked) -> String {
     let app = Router::new().fallback(move |uri: axum::http::Uri, body: String| async move {
         asked.lock().unwrap().push((uri.path().to_string(), body.clone()));
-        let planted = planted();
+        let mut planted = planted();
+        // A search that names its indices reads the network sensor's only there.
+        let indices = uri.path().split('/').nth(1).unwrap_or("");
+        if uri.path().ends_with("/_search") && indices.ends_with("-v1-*") && !indices.contains("suricata") {
+            planted.retain(|doc| doc["_index"] != NETWORK_INDEX);
+        }
         let search = |asked: &Value| {
             let docs = narrowed(&asked_for(uri.path(), &asked["query"], &planted), &asked["query"]);
             let hits = json!({"total": {"value": docs.len(), "relation": "eq"}, "max_score": 1, "hits": docs});
@@ -291,7 +361,7 @@ async fn stub(asked: Asked) -> String {
             json!({"hits": {"total": {"value": 1, "relation": "eq"}, "hits": [record]}})
         } else if path.starts_with("/dashboard-canarytokens-v1/") {
             let record = one(json!({"id": VEILED, "hostname": format!("{VEILED}.{ZONE}"), "token_url": format!("https://canary.test/x/{VEILED}/a.gif")}));
-            json!({"hits": {"total": {"value": 1, "relation": "eq"}, "hits": [record]}})
+            json!({"timed_out": false, "_shards": {"total": 1, "successful": 1, "failed": 0}, "hits": {"total": {"value": 1, "relation": "eq"}, "hits": [record]}})
         } else if path.starts_with("/dashboard-payload-bytes-v1/") {
             let bytes = format!("GET /x/{VEILED}/a.gif HTTP/1.1\r\nHost: {VEILED}.{ZONE}\r\n");
             one(json!({"data_base64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes)}))
@@ -545,6 +615,7 @@ async fn the_identity_page_is_one_read_with_its_group_and_shared_signals() {
 
 #[tokio::test]
 async fn no_read_route_hands_a_viewer_what_a_stored_document_withholds() {
+    let _ours = known_as_ours();
     let walk = Walk::new().await;
     let document = crate::openapi::document();
     let (mut leaks, mut carried, mut answered) = (Vec::new(), BTreeSet::new(), BTreeSet::new());
@@ -553,7 +624,7 @@ async fn no_read_route_hands_a_viewer_what_a_stored_document_withholds() {
         for address in addresses(path, operation) {
             let (status, text) = walk.get("viewer", &address).await;
             // Anywhere in the answer, in any case, whatever the field is called.
-            if let Some(at) = names_a_token(&text) {
+            if let Some(at) = names_a_token(&text).into_iter().chain(names_us(&text)).min() {
                 let from = (0..=at.saturating_sub(90)).rev().find(|from| text.is_char_boundary(*from)).unwrap_or(0);
                 leaks.push(format!("{address} ({status}): ...{}", text[from..].chars().take(130).collect::<String>()));
             }
@@ -593,6 +664,100 @@ async fn no_read_route_hands_a_viewer_what_a_stored_document_withholds() {
     // The grouped answers are read too: their rows are what the buckets hold.
     for path in ["/api/v1/sensors/{sensor}/overview", "/api/v1/sensors/{sensor}/page", "/api/v1/overview/dashboard", "/api/v1/entities/{id}/related", "/api/v1/alerts/{key}", "/api/v1/trail/{kind}/{id}"] {
         assert!(carried.contains(path), "{path} carries no document: {carried:?}");
+    }
+}
+
+/// The body of a request to a web decoy is read by everybody, whatever the
+/// sensor calls it; a message of the same name is not.
+#[tokio::test]
+async fn a_request_body_called_payload_is_readable() {
+    let walk = Walk::new().await;
+    let (_, text) = walk.get("viewer", "/api/v1/event/web-body").await;
+    assert!(text.contains("readable body") && !text.contains("hush"), "{text}");
+    let (_, text) = walk.get("admin", "/api/v1/event/web-body").await;
+    assert!(text.contains("hush-2"), "{text}");
+    for (id, told) in [("firing", "hush-3"), ("broker", "hush-4")] {
+        let (_, text) = walk.get("viewer", &format!("/api/v1/event/{id}")).await;
+        assert!(!text.contains("hush"), "{id}: {text}");
+        let (_, text) = walk.get("admin", &format!("/api/v1/event/{id}")).await;
+        assert!(text.contains(told), "{id}: {text}");
+    }
+}
+
+/// What is ours in a question, and the same question about an address nobody
+/// knows: the answers and the searches are the same.
+#[tokio::test]
+async fn a_question_about_our_address_is_answered_like_any_other() {
+    let _ours = known_as_ours();
+    let walk = Walk::new().await;
+    const UNKNOWN: &str = "203.0.113.200";
+    // Times, the number of a request and of a report differ between any two answers.
+    let times = regex::Regex::new(r#"\b[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\b|req-[0-9a-f]+|\d{4}-\d\d-\d\dT[0-9:.]+(Z|\+00:00)|"(as_of|checked|generated_at|now)":\d+|\b1[78]\d{8,11}\b"#).unwrap();
+    let document = crate::openapi::document();
+    let (mut differ, mut asked_about) = (Vec::new(), 0);
+    for (path, item) in document["paths"].as_object().expect("paths") {
+        let Some(operation) = item.get("get") else { continue };
+        let mut asked: Vec<String> = addresses(path, operation).into_iter().filter(|address| address.contains("192.0.2.7")).collect();
+        if path == "/api/v1/events" || path == "/api/v1/search" {
+            for question in ["192.0.2.7", "destination.ip:192.0.2.7", "destination.ip:%22192.0.2.7%22", "NOT%20destination.ip:192.0.2.7", "%22192.0.2.7%2F32%22"] {
+                asked.push(format!("{path}?q={question}"));
+            }
+        }
+        for address in asked {
+            let mut seen = Vec::new();
+            for (who, instead) in [(OURS, "203.0.113.6"), (UNKNOWN, UNKNOWN)] {
+                walk.asked.lock().unwrap().clear();
+                let (status, text) = walk.get("viewer", &address.replace("192.0.2.7", who)).await;
+                // Once a minute the fired tokens and the fields of the indices are read again.
+                let now_and_then = |path: &str| path.contains("canary-selftest-v1") || path.ends_with("/_field_caps");
+                let mut searches: Vec<String> = walk.asked.lock().unwrap().iter().filter(|(path, _)| !now_and_then(path))
+                    // The network's range ends next to our address, whoever is asked about.
+                    .map(|(path, body)| times.replace_all(&format!("{path} {body}").replace(instead, "ASKED").replace("203.0.113.6", "ASKED"), "").into_owned()).collect();
+                searches.sort();
+                seen.push((status, times.replace_all(&text.replace(who, "ASKED"), "").into_owned(), searches));
+            }
+            asked_about += 1;
+            // Some lists come in any order.
+            let in_any_order = |(status, text, searches): &(StatusCode, String, Vec<String>)| {
+                let mut letters: Vec<char> = text.chars().collect();
+                letters.sort_unstable();
+                (*status, letters, searches.clone())
+            };
+            if in_any_order(&seen[0]) != in_any_order(&seen[1]) {
+                let (one, two) = (format!("{:?}", seen[0]), format!("{:?}", seen[1]));
+                let at = one.bytes().zip(two.bytes()).take_while(|(a, b)| a == b).count().saturating_sub(60);
+                let part = |text: &str| String::from_utf8_lossy(text.as_bytes().get(at..).unwrap_or_default()).chars().take(200).collect::<String>();
+                differ.push(format!("{address}\n  ours:    {}\n  another: {}", part(&one), part(&two)));
+            }
+        }
+    }
+    assert!(asked_about > 20, "{asked_about}");
+    assert!(differ.is_empty(), "{} of {asked_about} answers say that the address is ours:\n{}", differ.len(), differ.join("\n"));
+}
+
+/// The hash of a connection says who the two sides were. A viewer reads an
+/// inner id, and the link with it still opens the connection.
+#[tokio::test]
+async fn a_flow_has_an_inner_id_that_still_links() {
+    let _ours = known_as_ours();
+    let walk = Walk::new().await;
+    let (_, whole) = walk.get("admin", "/api/v1/event/to-us").await;
+    let whole: Value = serde_json::from_str(&whole).unwrap();
+    assert_eq!(whole["community_id"], json!(flow()));
+    assert!(whole.to_string().contains(OURS) && whole.to_string().contains(OUR_NAME), "an administrator reads everything");
+    let (_, text) = walk.get("viewer", "/api/v1/event/to-us").await;
+    let page: Value = serde_json::from_str(&text).unwrap();
+    let inner = page["community_id"].as_str().unwrap().to_string();
+    assert!(inner.starts_with("flow-") && names_us(&text).is_none(), "{text}");
+    assert!(text.contains("our sensor"), "{text}");
+    let asked = |walk: &Walk| walk.asked.lock().unwrap().iter().map(|(path, body)| crate::trust::percent_decode(&format!("{path} {body}"))).collect::<Vec<_>>().join("\n");
+    for (question, opens) in [(inner.clone(), true), (flow().replace('/', "%2F").replace('+', "%2B"), false)] {
+        for address in [format!("/api/v1/connections/{question}"), format!("/api/v1/events?community_id={question}")] {
+            walk.asked.lock().unwrap().clear();
+            let (_, text) = walk.get("viewer", &address).await;
+            assert_eq!(asked(&walk).contains(&flow()), opens, "{address}");
+            assert!(!text.contains(&flow()) || !opens, "{text}");
+        }
     }
 }
 
@@ -890,7 +1055,7 @@ async fn an_administrator_still_searches_for_parts() {
     let walk = Walk::new().await;
     for (address, wanted) in [
         ("/api/v1/events?q=url.path:*edtoken01*", "url.path:*edtoken01*"), ("/api/v1/search?q=edtoken01", "\"wildcard\":{\"url.path\""), ("/api/v1/search?q=edtoken01", "\"prefix\":{\"honeypot.session\":\"edtoken01\"}"),
-        ("/api/v1/store/yara?q=*edtoken01*", "*edtoken01*"), ("/api/v1/alerts?text=edtoken01", "\"wildcard\":{\"Key\""), ("/api/v1/payloads?q=edtoken01", "\"wildcard\":{\"Kind\""), ("/api/v1/ioc/catalog?kind=command&q=edtoken01", "\"wildcard\":{\"honeypot.canonical_command\""),
+        ("/api/v1/store/yara?q=*edtoken01*", "*edtoken01*"), ("/api/v1/alerts?text=edtoken01", "\"wildcard\":{\"Key\""), ("/api/v1/payloads?q=edtoken01", "\"wildcard\":{\"Kind\""), ("/api/v1/ioc/catalog?kind=command&q=edtoken01", "\"include\":\".*[eE][dD][tT][oO][kK][eE][nN]01.*\""),
     ] {
         walk.asked.lock().unwrap().clear();
         let (status, text) = walk.get("admin", address).await;
@@ -919,7 +1084,7 @@ async fn a_dump_of_a_sample_names_no_token() {
             } else {
                 sample
             };
-            let hits = json!({"_shards": {"total": 1, "successful": 1, "failed": 0}, "hits": {"total": {"value": 1, "relation": "eq"}, "hits": [{"_index": "stub", "_id": "stored", "_source": document, "sort": [1]}]}, "aggregations": {"tokens": {"buckets": []}}});
+            let hits = json!({"timed_out": false, "_shards": {"total": 1, "successful": 1, "failed": 0}, "hits": {"total": {"value": 1, "relation": "eq"}, "hits": [{"_index": "stub", "_id": "stored", "_source": document, "sort": [1]}]}, "aggregations": {"tokens": {"buckets": []}}});
             let one = json!({"_index": "stub", "_id": "stored", "found": true, "_seq_no": 1, "_primary_term": 1, "_source": document});
             axum::Json(if uri.path().ends_with("/_field_caps") {
                 json!({"fields": {}})
@@ -981,7 +1146,7 @@ async fn viewers_searches_cannot_fill_elasticsearch() {
                 let _runs = Runs(now);
                 std::future::pending::<()>().await;
             }
-            axum::Json(json!({"_shards": {"failed": 0}, "hits": {"total": {"value": 0, "relation": "eq"}, "hits": []}, "aggregations": {"tokens": {"buckets": []}},
+            axum::Json(json!({"timed_out": false, "_shards": {"total": 1, "successful": 1, "failed": 0}, "hits": {"total": {"value": 0, "relation": "eq"}, "hits": []}, "aggregations": {"tokens": {"buckets": []}},
                 "fields": {"honeypot": {"flattened": {"type": "flattened", "searchable": true}}}}))
         }
     });
@@ -1115,7 +1280,7 @@ async fn a_report_is_marked_by_what_it_is_drawn_from() {
         .unwrap()
     };
     let empty = Router::new().fallback(|| async {
-        axum::Json(json!({"_shards": {"total": 1, "successful": 1, "failed": 0}, "hits": {"total": {"value": 0, "relation": "eq"}, "hits": []}, "found": false, "result": "created"}))
+        axum::Json(json!({"timed_out": false, "_shards": {"total": 1, "successful": 1, "failed": 0}, "hits": {"total": {"value": 0, "relation": "eq"}, "hits": []}, "aggregations": {"tokens": {"buckets": []}}, "found": false, "result": "created"}))
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind stub");
     let url = format!("http://{}", listener.local_addr().expect("stub addr"));
@@ -1162,7 +1327,7 @@ async fn report_for_administrators() {
     async fn made(command: &str, elements: &[&str]) -> bool {
         let record = json!({"_id": "e1", "_index": "i", "_source": {"@timestamp": "2026-12-01T00:00:00Z", "event": {"sensor": "cowrie"}, "source": {"ip": "192.0.2.1"},
             "honeypot": {"canonical_command": command, "event": "cowrie.command.input"}}});
-        let answer = json!({"_shards": {"total": 1, "successful": 1, "failed": 0}, "hits": {"total": {"value": 1, "relation": "eq"}, "hits": [record]}, "found": false, "result": "created"});
+        let answer = json!({"timed_out": false, "_shards": {"total": 1, "successful": 1, "failed": 0}, "hits": {"total": {"value": 1, "relation": "eq"}, "hits": [record]}, "aggregations": {"tokens": {"buckets": []}}, "found": false, "result": "created"});
         let store = Router::new().fallback(move || {
             let answer = answer.clone();
             async move { axum::Json(answer) }

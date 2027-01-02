@@ -1,0 +1,116 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Purge request of one run ({run_id}.purge)",
+  "type": "object",
+  "properties": {
+    "version": {
+      "const": 2
+    },
+    "kind": {
+      "const": "purge-run-artifacts"
+    },
+    "run_id": {
+      "type": "string",
+      "pattern": "^run_[0-9a-f]{64}$"
+    },
+    "dry_run": {
+      "type": "boolean"
+    },
+    "artifacts": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "enum": [
+                  "linux-job"
+                ]
+              },
+              "job": {
+                "type": "string",
+                "pattern": "^linux-\\d{8}T\\d{6}Z-[0-9a-f]{12}$"
+              }
+            },
+            "required": [
+              "type",
+              "job"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "enum": [
+                  "windows-job"
+                ]
+              },
+              "job": {
+                "type": "string",
+                "pattern": "^windows-\\d{8}T\\d{6}-[0-9a-f]{12}$"
+              }
+            },
+            "required": [
+              "type",
+              "job"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "enum": [
+                  "ghosts-job"
+                ]
+              },
+              "job": {
+                "type": "string",
+                "pattern": "^windows-ghosts-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}$"
+              }
+            },
+            "required": [
+              "type",
+              "job"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "enum": [
+                  "cape-result",
+                  "ghidra-result",
+                  "revdeck-result",
+                  "statictools-result",
+                  "tool"
+                ]
+              },
+              "sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            },
+            "required": [
+              "type",
+              "sha256"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      }
+    }
+  },
+  "required": [
+    "version",
+    "kind",
+    "run_id",
+    "dry_run",
+    "artifacts"
+  ],
+  "additionalProperties": false
+}
