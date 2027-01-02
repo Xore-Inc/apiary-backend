@@ -5,6 +5,7 @@
 //! caps and 48h window as the Go loaders.
 
 use crate::contract;
+use crate::es::{Answer, Coverage};
 use axum::{extract::State, http::StatusCode, Json};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -392,6 +393,26 @@ pub struct SensorSummary {
 pub struct SensorCatalog {
     pub window: String,
     pub sensors: Vec<SensorSummary>,
+    /// Whether the events were all counted. If not, a sensor can be missing.
+    pub coverage: Coverage,
+    /// How current the descriptions of additional sensors are (#226).
+    pub additional: crate::sensor_catalog::Additional,
+}
+
+type Failure = (StatusCode, String);
+
+/// What a search found and how much of it there is, for a page that can show a
+/// part. `name` has the page's words for the parts.
+fn shown(answer: Answer, name: impl Fn(&str) -> String) -> Result<(Value, Coverage), Failure> {
+    match answer {
+        Answer::Complete(whole) => Ok((whole.into_value(), Coverage::complete())),
+        Answer::Partial(part) => {
+            let (found, gaps) = part.into_found();
+            let coverage = Coverage::partial(&gaps, name);
+            Ok((found, coverage))
+        }
+        Answer::NotAvailable(error) => Err((StatusCode::BAD_GATEWAY, error.to_string())),
+    }
 }
 
 /// One event, with the sensor's own fields left as the sensor wrote them.
@@ -429,7 +450,7 @@ const EVENT_LIMIT_MAX: u64 = 1000;
     path = "/api/v1/sensors/catalog",
     summary = "The sensor catalog the setup pages read.",
     responses(
-        (status = 200, description = "{window, sensors: [{sensor, events, last_seen, kind, what, protocols, ports: [{proto, port}], ingress}]}: every sensor with events in the window, busiest first, described by its add-on manifest (empty values when no manifest describes it).", body = inline(serde_json::Value), content_type = "application/json"),
+        (status = 200, description = "{window, sensors: [{sensor, events, last_seen, kind, what, protocols, ports: [{proto, port}], ingress}]}: every sensor with events in the window, busiest first, described by its add-on manifest (empty values when no manifest describes it). coverage as in the overview; additional: {state, comparable, reasons?, as_of?}: whether the last read of the additional sensors' descriptions worked, and when those shown were read.", body = inline(serde_json::Value), content_type = "application/json"),
         (status = 502, description = "Elasticsearch (or a sibling it proxies) refused or failed the query.", body = String, content_type = "text/plain"),
     ),
     security(("serviceToken" = [])),
@@ -446,11 +467,7 @@ pub async fn catalog(State(state): State<AppState>) -> Result<Json<SensorCatalog
             "aggs": {"last_seen": {"max": {"field": "@timestamp"}}}
         }}
     });
-    let result = state
-        .es
-        .search_index(&["honeypot-v2-*"], body)
-        .await
-        .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
+    let (result, coverage) = shown(state.es.ask(&["honeypot-v2-*"], body).await, |_| "sensors".into())?;
     let sensors = result["aggregations"]["sensors"]["buckets"]
         .as_array()
         .cloned()
@@ -471,7 +488,7 @@ pub async fn catalog(State(state): State<AppState>) -> Result<Json<SensorCatalog
             })
         })
         .collect();
-    Ok(Json(SensorCatalog { window: CATALOG_WINDOW.to_string(), sensors }))
+    Ok(Json(SensorCatalog { window: CATALOG_WINDOW.to_string(), sensors, coverage, additional: crate::sensor_catalog::additional() }))
 }
 
 const TABLE_SIZE: u64 = 50;
@@ -703,8 +720,9 @@ pub struct SensorMeasure {
 pub struct SensorOverview {
     pub sensor: String,
     pub window: String,
-    pub events: u64,
-    pub unique_sources: u64,
+    /// `null` when the number did not come, which is not 0 (#130).
+    pub events: Option<u64>,
+    pub unique_sources: Option<u64>,
     pub first_seen: String,
     pub last_seen: String,
     /// Events per hour, oldest first, for the activity chart.
@@ -719,6 +737,8 @@ pub struct SensorOverview {
     /// left out of `top_lists`. Absent from an administrator's answer.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub admin_only_lists: Vec<String>,
+    /// Whether the numbers are all there, and what is missing if not.
+    pub coverage: Coverage,
 }
 
 /// Which `honeypot.*` fields make a leaderboard for this sensor, and what
@@ -880,7 +900,7 @@ fn measure_aggregations(sensor: &str) -> (serde_json::Map<String, Value>, Vec<(S
         ("sensor" = inline(contract::SensorName), Path, description = "Sensor name; the handler rejects an empty value or one over 128 characters."),
     ),
     responses(
-        (status = 200, description = "Success.", body = inline(serde_json::Value), content_type = "application/json"),
+        (status = 200, description = "The overview, with coverage: {state: complete|partial, comparable, reasons?: [{code: shards_failed|timed_out|ended_early|unconfirmed|parts_missing, text}], missing?: [part]}. A part that did not come is null or empty and named in missing; only with state complete is a 0 a 0. Set the numbers against another period only if comparable.", body = inline(serde_json::Value), content_type = "application/json"),
         (status = 400, description = "Rejected: the request was understood but its input is not acceptable.", body = String, content_type = "text/plain"),
         (status = 502, description = "Elasticsearch (or a sibling it proxies) refused or failed the query.", body = String, content_type = "text/plain"),
     ),
@@ -934,12 +954,10 @@ pub async fn overview(
     if !runtime.is_empty() {
         body["runtime_mappings"] = Value::Object(runtime);
     }
-    let result = state
-        .es
-        .search_index(&["honeypot-v2-*"], body)
-        .await
-        .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
+    let (result, coverage) = shown(state.es.ask(&["honeypot-v2-*"], body).await, |part| part_name(part, &lists, &measures_for(&sensor)))?;
     let a = &result["aggregations"];
+    // Without an index there are no aggregations, and nothing was counted.
+    let nothing = (result["_shards"]["total"] == 0).then_some(0);
 
     let rows_of = |node: &Value| -> Vec<SensorSummaryRow> {
         node["buckets"]
@@ -1009,8 +1027,8 @@ pub async fn overview(
     Ok(Json(SensorOverview {
         sensor,
         window: OVERVIEW_WINDOW.to_string(),
-        events: n(&result["hits"]["total"]["value"]),
-        unique_sources: n(&a["unique_sources"]["value"]),
+        events: result["hits"]["total"]["value"].as_u64(),
+        unique_sources: a["unique_sources"]["value"].as_u64().or(nothing),
         first_seen: s(&a["first"]["value_as_string"]),
         last_seen: s(&a["last"]["value_as_string"]),
         hourly: a["hourly"]["buckets"]
@@ -1025,7 +1043,30 @@ pub async fn overview(
         top_lists,
         measures,
         admin_only_lists,
+        coverage,
     }))
+}
+
+/// The overview's word for a part of its search.
+fn part_name(part: &str, lists: &[(&str, &str)], measures: &[(&str, &str, &str)]) -> String {
+    let numbered = |prefix: &str| part.strip_prefix(prefix).and_then(|index| index.parse::<usize>().ok());
+    if let Some((_, label)) = numbered("top_").and_then(|index| lists.get(index)) {
+        return label.to_string();
+    }
+    if let Some((_, label, _)) = numbered("measure_").and_then(|index| measures.get(index)) {
+        return label.to_string();
+    }
+    match part {
+        crate::es::TOTAL => "events",
+        "unique_sources" => "unique sources",
+        "first" => "first event",
+        "last" => "last event",
+        "hourly" => "events per hour",
+        "top_sources" => "top sources",
+        "top_countries" => "top countries",
+        other => other,
+    }
+    .to_string()
 }
 
 #[cfg(test)]

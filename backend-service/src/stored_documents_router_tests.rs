@@ -361,7 +361,7 @@ async fn stub(asked: Asked) -> String {
             json!({"hits": {"total": {"value": 1, "relation": "eq"}, "hits": [record]}})
         } else if path.starts_with("/dashboard-canarytokens-v1/") {
             let record = one(json!({"id": VEILED, "hostname": format!("{VEILED}.{ZONE}"), "token_url": format!("https://canary.test/x/{VEILED}/a.gif")}));
-            json!({"hits": {"total": {"value": 1, "relation": "eq"}, "hits": [record]}})
+            json!({"timed_out": false, "_shards": {"total": 1, "successful": 1, "failed": 0}, "hits": {"total": {"value": 1, "relation": "eq"}, "hits": [record]}})
         } else if path.starts_with("/dashboard-payload-bytes-v1/") {
             let bytes = format!("GET /x/{VEILED}/a.gif HTTP/1.1\r\nHost: {VEILED}.{ZONE}\r\n");
             one(json!({"data_base64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes)}))
@@ -1084,7 +1084,7 @@ async fn a_dump_of_a_sample_names_no_token() {
             } else {
                 sample
             };
-            let hits = json!({"_shards": {"total": 1, "successful": 1, "failed": 0}, "hits": {"total": {"value": 1, "relation": "eq"}, "hits": [{"_index": "stub", "_id": "stored", "_source": document, "sort": [1]}]}, "aggregations": {"tokens": {"buckets": []}}});
+            let hits = json!({"timed_out": false, "_shards": {"total": 1, "successful": 1, "failed": 0}, "hits": {"total": {"value": 1, "relation": "eq"}, "hits": [{"_index": "stub", "_id": "stored", "_source": document, "sort": [1]}]}, "aggregations": {"tokens": {"buckets": []}}});
             let one = json!({"_index": "stub", "_id": "stored", "found": true, "_seq_no": 1, "_primary_term": 1, "_source": document});
             axum::Json(if uri.path().ends_with("/_field_caps") {
                 json!({"fields": {}})
@@ -1146,7 +1146,7 @@ async fn viewers_searches_cannot_fill_elasticsearch() {
                 let _runs = Runs(now);
                 std::future::pending::<()>().await;
             }
-            axum::Json(json!({"_shards": {"failed": 0}, "hits": {"total": {"value": 0, "relation": "eq"}, "hits": []}, "aggregations": {"tokens": {"buckets": []}},
+            axum::Json(json!({"timed_out": false, "_shards": {"total": 1, "successful": 1, "failed": 0}, "hits": {"total": {"value": 0, "relation": "eq"}, "hits": []}, "aggregations": {"tokens": {"buckets": []}},
                 "fields": {"honeypot": {"flattened": {"type": "flattened", "searchable": true}}}}))
         }
     });
@@ -1280,7 +1280,7 @@ async fn a_report_is_marked_by_what_it_is_drawn_from() {
         .unwrap()
     };
     let empty = Router::new().fallback(|| async {
-        axum::Json(json!({"_shards": {"total": 1, "successful": 1, "failed": 0}, "hits": {"total": {"value": 0, "relation": "eq"}, "hits": []}, "found": false, "result": "created"}))
+        axum::Json(json!({"timed_out": false, "_shards": {"total": 1, "successful": 1, "failed": 0}, "hits": {"total": {"value": 0, "relation": "eq"}, "hits": []}, "aggregations": {"tokens": {"buckets": []}}, "found": false, "result": "created"}))
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind stub");
     let url = format!("http://{}", listener.local_addr().expect("stub addr"));
@@ -1327,7 +1327,7 @@ async fn report_for_administrators() {
     async fn made(command: &str, elements: &[&str]) -> bool {
         let record = json!({"_id": "e1", "_index": "i", "_source": {"@timestamp": "2026-12-01T00:00:00Z", "event": {"sensor": "cowrie"}, "source": {"ip": "192.0.2.1"},
             "honeypot": {"canonical_command": command, "event": "cowrie.command.input"}}});
-        let answer = json!({"_shards": {"total": 1, "successful": 1, "failed": 0}, "hits": {"total": {"value": 1, "relation": "eq"}, "hits": [record]}, "found": false, "result": "created"});
+        let answer = json!({"timed_out": false, "_shards": {"total": 1, "successful": 1, "failed": 0}, "hits": {"total": {"value": 1, "relation": "eq"}, "hits": [record]}, "aggregations": {"tokens": {"buckets": []}}, "found": false, "result": "created"});
         let store = Router::new().fallback(move || {
             let answer = answer.clone();
             async move { axum::Json(answer) }

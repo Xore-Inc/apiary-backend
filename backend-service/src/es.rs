@@ -933,18 +933,23 @@ impl Es {
     /// The rewrite happens here, at send time, so the bodies callers build
     /// (and the `page_rollup` request fingerprints made from them) stay
     /// stable across minutes.
-    pub async fn search_index(&self, indices: &[&str], body: Value) -> anyhow::Result<Value> {
-        self.search_with_policy(indices, body, false).await
+    ///
+    /// The answer can be a part of the truth and does not say so (#130): a new
+    /// read takes [`Es::ask`], and those still here move there one by one.
+    pub async fn search_index(&self, indices: &[&str], mut body: Value) -> anyhow::Result<Value> {
+        self.search_with_policy(indices, &mut body, false).await
     }
 
-    /// `search_index` that fails rather than answer in part: an index that is
-    /// not there or a shard that failed is an error.
-    pub(crate) async fn search_complete(&self, indices: &[&str], body: Value) -> anyhow::Result<Value> {
-        self.search_with_policy(indices, body, true).await
+    /// A search that fails rather than answer in part: an index that is not
+    /// there, or anything that keeps the answer from being whole
+    /// ([`Answer::to`]), is an error.
+    pub(crate) async fn search_complete(&self, indices: &[&str], mut body: Value) -> anyhow::Result<Value> {
+        let json = self.search_with_policy(indices, &mut body, true).await?;
+        Ok(Answer::to(&body, json).whole()?.into_value())
     }
 
     pub(crate) async fn complete_aggregation(&self, body: Value) -> anyhow::Result<Value> {
-        self.search_with_policy(EVENT_INDICES, body, true).await
+        self.search_complete(EVENT_INDICES, body).await
     }
 
     async fn searched(&self, path: &[&str], params: &[(&str, &str)], body: &Value) -> anyhow::Result<(reqwest::StatusCode, Value)> {
@@ -953,18 +958,19 @@ impl Es {
         Ok((status, as_read(response.json::<Value>().await?)))
     }
 
-    async fn search_with_policy(&self, indices: &[&str], mut body: Value, strict: bool) -> anyhow::Result<Value> {
-        absolute_time(&mut body, chrono::Utc::now());
-        let turn = self.texts.ready(&mut body).await?;
+    /// Leaves in `body` the search as it was sent.
+    async fn search_with_policy(&self, indices: &[&str], body: &mut Value, strict: bool) -> anyhow::Result<Value> {
+        absolute_time(body, chrono::Utc::now());
+        let turn = self.texts.ready(body).await?;
         let aggregation_only = body.get("size").and_then(Value::as_u64) == Some(0);
-        let aggregations = aggregation_names(&body);
+        let aggregations = aggregation_names(body);
         let request_cache = if aggregation_only { "true" } else { "false" };
         let mut params = vec![("ignore_unavailable", if strict { "false" } else { "true" }), ("request_cache", request_cache)];
         if strict {
             params.push(("allow_partial_search_results", "false"));
         }
         params.extend(turn.params());
-        let (status, json) = turn.answer(self.searched(&[&indices.join(","), "_search"], &params, &body)).await?;
+        let (status, json) = turn.answer(self.searched(&[&indices.join(","), "_search"], &params, body)).await?;
         if !status.is_success() {
             anyhow::bail!("elasticsearch {}: {}", status, json);
         }
@@ -1027,6 +1033,13 @@ impl Es {
         page
     }
 
+    /// Gives back the snapshot of a walk that is not continued at `cursor`.
+    async fn close_cursor(&self, indices: &[&str], body: &Value, cursor: &str) {
+        if let Ok((pit, _)) = crate::store_window::decode_cursor(cursor, &crate::store_window::cursor_scope(indices, body)) {
+            let _ = self.send(Method::DELETE, &["_pit"], &[], Some(&json!({"id": pit}))).await;
+        }
+    }
+
     /// One page of the snapshot `pit`.
     async fn pit_page(
         &self, pit: String, search_after: Option<Value>, scope: &str, mut body: Value, size: u64, whole: bool,
@@ -1051,6 +1064,7 @@ impl Es {
             }
             anyhow::bail!("elasticsearch pit search {status}: {json}");
         }
+        let json = if whole { Answer::to(&body, json).whole()?.into_value() } else { json };
         let pit = json["pit_id"].as_str().map(str::to_string).unwrap_or(pit);
         let hits = match json["hits"]["hits"].clone() {
             Value::Array(hits) => hits,
@@ -1940,7 +1954,8 @@ mod tests {
         let es = Es::connect(&format!("{url}/")).expect("client");
         es.search_index(&["honeypot-v2-*", "-.ds-x*"], serde_json::json!({"size": 0})).await.expect("search");
         es.search_index(&["a"], serde_json::json!({"size": 5})).await.expect("search");
-        es.complete_aggregation(serde_json::json!({"size": 0})).await.expect("strict search");
+        // The stand-in says nothing of its shards, which is not a whole answer.
+        assert!(es.complete_aggregation(serde_json::json!({"size": 0})).await.is_err());
         let seen = seen.lock().unwrap().clone();
         assert_eq!(seen[0].target, "/honeypot-v2-*,-.ds-x*/_search?ignore_unavailable=true&request_cache=true");
         assert_eq!(seen[1].target, "/a/_search?ignore_unavailable=true&request_cache=false");
@@ -2078,5 +2093,11 @@ IQCPws04xc1KL8RkEZ9ln/VWFo7huxND8MeFLN9R5prkzw==\n\
     }
 }
 
+pub(crate) mod answer;
+#[cfg(test)]
+mod answer_tests;
+#[cfg(test)]
+pub(crate) use answer_tests::whole_answer;
 mod decision_ids;
+pub(crate) use answer::{Answer, Coverage, Whole, TOTAL};
 pub(crate) use decision_ids::exact_total;

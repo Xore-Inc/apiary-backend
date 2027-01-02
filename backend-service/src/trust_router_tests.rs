@@ -367,7 +367,7 @@ fn upstream_answer(method: &str, path: &str) -> (StatusCode, serde_json::Value) 
         ),
         (_, "/ml-anomalies/_search") => (StatusCode::OK, json!({"hits": {"total": {"value": 1}, "hits": [{"_id": "anomaly-1"}]}})),
         ("POST", p) if p.ends_with("/_pit") => (StatusCode::OK, json!({"id": "pit-1"})),
-        (_, p) if p.ends_with("/_search") => (StatusCode::OK, json!({"hits": {"total": {"value": 0}, "hits": []}})),
+        (_, p) if p.ends_with("/_search") => (StatusCode::OK, json!({"timed_out": false, "_shards": {"total": 1, "successful": 1, "failed": 0}, "hits": {"total": {"value": 0}, "hits": []}, "aggregations": {"tokens": {"buckets": []}}})),
         ("GET", "/dashboard-alert-state-v1/_field_caps") => {
             (StatusCode::OK, json!({"fields": {"Key": {"keyword": {"type": "keyword", "searchable": true}}}}))
         }
@@ -927,7 +927,7 @@ async fn credential_es() -> String {
         "took": 1, "timed_out": false,
         "_shards": {"total": 1, "successful": 1, "failed": 0},
         "hits": {"total": {"value": 1, "relation": "eq"}, "hits": [{"_index": "honeypot-v2", "_id": "e3976", "_source": event, "sort": [1]}]},
-        "aggregations": {},
+        "aggregations": {"tokens": {"buckets": []}},
         "found": true, "_index": "attackers-v1", "_id": "id-3976", "id": "pit-3976", "pit_id": "pit-3976",
         "_source": {"id": "id-3976", "ips": ["192.0.2.10"], "credentials": [format!("admin / {PASSWORD}")], "fingerprints": [], "payloads": [], "sensors": ["cowrie"]}
     });
@@ -992,7 +992,7 @@ async fn a_viewer_reads_a_canarytoken_firing_without_the_token_s_id() {
     }});
     let body = json!({
         "took": 1, "timed_out": false, "_shards": {"total": 1, "successful": 1, "failed": 0},
-        "hits": {"total": {"value": 1, "relation": "eq"}, "hits": [hit]}, "aggregations": {}
+        "hits": {"total": {"value": 1, "relation": "eq"}, "hits": [hit]}, "aggregations": {"tokens": {"buckets": []}}
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind stub");
     let url = format!("http://{}", listener.local_addr().expect("stub addr"));

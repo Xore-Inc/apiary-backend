@@ -147,7 +147,8 @@ impl Fake {
                 }).collect::<Vec<_>>()});
             self.counted.push(wanted);
         }
-        json!({"timed_out": false, "_shards": {"failed": u8::from(self.partial)}, "aggregations": aggregations})
+        let failed = u8::from(self.partial);
+        json!({"timed_out": false, "_shards": {"total": 1, "successful": 1 - failed, "failed": failed}, "hits": {"total": {"value": events.len(), "relation": "eq"}, "hits": []}, "aggregations": aggregations})
     }
 
     /// The readers' search over the visible rows.
@@ -164,7 +165,7 @@ impl Fake {
         let all: Vec<_> = self.visible.values().filter(|doc| doc["kind"] == "source").collect();
         let sum = |name: &str| json!({"value": all.iter().map(|doc| doc[name].as_f64().unwrap()).sum::<f64>()});
         let summary: Vec<_> = self.visible.get(SUMMARY).into_iter().map(|doc| json!({"_source": doc})).collect();
-        json!({"timed_out": false, "_shards": {"failed": 0},
+        json!({"timed_out": false, "_shards": {"total": 1, "successful": 1, "failed": 0},
             "hits": {"total": {"value": found.len()}, "hits": hits},
             "aggregations": {"all": {"rows": {"doc_count": all.len(), "sessions": sum("sessions"), "logins": sum("logins")},
                 "summary": {"newest": {"hits": {"hits": summary}}}}}})
