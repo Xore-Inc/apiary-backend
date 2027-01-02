@@ -14,7 +14,7 @@ use crate::workbench_domain::{WorkbenchRun, RunShare};
 
 /// The revision of what a shared report may show (APIARY#4699); raise it when
 /// `redacted_view` shows something new.
-pub const POLICY_REVISION: u32 = 1;
+pub const POLICY_REVISION: u32 = 2;
 
 pub const MIN_EXPIRY_DAYS: u32 = 1;
 pub const MAX_EXPIRY_DAYS: u32 = 30;
@@ -118,9 +118,9 @@ fn summary_is_shareable(analyzer: &str, summary: &str) -> bool {
     }
 }
 
-/// The report a share shows: the run's state and its children's summaries, in
-/// the analyzers' listed forms. Everything else on the run stays with the
-/// owner, and so does anything stored that is not listed.
+/// The report a share shows: the run's state, the labels of its tags and its
+/// children's summaries, in the analyzers' listed forms. Everything else on the
+/// run stays with the owner, and so does anything stored that is not listed.
 pub fn redacted_view(run: &WorkbenchRun, share: &RunShare) -> Value {
     json!({
         "run": {
@@ -129,6 +129,8 @@ pub fn redacted_view(run: &WorkbenchRun, share: &RunShare) -> Value {
             "state": listed(&run.state, STATES).unwrap_or("unknown"),
             "created_at": run.created_at,
             "updated_at": run.updated_at,
+            // The labels only: not who set them, and nothing of a removed one.
+            "tags": crate::run_tags::live(&run.tag_log).map(|tag| tag.label.as_str()).collect::<Vec<_>>(),
             "children": run.children.iter().map(|child| {
                 // The name is the registry's, never the stored one.
                 let name = crate::workbench_domain::analyzer_name(&child.analyzer_id);

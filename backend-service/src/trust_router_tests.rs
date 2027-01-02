@@ -1451,7 +1451,9 @@ async fn the_config_gives_a_viewer_the_shared_sections_only() {
         let assertion = b.signer.mint(role, "GET", "/api/v1/config", now());
         let (status, body) = call(b.app.clone(), "GET", "/api/v1/config", &[("x-service-token", BFF), ("x-actor-assertion", &assertion)]).await;
         assert_eq!(status, StatusCode::OK, "{role}: {body}");
-        let payload = serde_json::from_str::<serde_json::Value>(&body).expect("json")["payload"].clone();
+        let doc = serde_json::from_str::<serde_json::Value>(&body).expect("json");
+        assert_eq!(doc["kibana_access"], serde_json::Value::Bool(administration), "{role}: {body}");
+        let payload = doc["payload"].clone();
         assert_eq!(payload["behavior"]["show_problem_report_button"], true, "{role}: {body}");
         assert_eq!(payload.get("honeypot").is_some(), administration, "{role}: {body}");
     }
