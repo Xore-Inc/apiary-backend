@@ -81,9 +81,13 @@ pub async fn get_config(
         .await
         .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?
         .unwrap_or_else(|| json!({"revision": 0, "payload": {}}));
-    if !actor.is_some_and(|Extension(actor)| actor.role == Role::Admin) {
+    let admin = actor.is_some_and(|Extension(actor)| actor.role == Role::Admin);
+    if !admin {
         without_administration(&mut doc);
     }
+    // Kibana lets administrators in only, so the dashboard offers its links to
+    // them alone. Set on every answer, whatever the stored document says.
+    doc["kibana_access"] = Value::Bool(admin);
     Ok(Json(doc))
 }
 
