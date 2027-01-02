@@ -264,6 +264,7 @@ mod tests {
         let all = [
             Artifact::LinuxJob { job: none() },
             Artifact::WindowsJob { job: none() },
+            Artifact::GhostsJob { job: none() },
             Artifact::CapeResult { sha256: none() },
             Artifact::GhidraResult { sha256: none() },
             Artifact::RevdeckResult { sha256: none() },

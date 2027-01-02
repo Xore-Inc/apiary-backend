@@ -400,8 +400,8 @@
     "source": "",
     "requested_at": "2027-01-01T10:00:00+00:00",
     "started_at": "2027-01-01T10:00:00+00:00",
-    "completed_at": "2027-01-02T04:02:06.784635+00:00",
-    "duration_seconds": 64926.785,
+    "completed_at": "2027-01-02T07:10:54.541359+00:00",
+    "duration_seconds": 76254.541,
     "exit_status": "0",
     "run_status": "completed",
     "guest_started": true,
@@ -562,22 +562,25 @@
     ],
     "control_mode": "hybrid",
     "automation_profile": {
-      "name": "Example profile",
-      "id": "builtin:example",
+      "name": "Installer click-through",
+      "id": "builtin-installer",
       "click_dialogs": true,
       "move_mouse": true,
-      "scroll": true,
+      "scroll": false,
       "type_text": false,
-      "open_documents": true,
+      "open_documents": false,
       "enable_macros": false,
       "reboot": false,
       "extra_labels": [
-        "Continue"
+        "Next >",
+        "I Agree",
+        "Install",
+        "Finish"
       ],
       "browse_urls": [],
       "start_delay_seconds": 0,
-      "interval_min_ms": 800,
-      "interval_max_ms": 2500,
+      "interval_min_ms": 600,
+      "interval_max_ms": 1500,
       "reboot_after_seconds": 60
     },
     "ids": {
@@ -589,30 +592,30 @@
   },
   "ghosts-result": {
     "version": 1,
-    "job": "windows-ghosts-20270102T040206Z-98fc5211ecf5",
+    "job": "windows-ghosts-20270102T071054Z-98fc5211ecf5",
     "sha256": "98fc5211ecf54bc9bd57f0045e0d0ee488c5472c94ee22cc1580b081d04cc4ac",
     "capture_name": "sample.exe",
     "source": "workbench",
-    "requested_at": "2027-01-02T04:02:06.785776+00:00",
+    "requested_at": "2027-01-02T07:10:54.542983+00:00",
     "route": "windows-ghosts",
     "platform": "Windows",
     "network": "wan-permitted",
     "guest_started": true,
     "run_status": "completed",
     "exit_status": "completed",
-    "started_at": "2027-01-02T04:02:06.785872+00:00",
+    "started_at": "2027-01-02T07:10:54.543074+00:00",
     "ghosts_activity": {
       "machine": "example"
     },
-    "completed_at": "2027-01-02T04:02:06.785966+00:00",
-    "duration_seconds": 0.000192
+    "completed_at": "2027-01-02T07:10:54.543180+00:00",
+    "duration_seconds": 0.000201
   },
   "cape-result": {
     "version": 1,
     "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "requested_at": "2027-01-01T10:00:00+00:00",
-    "started_at": "2027-01-02T04:02:06+00:00",
-    "completed_at": "2027-01-02T04:02:06+00:00",
+    "started_at": "2027-01-02T07:10:54+00:00",
+    "completed_at": "2027-01-02T07:10:54+00:00",
     "exit_status": "ok",
     "task_id": 1,
     "cape_status": "reported",
@@ -728,7 +731,7 @@
     },
     "replay": {
       "recorded": true,
-      "file": "cape-aaaaaaaaaaaa-20270102T040206Z.feed.jsonl",
+      "file": "cape-aaaaaaaaaaaa-20270102T071054Z.feed.jsonl",
       "events": 1
     }
   },
@@ -736,8 +739,8 @@
     "version": 1,
     "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "requested_at": "2027-01-01T10:00:00+00:00",
-    "started_at": "2027-01-02T04:02:06+00:00",
-    "completed_at": "2027-01-02T04:02:06+00:00",
+    "started_at": "2027-01-02T07:10:54+00:00",
+    "completed_at": "2027-01-02T07:10:54+00:00",
     "exit_status": "error",
     "error": "the analysis could not start",
     "task_id": null,
@@ -750,7 +753,7 @@
   },
   "queue-status": {
     "version": 1,
-    "updated_at": "2027-01-02T04:02:06.789763+00:00",
+    "updated_at": "2027-01-02T07:10:54.548615+00:00",
     "worker_state": "idle",
     "counts": {
       "queued": 1,
@@ -782,7 +785,7 @@
     "failed": 0,
     "queued": 1,
     "running": 0,
-    "updated_at": "2027-01-02T04:02:06+00:00",
+    "updated_at": "2027-01-02T07:10:54+00:00",
     "version": 1
   },
   "cleanup-receipt": {
@@ -790,7 +793,7 @@
     "job": "linux-20270101T100000Z-aaaaaaaaaaaa",
     "run_id": "run_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
     "attempt": 1,
-    "checked_at": "2027-01-02T04:02:06.790842+00:00",
+    "checked_at": "2027-01-02T07:10:54.550276+00:00",
     "checks": {
       "guest_off": true,
       "disk_reset": true
@@ -816,6 +819,10 @@
         "job": "windows-20270101T100000-aaaaaaaaaaaa"
       },
       {
+        "type": "ghosts-job",
+        "job": "windows-ghosts-20270101T100000Z-aaaaaaaaaaaa"
+      },
+      {
         "type": "cape-result",
         "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
       }
@@ -827,7 +834,7 @@
     "errors": [],
     "job": "",
     "kept": [],
-    "purged_at": "2027-01-02T04:02:06Z",
+    "purged_at": "2027-01-02T07:10:54Z",
     "reason": "",
     "remaining": [],
     "removed": [
@@ -840,12 +847,12 @@
   },
   "golden-image-status": {
     "path": "/example/golden.qcow2",
-    "built_at": "2027-01-02T04:02:06Z",
+    "built_at": "2027-01-02T07:10:54Z",
     "age_days": 0,
     "checksum_written": false,
     "checksum_verified": false,
     "stale_monthly": false,
     "stale_iso_eval": false,
-    "checked_at": "2027-01-02T04:02:06Z"
+    "checked_at": "2027-01-02T07:10:54Z"
   }
 }
