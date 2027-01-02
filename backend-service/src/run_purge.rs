@@ -11,7 +11,7 @@
 //!
 //! #4226: version 2 covers every analyzer of a run. One `<run_id>.purge`
 //! marker (same spool, same watcher) lists the run's artifacts by type: the
-//! Linux and Windows sandbox jobs (exports, PCAPs, recordings, screenshots,
+//! Linux, Windows and GHOSTS sandbox jobs (exports, PCAPs, recordings, screenshots,
 //! logs, browser downloads), CAPE results (and the CAPE task), the Ghidra,
 //! Rev·Deck and statictools results of the run's sample, and the run's
 //! tools-collection files. The host (sandbox/honeypot-sandbox-purge.py)
@@ -37,6 +37,7 @@ pub const MAX_ARTIFACTS: usize = 64;
 pub enum Artifact {
     LinuxJob { job: String },
     WindowsJob { job: String },
+    GhostsJob { job: String },
     CapeResult { sha256: String },
     GhidraResult { sha256: String },
     RevdeckResult { sha256: String },
@@ -54,6 +55,21 @@ pub fn is_windows_job_id(job: &str) -> bool {
     stamp_ok && hash_ok
 }
 
+/// A GHOSTS job id: `windows-ghosts-<YYYYMMDDTHHMMSSZ>-<12 hex>`. Its files
+/// are in that route's own folder, so it is not a Windows sandbox job.
+pub fn is_ghosts_job_id(job: &str) -> bool {
+    let Some(rest) = job.strip_prefix("windows-ghosts-") else { return false };
+    let Some((stamp, hash)) = rest.split_once('-') else { return false };
+    let stamp_ok = stamp.len() == 16
+        && stamp.bytes().enumerate().all(|(i, b)| match i {
+            8 => b == b'T',
+            15 => b == b'Z',
+            _ => b.is_ascii_digit(),
+        });
+    let hash_ok = hash.len() == 12 && hash.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
+    stamp_ok && hash_ok
+}
+
 fn is_sha256(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
@@ -63,6 +79,7 @@ impl Artifact {
         let ok = match self {
             Artifact::LinuxJob { job } => is_linux_job_id(job),
             Artifact::WindowsJob { job } => is_windows_job_id(job),
+            Artifact::GhostsJob { job } => is_ghosts_job_id(job),
             Artifact::CapeResult { sha256 }
             | Artifact::GhidraResult { sha256 }
             | Artifact::RevdeckResult { sha256 }
@@ -258,5 +275,49 @@ mod spool_tests {
         // A name outside the job shape is refused.
         assert!(local::create_new_with(&dirs, Root::SandboxRequests, "../escape.purge", b"{}").is_err());
         std::fs::remove_dir_all(&spool).ok();
+    }
+}
+
+/// GHOSTS jobs in a run's purge. The examples are the sandbox's own list
+/// (`sandbox/job-id-examples.json`, same bytes).
+#[cfg(test)]
+mod job_id_tests {
+    use super::*;
+    use crate::workbench_domain::{WorkbenchChild, WorkbenchRun};
+
+    fn accepted(kind: &str, job: &str) -> bool {
+        let run = format!("run_{}", "a".repeat(64));
+        let body = json!({"version": 2, "kind": PURGE_KIND, "run_id": run, "artifacts": [{"type": kind, "job": job}]}).to_string();
+        validate_purge_marker(&purge_name(&run), body.as_bytes()).is_ok()
+    }
+
+    #[test]
+    fn the_job_ids_of_the_shared_examples() {
+        let examples: Value = serde_json::from_str(include_str!("windows-job-id-examples.json")).unwrap();
+        for (list, jobs) in examples.as_object().unwrap() {
+            for job in jobs.as_array().unwrap() {
+                let job = job.as_str().unwrap();
+                for kind in ["windows-job", "ghosts-job"] {
+                    assert_eq!(accepted(kind, job), list == kind, "{kind}: {job:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_purge_plan_lists_ghosts_jobs_and_their_earlier_attempts() {
+        let now = "windows-ghosts-20261202T050000Z-cccccccccccc";
+        let before = "windows-ghosts-20261202T033944Z-cccccccccccc";
+        let child = WorkbenchChild { analyzer_id: "windows-ghosts".into(), job: now.into(), ..Default::default() };
+        let run = WorkbenchRun {
+            children: vec![child],
+            attempt_log: vec![serde_json::from_value(json!({"job": before, "analyzer_id": "windows-ghosts", "number": 1})).unwrap()],
+            ..Default::default()
+        };
+        let (artifacts, _) = crate::workbench_orchestrator::plan_artifacts(&run, &Default::default(), |_, _, _| None);
+        assert_eq!(
+            serde_json::to_value(artifacts).unwrap(),
+            json!([{"type": "ghosts-job", "job": now}, {"type": "ghosts-job", "job": before}])
+        );
     }
 }

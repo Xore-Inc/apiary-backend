@@ -689,7 +689,10 @@ pub fn sandbox_failed(failed: i64, jobs: &[Value]) -> Finding {
         let sha = text(&job["sha256"]);
         finding = finding.file(sha, "");
         if is_sha256(sha) {
-            finding = finding.fact("Requested", format!("{} from {}", text(&job["requested_at"]), text(&job["source"])));
+            // A job of a run that hides its source names none.
+            let (at, source) = (text(&job["requested_at"]), text(&job["source"]));
+            let from = if source.is_empty() { at } else { format!("{at} from {source}") };
+            finding = finding.fact("Requested", from);
         }
     }
     if finding.has(Part::Files) {
