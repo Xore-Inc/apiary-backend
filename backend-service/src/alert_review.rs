@@ -222,6 +222,14 @@ pub(crate) fn back_within<K: Kind>(record: &mut Value, seen: &Finding<K>, absent
     true
 }
 
+/// Whether a resolved condition without events was last seen over an hour ago
+/// and `reopen` has not judged its return yet (the first pass of a worker, or a
+/// worker younger than `SETTLE`). Its `LastSeen` must stay until then: moving
+/// it forward would make the return look like the same occurrence for good.
+pub(crate) fn awaits_reopen<K: Kind>(record: &Value, seen: &Finding<K>, now: DateTime<Utc>) -> bool {
+    silences(record) && newest_evidence(seen).is_none() && record["LastSeen"].as_str().and_then(parsed).is_some_and(|last| now - last > QUIET)
+}
+
 /// Whether no message is sent for the alert: it is resolved, whatever its cause
 /// does, until [`reopen`] finds something new.
 pub(crate) fn silences(record: &Value) -> bool {

@@ -600,7 +600,11 @@ impl Notifier {
                 record["Title"] = json!(finding.title);
                 record["Reason"] = json!(finding.reason);
             }
-            record["LastSeen"] = json!(now);
+            // APIARY#4709: a resolved condition that is back after more than an
+            // hour keeps its old time until `reopen` has opened it again.
+            if !(existed && !reopened && alert_review::awaits_reopen(&record, &finding, chrono::Utc::now())) {
+                record["LastSeen"] = json!(now);
+            }
             record["Count"] = json!(record["Count"].as_u64().unwrap_or(0) + 1);
             // APIARY#4707: a held alert is not sent, so when it was last sent
             // and whether it is acknowledged stay as they are.

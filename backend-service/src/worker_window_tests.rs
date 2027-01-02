@@ -382,3 +382,32 @@ async fn a_slow_check_that_finds_it_again_notes_no_return() {
     pass(&mut notifier, std::slice::from_ref(&condition)).await;
     assert!(store.get(ALERT_INDEX, &key)["Review"]["history"].as_array().is_none_or(Vec::is_empty));
 }
+
+/// APIARY#4709: a resolved condition without events that is back opens again,
+/// also when the worker has just started and its first pass only marks.
+#[tokio::test]
+async fn a_resolved_condition_back_as_the_worker_starts_opens_again() {
+    let hours = |n: i64| (chrono::Utc::now() - chrono::Duration::hours(n)).to_rfc3339();
+    for restart in [false, true] {
+        let store = Store::start().await;
+        let (hook, got) = webhook(200).await;
+        let mut notifier = test_notifier(&state(&store.url), &hook);
+        let feed = crate::alert_findings::ingest_lag("sensor", &["idx: stopped".to_string()], 1);
+        let key = feed.key();
+        // Resolved six hours ago, last seen five hours ago.
+        let review = json!({"state": "resolved", "owner": "alice", "occurrence": 1, "revision": 1, "since": hours(6)});
+        store.put(ALERT_INDEX, &key, json!({"Key": key, "FirstSeen": hours(30), "Count": 5, "Acknowledged": false, "LastNotified": hours(7), "LastSeen": hours(5), "Review": review}));
+        notifier.fields_ready = true;
+        if restart {
+            // The first pass of a fresh worker only marks.
+            notifier.observe(feed.clone(), true).await;
+            notifier.flush().await;
+        }
+        notifier.watching_since = chrono::Utc::now() - chrono::Duration::minutes(10);
+        for _ in 0..3 {
+            pass(&mut notifier, std::slice::from_ref(&feed)).await;
+        }
+        let record = store.get(ALERT_INDEX, &key);
+        assert_eq!((&record["Review"]["state"], got.lock().unwrap().len()), (&json!("unassigned"), 1), "restart={restart}: {record}");
+    }
+}
