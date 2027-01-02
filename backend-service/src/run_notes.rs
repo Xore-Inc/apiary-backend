@@ -111,6 +111,17 @@ pub(crate) fn unseen(c: char) -> bool {
     c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
 }
 
+/// [`unseen`] and the rest that leaves no mark of its own: the soft hyphen's
+/// kin, fillers and the selectors that only change how a neighbour looks.
+pub(crate) fn invisible(c: char) -> bool {
+    unseen(c)
+        || matches!(
+            c,
+            '\u{34f}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{2065}' | '\u{206a}'..='\u{206f}'
+                | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}'
+        )
+}
+
 /// The text as it is stored: trimmed, 1 to [`MAX_CHARS`] characters, lines
 /// allowed, no other invisible or reordering characters.
 fn clean(raw: &str) -> Result<String, Failure> {

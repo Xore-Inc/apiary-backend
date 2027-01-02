@@ -4092,7 +4092,7 @@
                 "schema": {}
               }
             },
-            "description": "The stored report, verbatim."
+            "description": "The stored report, and `dns_rows: [{id, offset, query, type, answers, origin (query-only|negative|recorded|synthetic|unknown-origin), origin_label}]`."
           },
           "401": {
             "content": {
@@ -4134,7 +4134,7 @@
             "serviceToken": []
           }
         ],
-        "summary": "The raw CAPE report JSON for one run.",
+        "summary": "The raw CAPE report JSON for one run, with `dns_rows` added: its DNS requests written out for display (APIARY#4734).",
         "tags": [
           "analysis"
         ]
@@ -6737,6 +6737,104 @@
           }
         ],
         "summary": "Upstream Sigma rule detections (#4339): newest hits with rule metadata and a per-rule rollup; filter by session, event or rule.",
+        "tags": [
+          "other"
+        ]
+      }
+    },
+    "/api/v1/dns/history": {
+      "get": {
+        "operationId": "get_api_v1_dns_history",
+        "parameters": [
+          {
+            "description": "Only this name, compared by its comparison form (capitals, root dot, `xn--`).",
+            "in": "query",
+            "name": "name",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "1-based page; 20 rows each.",
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The IANA time zone the browser reports, used when the caller's time-zone preference is `browser`.",
+            "in": "query",
+            "name": "tz",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Operator identity the BFF forwards.",
+            "in": "header",
+            "name": "X-Actor-Username",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Success: `{basis, runs_read, rows: [{id, name, type, data, data_href, origin (query-only|negative|recorded|synthetic|unknown-origin), origin_label, first_seen, last_seen, records, records_text, run_href}], pager: {page, pages, total, size}, empty_text}`. Only runs the caller may open are read and counted; `data_href` is set for a recorded real answer only."
+          },
+          "400": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Rejected: the query string is not acceptable."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Elasticsearch refused or failed the read."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "What the sandbox records of the runs the caller may open say about DNS names, by name, type, data and origin (APIARY#4734).",
         "tags": [
           "other"
         ]
@@ -16508,7 +16606,7 @@
             }
           },
           {
-            "description": "Comma-separated domain names, at most 100. One that is no host name is not looked up and is named in `not_asked`; the others are answered.",
+            "description": "Comma-separated domain names, at most 100. One that is no host name, or is written outside ASCII, is not looked up and is named in `not_asked`; the others are answered.",
             "in": "query",
             "name": "domains",
             "required": false,
@@ -16551,7 +16649,7 @@
                 "schema": {}
               }
             },
-            "description": "{checked_at, rows: {<indicator>: {level (malicious|suspicious|benign|unknown), flagged, sources: [{source, kind (feed|lookup), verdict, score, summary, version, looked_up_at, reference, malware, tags, pulses: [{id, name, url}], ports, cves, details, other_references?}], relevance: null or {state (active|review_due|expired|unknown), label, reasons: [{code, text}], seen_at, seen_by, next_review_at, next_review, policy, window_days, evidence: [{source, seen_at, published_at, looked_up_at, recheck_at, withdrawn_at, text}]}}}}. The verdicts are the sources' own; relevance says whether a warning still matters now and is null when no source warns or warned (APIARY#4706). An indicator no source knows is absent. not_asked: [{value, kind (dns_name|address|malformed), reason}] are the domains that were not looked up (APIARY#4735)."
+            "description": "{checked_at, rows: {<indicator>: {level (malicious|suspicious|benign|unknown), flagged, sources: [{source, kind (feed|lookup), verdict, score, summary, version, looked_up_at, reference, malware, tags, pulses: [{id, name, url}], ports, cves, details, other_references?}], relevance: null or {state (active|review_due|expired|unknown), label, reasons: [{code, text}], seen_at, seen_by, next_review_at, next_review, policy, window_days, evidence: [{source, seen_at, published_at, looked_up_at, recheck_at, withdrawn_at, text}]}}}}. The verdicts are the sources' own; relevance says whether a warning still matters now and is null when no source warns or warned (APIARY#4706). An indicator no source knows is absent. A domain sent in another spelling than its own (capitals, a root dot) is answered under the spelling that was sent too. not_asked: [{value, kind (dns_name|address|malformed), reason}] are the domains that were not looked up (APIARY#4735)."
           },
           "400": {
             "content": {

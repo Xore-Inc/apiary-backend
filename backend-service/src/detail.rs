@@ -379,12 +379,12 @@ pub async fn cape_run(
 #[utoipa::path(
     get,
     path = "/api/v1/cape/{sha}/raw",
-    summary = "The raw CAPE report JSON for one run.",
+    summary = "The raw CAPE report JSON for one run, with `dns_rows` added: its DNS requests written out for display (APIARY#4734).",
     params(
         ("sha" = inline(contract::AnalysisSha), Path, description = "Payload/analysis subject id, lower-case hex."),
     ),
     responses(
-        (status = 200, description = "The stored report, verbatim.", body = inline(serde_json::Value), content_type = "application/json"),
+        (status = 200, description = "The stored report, and `dns_rows: [{id, offset, query, type, answers, origin (query-only|negative|recorded|synthetic|unknown-origin), origin_label}]`.", body = inline(serde_json::Value), content_type = "application/json"),
         (status = 404, description = "No such record, store, or route for the values given.", body = String, content_type = "text/plain"),
         (status = 502, description = "Elasticsearch (or a sibling it proxies) refused or failed the query.", body = String, content_type = "text/plain"),
     ),
@@ -405,7 +405,11 @@ pub async fn cape_raw(
         .await
         .map_err(bad_gateway)?
         .ok_or((StatusCode::NOT_FOUND, "not found".to_string()))?;
-    Ok(Json(doc["cape"].clone()))
+    let mut result = doc["cape"].clone();
+    if result.is_object() {
+        result["dns_rows"] = json!(crate::dns_evidence::cape_tab(&result));
+    }
+    Ok(Json(result))
 }
 
 #[utoipa::path(
