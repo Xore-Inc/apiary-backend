@@ -2241,12 +2241,17 @@ async fn delete_index_docs(state: &AppState, run: &WorkbenchRun, artifacts: &[cr
             Artifact::CapeResult { sha256 } => note("cape-analysis-v1", state.es.delete_doc("cape-analysis-v1", &format!("cape:{sha256}")).await.is_ok()),
             Artifact::GhidraResult { sha256 } => {
                 note("ghidra-analysis-v1", state.es.delete_doc("ghidra-analysis-v1", &format!("ghidra:{sha256}")).await.is_ok());
-                note("ghidra-report-artifacts-v1", state.es.delete_by_query("ghidra-report-artifacts-v1", json!({"term": {"sha256": sha256}})).await.is_ok());
+                // The static tools result of the same sample is another run's, unless it is listed itself.
+                let its_files = json!({"bool": {"filter": [{"term": {"sha256": sha256}}], "must_not": [{"term": {"kind": "statictools"}}]}});
+                note("ghidra-report-artifacts-v1", state.es.delete_by_query("ghidra-report-artifacts-v1", its_files).await.is_ok());
             }
             Artifact::RevdeckResult { sha256 } => {
                 note("revdeck-analysis-v1", state.es.delete_doc("revdeck-analysis-v1", &format!("revdeck:{sha256}")).await.is_ok());
             }
-            Artifact::StatictoolsResult { .. } | Artifact::Tool { .. } => {}
+            Artifact::StatictoolsResult { sha256 } => {
+                note("ghidra-report-artifacts-v1", state.es.delete_doc("ghidra-report-artifacts-v1", &format!("{sha256}:statictools")).await.is_ok());
+            }
+            Artifact::Tool { .. } => {}
         }
     }
     // Files a URL run's browser downloaded, as the host removed them.
@@ -3238,6 +3243,41 @@ mod named_result_tests {
         assert!(matches!(marker_root("cape"), Some(Root::CapeRequests)));
     }
 
+
+    /// APIARY#5382: the static tools result is a document of its own in the
+    /// report files' index. It goes with its own run, and only then.
+    #[tokio::test]
+    async fn a_purge_removes_the_static_tools_document_with_its_own_result_only() {
+        use crate::run_purge::Artifact;
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let seen = asked.clone();
+        let app = axum::Router::new().fallback(move |method: axum::http::Method, uri: axum::http::Uri, body: String| {
+            seen.lock().unwrap().push((format!("{method} {}", uri.path().replace("%3A", ":")), body));
+            async { axum::Json(json!({"result": "deleted", "deleted": 1})) }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind stub");
+        let url = format!("http://{}", listener.local_addr().expect("stub addr"));
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        let state = crate::page_rollup_tests::state_at(&url);
+        let sha = "d".repeat(64);
+        let sent = |artifact: Artifact| {
+            let (state, asked) = (state.clone(), asked.clone());
+            async move {
+                asked.lock().unwrap().clear();
+                delete_index_docs(&state, &WorkbenchRun::default(), &[artifact], &json!({})).await;
+                let found = asked.lock().unwrap().iter().filter(|(line, _)| line.contains("/ghidra-report-artifacts-v1/")).cloned().collect::<Vec<_>>();
+                found
+            }
+        };
+        let ghidra = sent(Artifact::GhidraResult { sha256: sha.clone() }).await;
+        assert_eq!(ghidra.len(), 1, "{ghidra:?}");
+        assert!(ghidra[0].0.ends_with("/_delete_by_query"), "{ghidra:?}");
+        let query: Value = serde_json::from_str(&ghidra[0].1).unwrap();
+        assert_eq!(query["query"]["bool"]["must_not"], json!([{"term": {"kind": "statictools"}}]), "{query}");
+        let alone = sent(Artifact::StatictoolsResult { sha256: sha.clone() }).await;
+        assert_eq!(alone.len(), 1, "{alone:?}");
+        assert_eq!(alone[0].0, format!("DELETE /ghidra-report-artifacts-v1/_doc/{sha}:statictools"));
+    }
 
     #[test]
     fn a_purge_plan_covers_every_analyzer_and_spares_shared_or_older_results() {

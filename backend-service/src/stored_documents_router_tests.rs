@@ -1055,7 +1055,7 @@ async fn an_administrator_still_searches_for_parts() {
     let walk = Walk::new().await;
     for (address, wanted) in [
         ("/api/v1/events?q=url.path:*edtoken01*", "url.path:*edtoken01*"), ("/api/v1/search?q=edtoken01", "\"wildcard\":{\"url.path\""), ("/api/v1/search?q=edtoken01", "\"prefix\":{\"honeypot.session\":\"edtoken01\"}"),
-        ("/api/v1/store/yara?q=*edtoken01*", "*edtoken01*"), ("/api/v1/alerts?text=edtoken01", "\"wildcard\":{\"Key\""), ("/api/v1/payloads?q=edtoken01", "\"wildcard\":{\"Kind\""), ("/api/v1/ioc/catalog?kind=command&q=edtoken01", "\"wildcard\":{\"honeypot.canonical_command\""),
+        ("/api/v1/store/yara?q=*edtoken01*", "*edtoken01*"), ("/api/v1/alerts?text=edtoken01", "\"wildcard\":{\"Key\""), ("/api/v1/payloads?q=edtoken01", "\"wildcard\":{\"Kind\""), ("/api/v1/ioc/catalog?kind=command&q=edtoken01", "\"include\":\".*[eE][dD][tT][oO][kK][eE][nN]01.*\""),
     ] {
         walk.asked.lock().unwrap().clear();
         let (status, text) = walk.get("admin", address).await;

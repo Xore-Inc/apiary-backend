@@ -174,6 +174,15 @@ fn sources() -> Vec<Source> {
             skip: &["status.json"],
             ..source("GITHUB_ANALYSIS_RESULTS_DIR", "github_analysis", "github-analysis-v1", "*.json")
         },
+        // APIARY#5382: a run of the static tools alone writes this beside the
+        // Ghidra results; the payload's Static tab reads it.
+        Source {
+            binary: true,
+            id_suffix: Some("_statictools.json"),
+            artifact_kind: Some("statictools"),
+            content_type: Some("application/json"),
+            ..source("GHIDRA_RESULTS_DIR", "statictools", "ghidra-report-artifacts-v1", "*_statictools.json")
+        },
         Source { id_fields: &["sha256"], ..source("REVDECK_RESULTS_DIR", "revdeck", "revdeck-analysis-v1", "*_revdeck.json") },
         // #4173: the Rev·Deck transcript keeps long tool outputs whole in a
         // sidecar beside the result (standalone and embedded), referenced from
@@ -1117,6 +1126,26 @@ mod tests {
         assert_eq!(pending[0].doc["sha256"], "abc123");
         assert_eq!(pending[0].doc["kind"], "report");
         assert_eq!(pending[0].doc["content_type"], "text/html");
+    }
+
+    /// APIARY#5382: a static tools run writes no Ghidra result, and its file
+    /// has to reach the store the payload's Static tab reads.
+    #[test]
+    fn a_static_tools_result_is_mirrored_as_an_artifact() {
+        let sha = "b".repeat(64);
+        let dir = TmpDir::new("statictools");
+        dir.write(&format!("{sha}_statictools.json"), br#"{"kind":"statictools"}"#);
+        dir.write(&format!(".{sha}_statictools.json.tmp"), b"{");
+        let pending: Vec<_> = sources()
+            .iter()
+            .filter(|s| s.env == "GHIDRA_RESULTS_DIR")
+            .flat_map(|s| scan_source(s, &dir.0, &no_state(), 1, 0, u64::MAX).pending)
+            .collect();
+        assert_eq!(pending.len(), 1, "only the artifact, never a Ghidra result");
+        assert_eq!(pending[0].index, "ghidra-report-artifacts-v1");
+        assert_eq!(pending[0].id, format!("{sha}:statictools"));
+        assert_eq!(pending[0].doc["kind"], "statictools");
+        assert_eq!(pending[0].doc["content_type"], "application/json");
     }
 
     #[test]
