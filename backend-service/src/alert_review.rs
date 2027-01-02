@@ -15,11 +15,12 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::alert_known::Known;
 use crate::audit::AuditEvent;
 use crate::display::TimeDisplay;
 use crate::es::WriteError;
 use crate::events::{any_of, SESSION_FIELDS};
-use crate::finding::{is_sha256, page, Finding, Kind};
+use crate::finding::{is_sha256, page, AlertKind, Finding, Kind};
 use crate::trust::{ActorBinding, Role, VerifiedActor};
 use crate::AppState;
 
@@ -79,6 +80,7 @@ pub struct Entry {
     pub owner: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub previous_owner: String,
+    /// Of `new-evidence`: what is new, in the worker's words.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub reason: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -104,11 +106,14 @@ pub struct Review {
     pub since: Option<DateTime<Utc>>,
     pub revision: u64,
     pub history: Vec<Entry>,
+    /// What the alert said when it was resolved; only while it is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub known: Option<Known>,
 }
 
 impl Default for Review {
     fn default() -> Self {
-        Review { state: UNASSIGNED.into(), owner_subject: String::new(), owner: String::new(), occurrence: 1, since: None, revision: 0, history: Vec::new() }
+        Review { state: UNASSIGNED.into(), owner_subject: String::new(), owner: String::new(), occurrence: 1, since: None, revision: 0, history: Vec::new(), known: None }
     }
 }
 
@@ -141,6 +146,7 @@ pub(crate) fn mapping() -> Value {
         "since": {"type": "date"},
         "revision": {"type": "long"},
         "history": {"type": "object", "enabled": false},
+        "known": {"type": "object", "enabled": false},
     }})
 }
 
@@ -157,26 +163,42 @@ fn newest_evidence<K: Kind>(finding: &Finding<K>) -> Option<DateTime<Utc>> {
     events.chain(facts).chain(version).max()
 }
 
-/// Opens a resolved alert again when `seen` has something newer than the
-/// decision, or, for a condition without events, when it is back after a time
-/// without it. The new occurrence starts unacknowledged and names the decision
-/// it follows. `record` is the alert as it was before this pass.
-pub(crate) fn reopen<K: Kind>(record: &mut Value, seen: &Finding<K>, watching_since: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+/// Completes what was known at the decision, for one that was made before that
+/// was kept: as the alert says now, and for what an alert did not store then, as
+/// this pass finds it. What changed between the decision and now is not told.
+/// Before anything of this pass is written into `record`.
+pub(crate) fn remember(record: &mut Value, seen: &Finding) {
     let mut review = Review::of(record);
     if review.state != RESOLVED {
-        return false;
+        return;
+    }
+    let mut known = review.known.clone().unwrap_or_else(|| Known::of(record));
+    if known.affected.is_none() {
+        known.affected = seen.affected.as_ref().map(crate::alert_known::Affected::kept);
+    }
+    if review.known.as_ref() != Some(&known) {
+        review.known = Some(known);
+        record["Review"] = json!(review);
+    }
+}
+
+/// Opens a resolved alert again when `seen` has something that was not known at
+/// the decision ([`Known::news`]), or, for a condition without events, when it
+/// is back after a time without it, and says what is new. The new occurrence
+/// starts unacknowledged and names the decision it follows. `record` is the
+/// alert as it was before this pass.
+pub(crate) fn reopen(record: &mut Value, seen: &Finding, watching_since: DateTime<Utc>, now: DateTime<Utc>) -> Option<String> {
+    let mut review = Review::of(record);
+    if review.state != RESOLVED {
+        return None;
     }
     let decided = review.since.unwrap_or(now);
-    let new = match newest_evidence(seen) {
-        Some(at) => at > decided,
-        None => {
-            let gone = record["LastSeen"].as_str().and_then(parsed).is_some_and(|last| now - last > QUIET);
-            gone && now - watching_since > SETTLE
-        }
+    let back = || {
+        let gone = record["LastSeen"].as_str().and_then(parsed).map(|last| now - last).filter(|gone| *gone > QUIET)?;
+        let returns = newest_evidence(seen).is_none() && now - watching_since > SETTLE;
+        returns.then(|| format!("It was gone for {} and is back.", crate::alert_findings::span(gone.num_seconds().max(0) as u64)))
     };
-    if !new {
-        return false;
-    }
+    let news = review.known.take().unwrap_or_default().news(seen, decided).or_else(back)?;
     let follows = review.history.iter().rev().find(|entry| entry.action == "resolve").map(|entry| Decision {
         at: entry.at,
         by: entry.by.clone(),
@@ -187,11 +209,11 @@ pub(crate) fn reopen<K: Kind>(record: &mut Value, seen: &Finding<K>, watching_si
     review.owner_subject.clear();
     review.state = UNASSIGNED.into();
     review.occurrence += 1;
-    review.record(Entry { action: "new-evidence".into(), by: "system".into(), previous_owner, follows, ..Default::default() }, now);
+    review.record(Entry { action: "new-evidence".into(), by: "system".into(), previous_owner, reason: news.clone(), follows, ..Default::default() }, now);
     record["Review"] = json!(review);
     record["Acknowledged"] = json!(false);
     record["LastNotified"] = Value::Null;
-    true
+    Some(news)
 }
 
 /// Notes that a resolved condition without events went away and came back
@@ -539,7 +561,7 @@ pub async fn change(
         Ok(review) => {
             let subject = Some(caller.subject.as_str());
             let time = crate::preferences::time_display(&state, subject, None).await;
-            Ok(Json(admin_view(&state, &review, &caller.subject, &time).await))
+            Ok(Json(admin_view(&state, &review, kind_of(&key), &caller.subject, &time).await))
         }
         Err(refusal) => {
             let result = match refusal.0 {
@@ -571,6 +593,7 @@ async fn changed(state: &AppState, caller: &Caller, key: &str, change: &mut Chan
     // Before the first write: a mapping Elasticsearch guessed could not be
     // changed afterwards. The worker may not have run yet.
     state.es.add_fields(ALERT_INDEX, &json!({"properties": {"Review": mapping()}})).await.map_err(bad_gateway)?;
+    let mut known: Option<Known> = None;
     for _ in 0..CAS_ATTEMPTS {
         let found = state.es.get_doc_meta(ALERT_INDEX, key).await.map_err(bad_gateway)?;
         let (mut record, seq_no, primary_term) = found.ok_or_else(|| (StatusCode::NOT_FOUND, "no such alert".to_string()))?;
@@ -581,7 +604,11 @@ async fn changed(state: &AppState, caller: &Caller, key: &str, change: &mut Chan
         if change.revision != review.revision {
             return Err(conflict(CHANGED));
         }
-        let Some(next) = apply(&review, caller, change, assignee.as_ref(), Utc::now())? else { return Ok(review) };
+        let Some(mut next) = apply(&review, caller, change, assignee.as_ref(), Utc::now())? else { return Ok(review) };
+        // As the alert was when the decision came in: what a pass of the worker
+        // adds before this write gets through is new to whoever decided.
+        let known = known.get_or_insert_with(|| Known::of(&record));
+        next.known = (next.state == RESOLVED).then(|| known.clone());
         record["Review"] = json!(next);
         // The worker writes the record every pass; its write loses nothing of
         // ours, so a lost race is read again.
@@ -609,17 +636,28 @@ async fn changed(state: &AppState, caller: &Caller, key: &str, change: &mut Chan
     Err(conflict(CHANGED))
 }
 
+fn kind_of(key: &str) -> Option<AlertKind> {
+    AlertKind::of_key(key).map(|(kind, _)| kind)
+}
+
 /// The alert page's review. A viewer learns where it stands and nothing about
 /// who: names, reasons and the history are an administrator's.
 pub(crate) async fn view(state: &AppState, record: &Value, reader: Option<&VerifiedActor>, time: &TimeDisplay) -> Value {
     let review = Review::of(record);
+    let kind = kind_of(record["Key"].as_str().unwrap_or(""));
     match reader {
-        Some(reader) if reader.role == Role::Admin && !crate::credential_view::accounts_only() => admin_view(state, &review, &reader.subject, time).await,
-        _ => standing(&review, time),
+        Some(reader) if reader.role == Role::Admin && !crate::credential_view::accounts_only() => admin_view(state, &review, kind, &reader.subject, time).await,
+        _ => standing(&review, kind, time),
     }
 }
 
-fn standing(review: &Review, time: &TimeDisplay) -> Value {
+/// What opened the present occurrence, if the worker did.
+fn new_evidence(review: &Review) -> Option<&str> {
+    let entry = review.history.iter().rev().find(|entry| entry.action == "new-evidence")?;
+    (review.state != RESOLVED && entry.occurrence == review.occurrence && !entry.reason.is_empty()).then_some(entry.reason.as_str())
+}
+
+fn standing(review: &Review, kind: Option<AlertKind>, time: &TimeDisplay) -> Value {
     let mut shown = json!({
         "state": review.state,
         "state_label": state_label(&review.state),
@@ -628,8 +666,12 @@ fn standing(review: &Review, time: &TimeDisplay) -> Value {
     });
     if review.state == RESOLVED {
         let back = review.history.last().is_some_and(|entry| entry.action == SAME_OCCURRENCE);
-        let quiet = "No message is sent for it until there is new evidence.";
-        shown["quiet"] = json!(if back { format!("It was back within an hour and counts as the same occurrence. {quiet}") } else { quiet.into() });
+        let covers = kind.zip(review.known.as_ref()).map(|(kind, known)| known.covers(kind)).filter(|covers| !covers.is_empty());
+        let quiet = format!("{}No message is sent for it until there is new evidence.", covers.map(|covers| format!("{covers} ")).unwrap_or_default());
+        shown["quiet"] = json!(if back { format!("It was back within an hour and counts as the same occurrence. {quiet}") } else { quiet });
+    }
+    if let Some(news) = new_evidence(review) {
+        shown["new_evidence"] = json!(news);
     }
     shown
 }
@@ -647,8 +689,8 @@ fn actions(review: &Review, subject: &str) -> Value {
     json!(list)
 }
 
-async fn admin_view(state: &AppState, review: &Review, subject: &str, time: &TimeDisplay) -> Value {
-    let mut shown = standing(review, time);
+async fn admin_view(state: &AppState, review: &Review, kind: Option<AlertKind>, subject: &str, time: &TimeDisplay) -> Value {
+    let mut shown = standing(review, kind, time);
     shown["owner"] = json!(review.owner);
     shown["mine"] = json!(!subject.is_empty() && review.owner_subject == subject);
     shown["revision"] = json!(review.revision);

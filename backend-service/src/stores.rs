@@ -769,6 +769,10 @@ fn with_kind_labels(mut page: Value, viewer: bool) -> Value {
     for row in page["rows"].as_array_mut().into_iter().flatten() {
         let label = row["Key"].as_str().and_then(crate::finding::AlertKind::of_key).map_or("Alert", |(kind, _)| kind.spec().label);
         row["KindLabel"] = json!(label);
+        if let Some(row) = row.as_object_mut() {
+            // Only for comparing (`alert_known`).
+            row.remove("Affected");
+        }
         crate::alert_review::row_view(row, viewer);
         if row["Link"].as_str().is_some_and(|link| crate::finding::link_for_reader(link).is_empty()) {
             row["Link"] = json!("");

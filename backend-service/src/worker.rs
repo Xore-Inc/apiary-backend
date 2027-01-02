@@ -30,6 +30,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::alert_findings as findings;
+use crate::alert_known::Affected;
 use crate::alert_review;
 use crate::alert_windows::{self, Window};
 use crate::audit::AuditEvent;
@@ -315,7 +316,7 @@ fn delivery_lag_seconds(pairs: &[(i64, i64)]) -> Option<i64> {
 }
 
 /// Ports payloads_data.go's humanBytes: binary-prefix size, one decimal.
-fn human_bytes(n: u64) -> String {
+pub(crate) fn human_bytes(n: u64) -> String {
     const UNIT: u64 = 1024;
     if n < UNIT {
         return format!("{n} B");
@@ -566,9 +567,15 @@ impl Notifier {
                     0,
                 )
             });
+            // Before this pass writes what it found over what was known.
+            if existed && self.fields_ready {
+                alert_review::remember(&mut record, &finding);
+            }
             // APIARY#4709: a resolved alert with something new is open again. Not
-            // in the first pass, which sends nothing.
-            let reopened = existed && !mark_only && alert_review::reopen(&mut record, &finding, self.watching_since, chrono::Utc::now());
+            // in the first pass, which sends nothing; the next one compares with
+            // the decision, too.
+            let news = if existed && !mark_only { alert_review::reopen(&mut record, &finding, self.watching_since, chrono::Utc::now()) } else { None };
+            let reopened = news.is_some();
             if existed && !mark_only && !reopened {
                 let absent_after = chrono::Duration::from_std(self.checking_every * 3 / 2).unwrap_or_default().max(chrono::Duration::minutes(3));
                 alert_review::back_within(&mut record, &finding, absent_after, self.watching_since, chrono::Utc::now());
@@ -652,7 +659,10 @@ impl Notifier {
                     }
                     if notify {
                         self.messages.push(Pending {
-                            text: shown.message(),
+                            text: match &news {
+                                Some(news) => format!("{}. {news}", shown.message().trim_end_matches('.')),
+                                None => shown.message(),
+                            },
                             key: key.to_string(),
                             kind: shown.kind,
                             sensors: shown.refs.sensors.clone(),
@@ -813,7 +823,8 @@ impl Notifier {
                 continue;
             }
             let age = meta.modified().ok().and_then(|m| m.elapsed().ok()).unwrap_or_default();
-            let finding = findings::log_stream(&name, &human_bytes(meta.len()), &human_bytes(max_bytes as u64), alert_percent, age);
+            let finding = findings::log_stream(&name, &human_bytes(meta.len()), &human_bytes(max_bytes as u64), alert_percent, age)
+                .affects(Affected { count: Some(meta.len()), ..Default::default() });
             self.observe(finding, mark_only).await;
         }
     }
@@ -827,11 +838,11 @@ impl Notifier {
         if recent_validator_failure(&failure).await {
             self.observe(findings::sandbox_validator(), mark_only).await;
         }
-        let mut results_dirs = vec![env_or("SANDBOX_RESULTS_DIR", "/sandbox-results")];
-        for var in ["WINDOWS_SANDBOX_RESULTS_DIR", "GHOSTS_SANDBOX_RESULTS_DIR"] {
+        let mut results_dirs = vec![("Linux sandbox", env_or("SANDBOX_RESULTS_DIR", "/sandbox-results"))];
+        for (name, var) in [("Windows sandbox", "WINDOWS_SANDBOX_RESULTS_DIR"), ("GHOSTS sandbox", "GHOSTS_SANDBOX_RESULTS_DIR")] {
             let dir = env_or(var, "");
-            if !dir.is_empty() && !results_dirs.contains(&dir) {
-                results_dirs.push(dir);
+            if !dir.is_empty() && !results_dirs.iter().any(|(_, known)| *known == dir) {
+                results_dirs.push((name, dir));
             }
         }
         let mut request_dirs = vec![env_or("SANDBOX_REQUEST_DIR", "/sandbox-requests")];
@@ -842,11 +853,14 @@ impl Notifier {
             }
         }
 
-        let mut failed_jobs = Vec::new();
+        let (mut failed_jobs, mut stopped) = (Vec::new(), Vec::new());
         let (mut merged_state, mut counts, mut any_ok) = (String::new(), (0i64, 0i64, 0i64, 0i64), false);
-        for dir in &results_dirs {
+        for (name, dir) in &results_dirs {
             let Some((state, c, failed)) = read_sandbox_queue_file(dir).await else { continue };
             failed_jobs.extend(failed);
+            if state == "stale" || state == "error" {
+                stopped.push(name.to_string());
+            }
             if !any_ok {
                 merged_state = state;
                 counts = c;
@@ -874,7 +888,8 @@ impl Notifier {
         }
         if merged_state == "stale" || merged_state == "error" {
             let why = if merged_state == "stale" { "It has not reported for more than 10 minutes." } else { "It reports an error." };
-            self.observe(findings::worker_stopped(AlertKind::SandboxWorker, "The sandbox", why, counts.0, counts.1), mark_only).await;
+            let finding = findings::worker_stopped(AlertKind::SandboxWorker, "The sandbox", why, counts.0, counts.1).fact("Stopped", stopped.join(", "));
+            self.observe(finding.affects(Affected { names: stopped, ..Default::default() }), mark_only).await;
         }
         if counts.3 > 0 {
             self.observe(findings::sandbox_failed(counts.3, &failed_jobs), mark_only).await;
@@ -884,9 +899,10 @@ impl Notifier {
     /// A sensor reported downloads in the last 24 hours that never became
     /// payloads: failed-download URLs (never fetched) or missing hashes.
     async fn payload_capture_alerts(&mut self, mark_only: bool) {
-        for row in crate::payload_seen::capture_health(&self.state).await {
-            if row.seen_not_captured > 0 {
-                self.observe(findings::payload_capture(&row), mark_only).await;
+        for row in crate::payload_seen::capture_rows(&self.state).await {
+            // Not for files that may all still be on their way.
+            if row.whole && row.health.seen_not_captured > row.recent.len() as u64 {
+                self.observe(findings::still_arriving(findings::payload_capture(&row.health), &row.recent), mark_only).await;
             }
         }
     }

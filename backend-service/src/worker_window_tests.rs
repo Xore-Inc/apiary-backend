@@ -411,3 +411,159 @@ async fn a_resolved_condition_back_as_the_worker_starts_opens_again() {
         assert_eq!((&record["Review"]["state"], got.lock().unwrap().len()), (&json!("unassigned"), 1), "restart={restart}: {record}");
     }
 }
+
+// apiary-backend#283: what counts as new evidence for a resolved alert.
+
+/// A notifier that has watched for a day.
+fn watching(url: &str, hook: &str) -> Notifier {
+    let mut notifier = test_notifier(&state(url), hook);
+    notifier.watching_since = chrono::Utc::now() - chrono::Duration::days(1);
+    notifier
+}
+
+fn missing(names: std::ops::Range<usize>) -> Finding {
+    let missing: Vec<String> = names.map(|n| format!("{n:064x}")).collect();
+    let n = missing.len() as u64;
+    crate::alert_findings::payload_capture(&crate::payload_seen::PayloadCaptureHealth { sensor: "dionaea".into(), seen_24h: 90, captured_24h: 0, truncated_24h: 0, seen_not_captured: n, state: "gap".into(), missing })
+}
+
+/// The alert resolved by alice as the review endpoint does it.
+fn resolved_now(mut record: Value, decided: chrono::DateTime<chrono::Utc>) -> Value {
+    let known = crate::alert_known::Known::of(&record);
+    record["Review"] = json!({"state": "resolved", "owner": "alice", "occurrence": 1, "revision": 1, "since": decided, "known": known,
+        "history": [{"action": "resolve", "by": "alice", "reason": "seen", "at": decided, "occurrence": 1, "silenced": true}]});
+    record
+}
+
+#[tokio::test]
+async fn other_things_affected_open_a_resolved_condition_once_and_say_what_is_new() {
+    // As the endpoint writes it, and as a version before this one did.
+    for kept in [true, false] {
+        let store = Store::start().await;
+        let (hook, got) = webhook(200).await;
+        let mut notifier = watching(&store.url, &hook);
+        pass(&mut notifier, &[missing(0..30)]).await;
+        let key = missing(0..1).key();
+        let mut record = resolved_now(store.get(ALERT_INDEX, &key), chrono::Utc::now());
+        if !kept {
+            record["Review"].as_object_mut().unwrap().remove("known");
+        }
+        store.put(ALERT_INDEX, &key, record);
+
+        // The same, a part of them, another ten of them first, all again.
+        let mut turned = missing(0..30);
+        turned.affected.as_mut().unwrap().names.reverse();
+        for same in [missing(0..30), missing(0..3), turned, missing(20..30), missing(0..30)] {
+            pass(&mut notifier, &[same]).await;
+        }
+        assert_eq!((store.get(ALERT_INDEX, &key)["Review"]["state"].as_str(), got.lock().unwrap().len()), (Some("resolved"), 1));
+
+        // Another file, though no more of them than before; then more by and by.
+        for more in [missing(1..31), missing(1..32), missing(1..60)] {
+            pass(&mut notifier, &[more]).await;
+        }
+        let record = store.get(ALERT_INDEX, &key);
+        assert_eq!((record["Review"]["state"].as_str(), record["Review"]["occurrence"].as_u64()), (Some("unassigned"), Some(2)));
+        let sent = got.lock().unwrap().clone();
+        let news = format!("New since it was resolved: 1 other download is missing, namely {:064x}; 30 missing downloads now, 30 then.", 30);
+        assert!(sent.len() == 2 && sent[1].ends_with(&news), "{sent:?}");
+        assert_eq!(record["Review"]["history"][1]["reason"], json!(news));
+    }
+}
+
+#[tokio::test]
+async fn a_restart_between_the_decision_and_the_growth_hides_nothing() {
+    let store = Store::start().await;
+    let (hook, got) = webhook(200).await;
+    let mut notifier = watching(&store.url, &hook);
+    pass(&mut notifier, &[missing(0..1)]).await;
+    let key = missing(0..1).key();
+    store.put(ALERT_INDEX, &key, resolved_now(store.get(ALERT_INDEX, &key), chrono::Utc::now()));
+
+    // A new worker; its first pass only marks, and finds forty.
+    let mut notifier = test_notifier(&state(&store.url), &hook);
+    notifier.fields_ready = true;
+    notifier.observe(missing(0..40), true).await;
+    assert_eq!(store.get(ALERT_INDEX, &key)["Affected"]["count"], 40);
+    for _ in 0..3 {
+        pass(&mut notifier, &[missing(0..40)]).await;
+    }
+    let sent = got.lock().unwrap().clone();
+    assert!(sent.len() == 2 && sent[1].contains("39 other downloads are missing, among them") && sent[1].ends_with("40 missing downloads now, 1 then."), "{sent:?}");
+}
+
+/// Slow growth is measured against the decision, and sends one message.
+#[tokio::test]
+async fn growth_in_small_steps_sends_one_message() {
+    let store = Store::start().await;
+    let (hook, got) = webhook(200).await;
+    let mut notifier = watching(&store.url, &hook);
+    let rejected = crate::alert_findings::dead_letters;
+    pass(&mut notifier, &[rejected(100)]).await;
+    let key = rejected(1).key();
+    store.put(ALERT_INDEX, &key, resolved_now(store.get(ALERT_INDEX, &key), chrono::Utc::now()));
+    let mut opened_at = None;
+    for count in 101..200 {
+        pass(&mut notifier, &[rejected(count)]).await;
+        if opened_at.is_none() && got.lock().unwrap().len() > 1 {
+            opened_at = Some(count);
+        }
+    }
+    assert_eq!((opened_at, got.lock().unwrap().len()), (Some(150), 2));
+}
+
+/// A decision that gets in between the reading and the writing of a pass: the
+/// pass finds something nobody had seen when deciding.
+#[tokio::test]
+async fn a_decision_during_a_pass_loses_neither() {
+    let store = Store::start().await;
+    let (hook, got) = webhook(200).await;
+    let mut notifier = watching(&store.url, &hook);
+    pass(&mut notifier, &[missing(0..1)]).await;
+    let url = store.meddled(ALERT_INDEX, "payload-capture:dionaea", |record| resolved_now(record, chrono::Utc::now())).await;
+    let mut notifier = watching(&url, &hook);
+    pass(&mut notifier, &[missing(0..1)]).await;
+    assert_eq!((store.get(ALERT_INDEX, &missing(0..1).key())["Review"]["state"].as_str(), got.lock().unwrap().len()), (Some("resolved"), 1), "the same as it knew");
+
+    let url = store.meddled(ALERT_INDEX, "payload-capture:dionaea", |mut record| {
+        record["Review"] = Value::Null;
+        resolved_now(record, chrono::Utc::now())
+    }).await;
+    let mut notifier = watching(&url, &hook);
+    pass(&mut notifier, &[missing(0..2)]).await;
+    let record = store.get(ALERT_INDEX, &missing(0..1).key());
+    assert_eq!((record["Review"]["state"].as_str(), record["Review"]["history"][0]["by"].as_str(), got.lock().unwrap().len()), (Some("unassigned"), Some("alice"), 2));
+}
+
+/// An event from before the decision that was stored after it. No record says
+/// when it was stored; the alert knows which events it had.
+#[tokio::test]
+async fn an_event_stored_after_the_decision_opens_it_whatever_its_time() {
+    for (seconds_before, kept) in [(30i64, true), (30, false), (-30, true)] {
+        let store = Store::start().await;
+        let (hook, got) = webhook(200).await;
+        let mut notifier = watching(&store.url, &hook);
+        let hit = |id: &str, at: chrono::DateTime<chrono::Utc>| json!({"_id": id, "_index": "honeypot-x", "_source": {"@timestamp": at.to_rfc3339(), "event": {"sensor": "conpot"}, "honeypot": {"canonical_command": "write coil 17", "canonical_severity": "high"}}});
+        let decided = chrono::Utc::now() - chrono::Duration::minutes(5);
+        let first = hit("e1", decided - chrono::Duration::hours(1));
+        let of = |hits: &[&Value]| crate::alert_findings::ot_command("203.0.113.9", "conpot", hits);
+        let key = of(&[&first]).key();
+        pass(&mut notifier, &[of(&[&first])]).await;
+        let mut record = resolved_now(store.get(ALERT_INDEX, &key), decided);
+        if !kept {
+            record["Review"].as_object_mut().unwrap().remove("known");
+        }
+        store.put(ALERT_INDEX, &key, record);
+        pass(&mut notifier, &[of(&[&first])]).await;
+        assert_eq!(got.lock().unwrap().len(), 1, "the same event");
+
+        let second = hit("e2", decided - chrono::Duration::seconds(seconds_before));
+        pass(&mut notifier, &[of(&[&second, &first])]).await;
+        pass(&mut notifier, &[of(&[&second, &first])]).await;
+        let sent = got.lock().unwrap().clone();
+        let news = if seconds_before > 0 { "New since it was resolved: 1 control command from before the decision, which was stored too late to be on the alert." } else { "New since it was resolved: 1 control command." };
+        assert!(sent.len() == 2 && sent[1].ends_with(news), "{sent:?}");
+        let reason = store.get(ALERT_INDEX, &key)["Review"]["history"][1]["reason"].to_string();
+        assert!(!reason.contains("coil") && !reason.contains("203.0.113.9"), "{reason}");
+    }
+}
