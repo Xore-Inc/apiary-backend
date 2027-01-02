@@ -359,8 +359,8 @@ async fn elasticsearch_itself_is_understood() {
     let before = stored().await;
     assert_eq!(before.len(), 16, "every page: {before:?}");
     let kept = |index: &'static str, query: Value| {
-        let found = state.es.search_complete(&[index], json!({"size": 1, "query": query}));
-        async move { found.await.unwrap()["hits"]["total"]["value"].as_u64().unwrap() }
+        let es = state.es.clone();
+        async move { es.search_complete(&[index], json!({"size": 1, "query": query})).await.unwrap()["hits"]["total"]["value"].as_u64().unwrap() }
     };
     for index in ["attack-rollup-v1", "geo-rollup-v1", "dashboard-port-demand-v1"] {
         state.es.refresh(index).await.unwrap();
