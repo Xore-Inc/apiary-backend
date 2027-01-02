@@ -95,7 +95,7 @@ fn search(docs: &BTreeMap<(String, String), (Value, i64)>, indices: &str, body: 
     // A test says a shard failed by writing ("failed-shard", index).
     let failed = u64::from(docs.keys().any(|(kind, index)| kind == "failed-shard" && indices.contains(index.as_str())));
     axum::Json(json!({"took": 1, "timed_out": false, "_shards": {"total": 1 + failed, "successful": 1, "failed": failed},
-        "hits": {"total": {"value": total, "relation": "eq"}, "hits": hits}, "aggregations": {"held": {"buckets": buckets}}}))
+        "hits": {"total": {"value": total, "relation": "eq"}, "hits": hits}, "aggregations": {"held": {"buckets": buckets}, "tokens": {"buckets": []}}}))
     .into_response()
 }
 

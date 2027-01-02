@@ -17708,7 +17708,7 @@
                 "schema": {}
               }
             },
-            "description": "{window, sensors: [{sensor, events, last_seen, kind, what, protocols, ports: [{proto, port}], ingress}]}: every sensor with events in the window, busiest first, described by its add-on manifest (empty values when no manifest describes it)."
+            "description": "{window, sensors: [{sensor, events, last_seen, kind, what, protocols, ports: [{proto, port}], ingress}]}: every sensor with events in the window, busiest first, described by its add-on manifest (empty values when no manifest describes it). coverage as in the overview; additional: {state, comparable, reasons?, as_of?}: whether the last read of the additional sensors' descriptions worked, and when those shown were read."
           },
           "401": {
             "content": {
@@ -17867,7 +17867,7 @@
                 "schema": {}
               }
             },
-            "description": "Success."
+            "description": "The overview, with coverage: {state: complete|partial, comparable, reasons?: [{code: shards_failed|timed_out|ended_early|unconfirmed|parts_missing, text}], missing?: [part]}. A part that did not come is null or empty and named in missing; only with state complete is a 0 a 0. Set the numbers against another period only if comparable."
           },
           "400": {
             "content": {

@@ -84,7 +84,11 @@ async fn answer(
     }
     if path.ends_with("/_search") {
         stub.seen.lock().unwrap().searches.push(path);
-        return axum::Json(stub.answer.clone()).into_response();
+        let mut answer = stub.answer.clone();
+        if answer["aggregations"] == AS_ASKED {
+            answer["aggregations"] = crate::es::whole_answer(&serde_json::from_slice(&body).unwrap(), 1)["aggregations"].take();
+        }
+        return axum::Json(answer).into_response();
     }
     (
         StatusCode::NOT_FOUND,
@@ -126,6 +130,9 @@ pub(crate) fn state_at(url: &str) -> AppState {
         observability: Arc::new(obs::Obs::new(String::new())),
     }
 }
+
+/// In the place of `aggregations`: one of each that the search asks for.
+const AS_ASKED: &str = "as asked";
 
 fn searches(stub: &Stub) -> Vec<String> {
     stub.seen.lock().unwrap().searches.clone()
@@ -374,13 +381,13 @@ async fn page_refresh_precedes_bucket_work_and_coverage_consumes_the_budget() {
 
 #[tokio::test]
 async fn the_worker_stores_complete_answers_and_skips_partial_ones() {
-    let (state, stub) = state_with(HashMap::new(), es_answer(json!({"x": {"value": 1}}))).await;
+    let (state, stub) = state_with(HashMap::new(), es_answer(json!(AS_ASKED))).await;
     page_rollup::write_cycle(&state).await;
     let pages = stub.seen.lock().unwrap().writes.len();
     assert_eq!(pages, searches(&stub).len(), "one write per page searched");
     assert!(pages >= 16);
 
-    let mut partial = es_answer(json!({"x": {"value": 1}}));
+    let mut partial = es_answer(json!(AS_ASKED));
     partial["_shards"]["failed"] = json!(1);
     let (state, stub) = state_with(HashMap::new(), partial).await;
     page_rollup::write_cycle(&state).await;
@@ -395,7 +402,7 @@ async fn the_worker_stores_complete_answers_and_skips_partial_ones() {
 /// page whose refresh failed keeps its old snapshot for the freshness watch.
 #[tokio::test]
 async fn the_worker_removes_the_documents_of_pages_it_no_longer_has() {
-    let mut partial = es_answer(json!({"x": {"value": 1}}));
+    let mut partial = es_answer(json!(AS_ASKED));
     partial["_shards"]["failed"] = json!(1);
     let (state, stub) = state_with(HashMap::new(), partial).await;
     page_rollup::write_cycle(&state).await;

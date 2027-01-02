@@ -13,8 +13,11 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, LazyLock, RwLock};
 use std::time::Duration;
 
+use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+
+use crate::es::Coverage;
 
 static CATALOG: LazyLock<HashMap<String, Value>> = LazyLock::new(|| {
     let doc: Value =
@@ -190,21 +193,81 @@ fn replace_additions(rows: &[Value]) {
     *STORED_MESSAGE_PORTS.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(ports));
 }
 
+/// More rows than this are not read: the list then counts as unreadable.
+const ADDITIONS_MOST: usize = 10_000;
+const ADDITIONS_PAGE: u64 = 200;
+
+/// When the rows in use were read, and whether the newest attempt failed.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct LastRead {
+    at: Option<DateTime<Utc>>,
+    failed: bool,
+}
+
+static LAST_READ: RwLock<LastRead> = RwLock::new(LastRead { at: None, failed: false });
+
+/// How current the descriptions of additional sensors are.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Additional {
+    #[serde(flatten)]
+    pub coverage: Coverage,
+    /// When the descriptions in use were read. Absent before the first time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub as_of: Option<String>,
+}
+
+pub(crate) fn additional() -> Additional {
+    additional_at(*LAST_READ.read().unwrap_or_else(|poisoned| poisoned.into_inner()), Utc::now())
+}
+
+fn additional_at(last: LastRead, now: DateTime<Utc>) -> Additional {
+    let coverage = match last {
+        LastRead { at: Some(_), failed: false } => Coverage::complete(),
+        LastRead { at: Some(at), failed: true } => {
+            let minutes = (now - at).num_minutes().max(0);
+            let age = if minutes == 1 { "1 minute".to_string() } else { format!("{minutes} minutes") };
+            Coverage::unavailable(format!("The list of additional sensors could not be read. The one in use is {age} old."))
+        }
+        LastRead { at: None, .. } => Coverage::unavailable("The list of additional sensors was not read yet.".into()),
+    };
+    Additional { coverage, as_of: last.at.map(|at| at.to_rfc3339_opts(SecondsFormat::Secs, true)) }
+}
+
+/// Takes over what was read. Only a whole list replaces the one in use, and with
+/// it the ports whose messages are withheld; a failed read changes neither.
+fn take(read: anyhow::Result<Vec<Value>>, now: DateTime<Utc>) {
+    let mut last = LAST_READ.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+    match read {
+        Ok(rows) => {
+            replace_additions(&rows);
+            *last = LastRead { at: Some(now), failed: false };
+        }
+        Err(error) => {
+            if !last.failed {
+                tracing::warn!(%error, as_of = ?last.at, "additional sensor rows not read, the former ones stay");
+            }
+            last.failed = true;
+        }
+    }
+}
+
 /// Keep the installation's own rows current. Without the index there are none;
 /// a failed read keeps what was read before.
 pub fn spawn_additions(state: crate::AppState) {
     tokio::spawn(async move {
         loop {
-            match state.es.search_index(&[ADDITIONS_INDEX], json!({"size": 200, "query": {"match_all": {}}})).await {
-                Ok(found) => {
-                    let rows: Vec<Value> = found["hits"]["hits"].as_array().into_iter().flatten().map(|hit| hit["_source"].clone()).collect();
-                    replace_additions(&rows);
-                }
-                Err(error) => tracing::debug!(%error, "no additional sensor rows read"),
-            }
+            take(read_additions(&state.es).await, Utc::now());
             tokio::time::sleep(ADDITIONS_EVERY).await;
         }
     });
+}
+
+/// Every stored row, or an error.
+pub(crate) async fn read_additions(es: &crate::es::Es) -> anyhow::Result<Vec<Value>> {
+    // None of the index's fields is indexed, so the order is that of the shard.
+    let body = json!({"query": {"match_all": {}}, "sort": [{"_shard_doc": "asc"}]});
+    let rows = es.every_row(&[ADDITIONS_INDEX], body, ADDITIONS_PAGE, ADDITIONS_MOST).await?;
+    Ok(rows.into_iter().map(|mut hit| hit["_source"].take()).collect())
 }
 
 fn row(sensor: &str) -> Option<Value> {
@@ -334,8 +397,41 @@ mod tests {
         assert!(cowrie.get("nameLabel").is_none());
     }
 
+    /// For the tests that change the list in use.
+    static LIST_IN_USE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn a_failed_read_keeps_the_list_and_the_ports_and_says_how_old_they_are() {
+        let _alone = LIST_IN_USE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let ports = || STORED_MESSAGE_PORTS.read().unwrap().clone().map(|ports| ports.iter().copied().collect::<Vec<_>>());
+        let now = Utc::now();
+        *STORED_MESSAGE_PORTS.write().unwrap() = None;
+        take(Err(anyhow::anyhow!("in part")), now);
+        assert_eq!(ports(), None, "not read is not the same as none");
+        assert_eq!(additional().coverage.state, crate::es::answer::State::Unavailable);
+
+        // A port the pinned list has too, so that other tests see no change.
+        let row = json!({"id": "example-notes", "kind": "Notes", "what": "Notes", "ports": [{"port": 5070, "proto": "tcp"}],
+            "columns": [{"header": "text", "field": "content"}]});
+        take(Ok(vec![row]), now);
+        assert_eq!((about("example-notes")["kind"].clone(), ports()), (json!("Notes"), Some(vec![5070])));
+        assert_eq!(serde_json::to_value(additional()).unwrap(), json!({"state": "complete", "comparable": true, "as_of": now.to_rfc3339_opts(SecondsFormat::Secs, true)}));
+
+        take(Err(anyhow::anyhow!("in part")), now + chrono::Duration::minutes(5));
+        assert_eq!((about("example-notes")["kind"].clone(), ports()), (json!("Notes"), Some(vec![5070])));
+        let last = *LAST_READ.read().unwrap();
+        let said = serde_json::to_value(additional_at(last, now + chrono::Duration::minutes(12))).unwrap();
+        assert_eq!((&said["state"], &said["as_of"]), (&json!("unavailable"), &json!(now.to_rfc3339_opts(SecondsFormat::Secs, true))));
+        assert!(said["reasons"][0]["text"].as_str().unwrap().contains("12 minutes old"), "{said}");
+
+        // A whole list without rows is one: the sensors were removed.
+        take(Ok(Vec::new()), now);
+        assert_eq!((about("example-notes")["kind"].clone(), ports()), (json!(""), Some(Vec::new())));
+    }
+
     #[test]
     fn a_stored_row_describes_a_sensor_of_an_additional_source() {
+        let _alone = LIST_IN_USE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         replace_additions(&[
             json!({"id": "example-banner", "kind": "Banner", "what": "A banner", "columns": [{"header": "event", "field": "event"}]}),
             json!({"id": "cowrie", "kind": "not this one", "what": "not this one"}),

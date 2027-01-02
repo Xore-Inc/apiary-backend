@@ -36,9 +36,10 @@
 //!
 //! Same house rules as the other rollups: one deterministic id per page,
 //! disposable (delete the index and the next cycle rebuilds it), and the
-//! live query stays the fallback. A snapshot older than [`max_age`] (three
-//! default cycles), from a different [`SCHEMA`], from a run with failed
-//! shards, or of a different request than the reader would send itself
+//! live query stays the fallback. Only a whole answer (`es::Whole`, #106) is
+//! stored; anything less leaves the former snapshot as it is, with its age. A
+//! snapshot older than [`max_age`] (three
+//! default cycles), from a different [`SCHEMA`], or of a different request than the reader would send itself
 //! (`request`, see [`fingerprint`]) is never served, so a stopped worker
 //! degrades to the old live behaviour rather than to old data. The sources
 //! page was one of them until it got a document per address (`source_rows.rs`,
@@ -53,6 +54,7 @@ use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use crate::es::{Answer, Whole};
 use crate::AppState;
 
 pub const INDEX: &str = "page-rollup-v1";
@@ -149,7 +151,7 @@ fn fingerprint(page: &Page) -> String {
     Sha256::digest(request.to_string().as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn document(page: &Page, generated_at: DateTime<Utc>, result: &Value, elapsed_ms: i64) -> Value {
+fn document(page: &Page, generated_at: DateTime<Utc>, result: &Whole, elapsed_ms: i64) -> Value {
     let mut answer = json!({
         "aggregations": result["aggregations"],
         "hits": {"total": result["hits"]["total"]},
@@ -178,16 +180,7 @@ fn document(page: &Page, generated_at: DateTime<Utc>, result: &Value, elapsed_ms
 /// handler tests' stand-in Elasticsearch.
 #[cfg(test)]
 pub(crate) fn snapshot_doc(id: &str, generated_at: DateTime<Utc>, result: &Value) -> Value {
-    document(&find(id).expect("known page"), generated_at, result, 0)
-}
-
-/// A complete answer: Elasticsearch reports partial results (a failed
-/// shard, a timeout) as success, which a live request could not avoid but a
-/// snapshot that is served for minutes should not keep.
-fn complete(result: &Value) -> bool {
-    result["aggregations"].is_object()
-        && !result["timed_out"].as_bool().unwrap_or(false)
-        && result["_shards"]["failed"].as_u64().unwrap_or(0) == 0
+    document(&find(id).expect("known page"), generated_at, &result.clone().into(), 0)
 }
 
 fn generated_at(doc: &Value) -> Option<DateTime<Utc>> {
@@ -283,20 +276,23 @@ pub async fn write_cycle(state: &AppState) {
         let queue_ms = cycle.elapsed().as_millis() as u64;
         let started = Utc::now();
         let clock = std::time::Instant::now();
-        let answer = state.es.search_index(page.indices, page.body.clone()).await;
+        let answer = state.es.ask(page.indices, page.body.clone()).await;
         let elapsed_ms = clock.elapsed().as_millis() as i64;
         let result = match answer {
-            Ok(result) if complete(&result) => result,
-            Ok(result) => {
+            Answer::Complete(result) if result.no_index() => {
+                tracing::debug!(page = page.id, "page rollup: no index to read, nothing stored");
+                continue;
+            }
+            Answer::Complete(result) => result,
+            Answer::Partial(part) => {
+                let (result, gaps) = part.into_found();
                 tracing::warn!(
-                    page = page.id, queue_ms, elapsed_ms, partial = true, took_ms = %result["took"],
-                    timed_out = %result["timed_out"],
-                    failed_shards = %result["_shards"]["failed"],
+                    page = page.id, queue_ms, elapsed_ms, partial = true, took_ms = %result["took"], ?gaps,
                     "page rollup: partial answer, previous snapshot kept"
                 );
                 continue;
             }
-            Err(error) => {
+            Answer::NotAvailable(error) => {
                 tracing::warn!(%error, page = page.id, queue_ms, elapsed_ms, "page rollup query failed");
                 continue;
             }
@@ -340,7 +336,7 @@ mod tests {
         let page = find(FACETS_EVENTS).unwrap();
         let mut live = answer();
         live["aggregations"]["sensors"] = json!({"buckets":[],"sum_other_doc_count":12,"doc_count_error_upper_bound":3});
-        let cached = usable(&document(&page,now,&live,9000),&page,now).unwrap();
+        let cached = usable(&document(&page,now,&live.clone().into(),9000),&page,now).unwrap();
         let parse = |v| crate::facets::parse_facets("events",v,&Value::Null);
         assert_eq!(parse(&live),parse(&cached));
     }
@@ -348,7 +344,7 @@ mod tests {
     #[test]
     fn a_stored_answer_reads_back_as_its_aggregations_and_total() {
         let page = ja4l();
-        let doc = document(&page, at("2026-11-07T22:00:00Z"), &answer(), 9100);
+        let doc = document(&page, at("2026-11-07T22:00:00Z"), &answer().into(), 9100);
         assert_eq!(doc["page"], JA4L_FINGERPRINTS);
         assert_eq!(doc["took_ms"], 9000);
         assert_eq!(doc["elapsed_ms"], 9100);
@@ -366,7 +362,7 @@ mod tests {
     #[test]
     fn only_a_recent_snapshot_of_this_schema_is_served() {
         let page = find(SOURCE_HEALTH).unwrap();
-        let doc = document(&page, at("2026-11-07T22:00:00Z"), &answer(), 1);
+        let doc = document(&page, at("2026-11-07T22:00:00Z"), &answer().into(), 1);
         // Up to three cycles old, and a writer clock a little ahead.
         assert!(usable(&doc, &page, at("2026-11-07T22:15:00Z")).is_some());
         assert!(usable(&doc, &page, at("2026-11-07T21:59:30Z")).is_some());
@@ -397,7 +393,7 @@ mod tests {
     #[test]
     fn a_snapshot_of_another_request_is_not_served() {
         let page = find(SOURCE_HEALTH).unwrap();
-        let doc = document(&page, at("2026-11-07T22:00:00Z"), &answer(), 1);
+        let doc = document(&page, at("2026-11-07T22:00:00Z"), &answer().into(), 1);
         let now = at("2026-11-07T22:01:00Z");
         // Written for another page: the fingerprint differs.
         assert!(usable(&doc, &ja4l(), now).is_none());
@@ -412,18 +408,6 @@ mod tests {
         let mut unsigned = doc;
         unsigned["request"] = Value::Null;
         assert!(usable(&unsigned, &page, now).is_none());
-    }
-
-    #[test]
-    fn partial_answers_are_not_stored() {
-        assert!(complete(&answer()));
-        let mut failed = answer();
-        failed["_shards"]["failed"] = json!(1);
-        assert!(!complete(&failed));
-        let mut timed_out = answer();
-        timed_out["timed_out"] = json!(true);
-        assert!(!complete(&timed_out));
-        assert!(!complete(&json!({"error": {"type": "search_phase_execution_exception"}})));
     }
 
     #[test]
@@ -475,7 +459,7 @@ mod tests {
         let ips = crate::dashboard::override_self_ips("192.0.2.1");
         let writer = find(OVERVIEW_MAIN).unwrap();
         let now = Utc::now();
-        let doc = document(&writer, now, &answer(), 1);
+        let doc = document(&writer, now, &answer().into(), 1);
         ips.set("192.0.2.2");
         assert!(usable(&doc, &find(OVERVIEW_MAIN).unwrap(), now).is_none());
         assert!(matching(OVERVIEW_MAIN, writer.indices, &writer.body).is_none());
