@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
+use crate::alert_known::{Affected, Listed, UNNAMED};
 use crate::events::{any_of, suricata_noise_exclusion, SESSION_FIELDS};
 use crate::entity_details::FileNames;
 use crate::finding::{is_sha256, page, AlertKind, EventFilter, EventRef, Finding, Kind, Part};
@@ -33,7 +34,7 @@ fn plural(count: u64, one: &str, many: &str) -> String {
 }
 
 /// "2 h 23 min", "4 min", "50 s".
-fn span(seconds: u64) -> String {
+pub fn span(seconds: u64) -> String {
     match (seconds / 86400, seconds % 86400 / 3600, seconds % 3600 / 60, seconds) {
         (0, 0, 0, seconds) => format!("{seconds} s"),
         (0, 0, minutes, _) => format!("{minutes} min"),
@@ -42,6 +43,11 @@ fn span(seconds: u64) -> String {
         (days, 0, ..) => format!("{days} d"),
         (days, hours, ..) => format!("{days} d {hours} h"),
     }
+}
+
+/// A condition that is only counted.
+fn amount(count: u64) -> Affected {
+    Affected { count: Some(count), ..Default::default() }
 }
 
 /// "payload-deployment" as words, with a capital.
@@ -103,13 +109,20 @@ pub struct SensorDays {
 pub fn activity_spike(last: u64, before: u64, percent: i64, mut sensors: Vec<SensorDays>, from: String, to: String) -> Finding {
     sensors.retain(|days| days.last > days.before);
     sensors.sort_by_key(|days| std::cmp::Reverse(days.last - days.before));
+    // A quarter of the rise makes a sensor part of the peak; one that had a
+    // tenth of it is no surprise later.
+    let risen: u64 = sensors.iter().map(|days| days.last - days.before).sum();
+    let share = |days: &SensorDays| (days.last - days.before) * 100 / risen.max(1);
+    let with_share = |from: u64, to: u64| sensors.iter().filter(|days| (from..to).contains(&share(days))).map(|days| days.sensor.clone()).collect();
+    let affected = Affected { names: with_share(25, 101), minor: with_share(10, 25), count: Some(last), ..Default::default() };
     let mut finding = Finding::new(AlertKind::ActivitySpike, "")
         .says(
             format!("{percent}% more events than the day before"),
             format!("{} in the last 24 hours, {} in the 24 hours before. Reported from 100% more.", plural(last, "event", "events"), crate::display::count(before)),
         )
         .filter(EventFilter { from, to, ..Default::default() })
-        .counted(last, "events in 24 hours");
+        .counted(last, "events in 24 hours")
+        .affects(affected);
     if let Some(top) = sensors.first() {
         finding = finding.link(page::sensor(&top.sensor));
     }
@@ -138,6 +151,7 @@ pub fn dead_letters(count: u64) -> Finding {
         "This is the number of the last 24 hours. Rejected events are missing from every page and every count.".into(),
     )
     .link("/dead-letters")
+    .affects(amount(count))
     .counted(count, "events rejected in 24 hours")
     .fact("Rejected in 24 hours", count)
     .missing(Part::Events, "Only administrators can read the rejected events, on the dead letters page.")
@@ -666,6 +680,7 @@ pub fn handoff(kind: AlertKind, what: &str, waiting: i64, oldest: Duration) -> F
         format!("Requests to {what} are not being picked up"),
         format!("{} waiting, the oldest for {}.", plural(waiting.max(0) as u64, "request is", "requests are"), span(oldest.as_secs())),
     )
+    .affects(amount(waiting.max(0) as u64))
     .fact("Waiting", waiting)
     .fact("Oldest", span(oldest.as_secs()))
 }
@@ -678,6 +693,7 @@ pub fn worker_stopped(kind: AlertKind, what: &str, why: &str, queued: i64, runni
 pub fn queue_failed(kind: AlertKind, what: &str, failed: i64) -> Finding {
     let jobs = plural(failed.max(0) as u64, "job has", "jobs have");
     platform(kind, "", format!("{jobs} failed in {what}"), format!("{jobs} the state \"failed\" in the queue and got no result."))
+        .affects(amount(failed.max(0) as u64))
         .fact("Failed", failed)
         .missing(Part::Records, "The queue's status says how many failed, not which.")
 }
@@ -685,6 +701,11 @@ pub fn queue_failed(kind: AlertKind, what: &str, failed: i64) -> Finding {
 /// The sandbox's failed jobs, with the files its status names.
 pub fn sandbox_failed(failed: i64, jobs: &[Value]) -> Finding {
     let mut finding = queue_failed(AlertKind::SandboxFailed, "the sandbox", failed);
+    // The same file requested again is another job. The status names the
+    // newest jobs only.
+    let names: Vec<String> = jobs.iter().filter(|job| is_sha256(text(&job["sha256"]))).map(|job| format!("{} {}", text(&job["requested_at"]), text(&job["sha256"]))).collect();
+    let listed = if (names.len() as i64) < failed { Listed::Newest } else { Listed::All };
+    finding = finding.affects(Affected { names, listed, count: Some(failed.max(0) as u64), ..Default::default() });
     for job in jobs {
         let sha = text(&job["sha256"]);
         finding = finding.file(sha, "");
@@ -713,11 +734,22 @@ pub fn payload_capture(row: &PayloadCaptureHealth) -> Finding {
         .fact("Not captured", row.seen_not_captured)
         .fact("Files seen", row.seen_24h)
         .fact("Files captured", row.captured_24h);
-    for hash in &row.missing {
+    let files: Vec<&String> = row.missing.iter().filter(|name| !name.starts_with(UNNAMED)).collect();
+    for hash in files.iter().take(10) {
         // Dionaea names a file by its MD5, which is no file reference.
         finding = if is_sha256(hash) { finding.file(hash, "") } else { finding.fact("Missing file (MD5)", hash) };
     }
-    finding.missing_unless_set(Part::Files, if row.missing.is_empty() { "These downloads failed, so the files have no checksum." } else { "The sensor names these files by their MD5." })
+    finding = finding.affects(Affected { names: row.missing.clone(), count: Some(row.seen_not_captured), ..Default::default() });
+    finding.missing_unless_set(Part::Files, if files.is_empty() { "These downloads failed, so the files have no checksum." } else { "The sensor names these files by their MD5." })
+}
+
+/// Says of which missing files it is too early to tell: they do not open a
+/// resolved alert by themselves.
+pub fn still_arriving(mut finding: Finding, recent: &[String]) -> Finding {
+    if let Some(affected) = finding.affected.as_mut() {
+        (affected.minor, affected.names) = std::mem::take(&mut affected.names).into_iter().partition(|name| recent.contains(name));
+    }
+    finding
 }
 
 pub fn ghidra_error(ghidra: &Value) -> Finding {
@@ -786,6 +818,11 @@ pub fn filebeat_loss(failed: i64, dropped: i64, active: i64) -> Finding {
         "Filebeat could not deliver some events".into(),
         format!("Since its start {failed} deliveries failed and {dropped} events were dropped. Failed ones are usually sent again."),
     )
+    .affects(Affected {
+        names: [("failed deliveries", failed), ("dropped events", dropped)].into_iter().filter(|(_, count)| *count > 0).map(|(name, _)| name.to_string()).collect(),
+        count: Some(failed.max(0).saturating_add(dropped.max(0)) as u64),
+        ..Default::default()
+    })
     .link("/source-health")
     .fact("Failed", failed)
     .fact("Dropped", dropped)
@@ -799,6 +836,8 @@ pub fn ingest_lag(feed: &str, stalls: &[String], checked: usize) -> Finding {
         format!("The feed {feed} has stopped or slowed down"),
         format!("{} of {checked} indices: {}.", stalls.len(), stalls.join("; ")),
     )
+    // A stall begins with the name of its index; the rest changes every time.
+    .affects(Affected { names: stalls.iter().filter_map(|stall| stall.split_whitespace().next()).map(String::from).collect(), ..Default::default() })
     .link("/source-health");
     for stall in stalls {
         finding = finding.fact("Index", stall);
@@ -814,6 +853,7 @@ pub fn delivery_lag(seconds: u64, sampled: usize, limit: Duration) -> Finding {
         format!("Events arrive {lag} late"),
         format!("That is the middle value of the newest {sampled} events. Reported from {}.", span(limit.as_secs())),
     )
+    .affects(amount(seconds))
     .link("/source-health")
     .fact("Delay", lag)
     .fact("Events checked", sampled)

@@ -16,12 +16,13 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::alert_known::Affected;
 use crate::services_control::urlencode;
 
 /// Raised when stored references have to be built again.
 pub const REFS_VERSION: u64 = 2;
 
-const MAX_EVENTS: usize = 20;
+pub const MAX_EVENTS: usize = 20;
 const MAX_FEW: usize = 10;
 const MAX_MANY: usize = 20;
 const MAX_FACTS: usize = 12;
@@ -464,6 +465,9 @@ pub struct Finding<K = AlertKind> {
     /// Whether title and reason change from pass to pass, so that they are
     /// written anew when the looked-up references stay.
     pub text_moves: bool,
+    /// What a condition affects at present, for a kind that is compared by it
+    /// with the time it was resolved (`alert_known`).
+    pub affected: Option<Affected>,
 }
 
 pub const SEVERITIES: &[&str] = &["critical", "high", "medium", "low", "info"];
@@ -523,6 +527,7 @@ impl<K: Kind> Finding<K> {
             looked_up_for: String::new(),
             looked_up: false,
             text_moves: false,
+            affected: None,
         }
     }
 
@@ -544,6 +549,7 @@ impl<K: Kind> Finding<K> {
             looked_up_for: self.looked_up_for,
             looked_up: self.looked_up,
             text_moves: self.text_moves,
+            affected: self.affected,
         }
     }
 
@@ -563,6 +569,11 @@ impl<K: Kind> Finding<K> {
             self.severity = severity;
             self.severity_from = from.into();
         }
+        self
+    }
+
+    pub fn affects(mut self, affected: Affected) -> Self {
+        self.affected = Some(affected);
         self
     }
 
@@ -865,6 +876,7 @@ impl Finding {
             "EventCountOf": self.event_count_of,
             "Refs": self.refs,
             "RefsVersion": REFS_VERSION,
+            "Affected": self.affected.as_ref().map(Affected::kept),
             // Null: nothing to look up. Empty: not looked up yet.
             "LookedUpFor": (!self.looked_up_for.is_empty()).then_some(if self.looked_up { self.looked_up_for.as_str() } else { "" }),
         })
@@ -889,6 +901,7 @@ impl Finding {
             looked_up_for: text("LookedUpFor"),
             looked_up: !text("LookedUpFor").is_empty(),
             text_moves: false,
+            affected: serde_json::from_value(record["Affected"].clone()).ok().flatten(),
         })
     }
 }
@@ -973,6 +986,7 @@ pub fn alert_mapping() -> Value {
         // APIARY#4709: who is looking at the alert, and the history of it.
         "Review": crate::alert_review::mapping(),
         "LastHeldBy": keyword,
+        "Affected": stored_only,
         "Title": {"type": "text"},
         "Reason": {"type": "text"},
         "Severity": keyword,

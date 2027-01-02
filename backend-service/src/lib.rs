@@ -37,6 +37,7 @@ pub mod alert_windows;
 pub mod alertmanager;
 pub mod alert_detail;
 pub mod alert_findings;
+pub mod alert_known;
 pub mod alert_refs;
 pub mod alert_review;
 pub mod analysis_runs;
