@@ -39,16 +39,19 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 
-use crate::credential_view::{accounts_only, is_hidden_name, is_secret_key, ACCESS_NAMES, CANARY_ID_MIN_LEN, MESSAGE_NAMES, FIRING_KEYS, PAIR_LIST_KEYS, SECRET_KINDS};
+use crate::credential_view::{accounts_only, is_hidden_name, CANARY_ID_MIN_LEN, FIRING_KEYS, PAIR_LIST_KEYS, SECRET_KINDS};
 use crate::secrets_boundary::{BODY_FIELDS, CREDENTIAL_SENSORS, ENVELOPE_FIELDS, REDACT_KEYS, REDACT_MARKER, SECRET_HEADERS};
-use crate::{typed_password, AppState};
+use crate::own_addresses::Ours;
+use crate::viewer_rule::{self, is_secret_key, ACCESS_NAMES, MESSAGE_NAMES, PASSWORD_ENDINGS, PASSWORD_WORDS};
+use crate::{flow_ids, typed_password, AppState};
 
 type Refusal = (StatusCode, String);
 
@@ -89,24 +92,31 @@ pub fn as_typed(text: &str, language: Language) -> Value {
 }
 
 fn viewer_clause(text: &str, language: Language, fields: &Fields) -> Result<Value, Refusal> {
+    let ours = &Ours::configured();
     match parse(text, language.all_words) {
-        Ok(node) if fields.holds_nothing_hidden() && !node.matches_in_part() && !node.asks_a_password() => Ok(as_typed(text, language)),
+        Ok(node) if !fields.events && fields.addresses.is_empty() && fields.holds_nothing_hidden() && !node.matches_in_part() && !node.asks_a_password() => Ok(as_typed(text, language)),
         Ok(node) if fields.events => {
-            let of = |kind| Build { language, fields, of: Some(kind) }.node(&node);
+            let of = |kind| Build { language, fields, of: Some(kind), ours }.node(&node);
             let (plain_ones, firings, others) = (of(Documents::Plain)?, of(Documents::Firings)?, of(Documents::Others)?);
+            let captures = viewer_rule::captures();
+            let captured = captures.is_some().then(|| of(Documents::Captures)).transpose()?;
             // What a document is does not depend on the text, and finding out
             // is dear: it is asked once and not beside every part.
-            Ok(if plain_ones == firings && plain_ones == others {
-                others
-            } else {
-                any(vec![
-                    json!({"bool": {"filter": [plain(), plain_ones], "must_not": [firing()]}}),
-                    json!({"bool": {"filter": [firing(), firings]}}),
-                    json!({"bool": {"filter": [others], "must_not": [firing(), plain()]}}),
-                ])
-            })
+            if plain_ones == firings && plain_ones == others && captured.as_ref().is_none_or(|captured| *captured == others) {
+                return Ok(others);
+            }
+            let not = |kinds: Vec<Value>| -> Vec<Value> { kinds.into_iter().chain(captures.clone()).collect() };
+            let mut clauses = vec![
+                json!({"bool": {"filter": [plain(), plain_ones], "must_not": not(vec![firing()])}}),
+                json!({"bool": {"filter": [firing(), firings]}}),
+                json!({"bool": {"filter": [others], "must_not": not(vec![firing(), plain()])}}),
+            ];
+            if let (Some(captures), Some(captured)) = (&captures, captured) {
+                clauses.push(json!({"bool": {"filter": [captures, captured]}}));
+            }
+            Ok(any(clauses))
         }
-        Ok(node) => Build { language, fields, of: None }.node(&node),
+        Ok(node) => Build { language, fields, of: None, ours }.node(&node),
         // `us*r:x` is no search text at all, but what is meant is a part.
         Err(_) if text.contains(['*', '?']) => Err(part_refused()),
         Err(_) if language.lenient => Ok(json!({"match_none": {}})),
@@ -248,10 +258,82 @@ fn holds_a_text(value: &Value) -> bool {
 /// anything else in it matches a part of a value, so a route that forgets the
 /// rule answers nothing rather than too much.
 fn settle(body: &mut Value) -> anyhow::Result<()> {
-    settled(body, accounts_only()).map_err(|part| {
+    let viewer = accounts_only();
+    if viewer {
+        go_around(body, &Ours::configured(), viewer_rule::captures().as_ref());
+    }
+    settled(body, viewer).map_err(|part| {
         tracing::error!(part, "a viewer's search matches parts of values; not sent");
         anyhow::anyhow!("a viewer's search matches parts of values ({part}); not sent")
     })
+}
+
+/// What a typed text's clauses keep to, for the filters of a request: a source
+/// or a network goes around our addresses ([`Build::around_ours`]), and a value
+/// the network sensor records (an address, a client) is not looked for where it
+/// is a message. Below a `must_not` the backend leaves out its own addresses,
+/// and a clause for exactly one of our networks is its own as well.
+fn go_around(value: &mut Value, ours: &Ours, captures: Option<&Value>) {
+    match value {
+        Value::Object(map) => {
+            if let Some(clause) = ["term", "terms", "range"].iter().find_map(|kind| around(kind, map.get(*kind)?.as_object()?, ours)) {
+                *value = clause;
+                return;
+            }
+            let fields = ["term", "terms", "match", "match_phrase"].iter().filter_map(|kind| map.get(*kind)?.as_object()).filter(|_| map.len() == 1).flat_map(Map::keys);
+            if let Some(captures) = captures.filter(|_| fields.into_iter().any(|field| can_be_captured(field))) {
+                let clause = value.take();
+                *value = json!({"bool": {"filter": [clause], "must_not": [captures]}});
+                return;
+            }
+            map.iter_mut().filter(|(name, _)| *name != "must_not").for_each(|(_, child)| go_around(child, ours, captures));
+        }
+        Value::Array(items) => items.iter_mut().for_each(|item| go_around(item, ours, captures)),
+        _ => {}
+    }
+}
+
+fn can_be_captured(field: &str) -> bool {
+    below(field, REPEATING_FIELDS) && !below(field, &["host", "process"]) || (below(field, &["suricata", "zeek", "file", "email"]) && !shown_of_a_capture(field))
+}
+
+fn around(kind: &str, clause: &Map<String, Value>, ours: &Ours) -> Option<Value> {
+    if clause.contains_key("field") {
+        // An aggregation, not a clause.
+        return None;
+    }
+    let (field, asked) = clause.iter().find(|(name, _)| *name != "boost")?;
+    let texts: Vec<String> = match (kind, asked) {
+        ("range", bounds) => {
+            let side = |names: [&'static str; 2]| names.into_iter().find_map(|name| bounds[name].as_str().map(|text| (name, text.to_string())));
+            let (from, to) = (side(["gte", "gt"]), side(["lte", "lt"]));
+            let open = if matches!(from, Some(("gt", _))) { '{' } else { '[' };
+            let close = if matches!(to, Some(("lt", _))) { '}' } else { ']' };
+            let text = |bound: Option<(&str, String)>| bound.map_or("*".to_string(), |(_, text)| text);
+            if from.is_none() && to.is_none() {
+                return None;
+            }
+            vec![format!("{open}{} TO {}{close}", text(from), text(to))]
+        }
+        (_, Value::Array(all)) => all.iter().filter_map(Value::as_str).map(String::from).collect(),
+        (_, Value::String(text)) => vec![text.clone()],
+        (_, one) => vec![one["value"].as_str()?.to_string()],
+    };
+    let own = |text: &str| crate::dashboard::parse_entry(text).is_some_and(|(network, bits)| ours.has_network(network, bits));
+    let left: Vec<_> = texts
+        .into_iter()
+        .map(|text| match address_range(&text).filter(|_| !own(&text)) {
+            Some((from, to)) => {
+                let left = ours.left_of(from, to);
+                (left != [(from, to)], text, left)
+            }
+            None => (false, text, Vec::new()),
+        })
+        .collect();
+    if !left.iter().any(|(changed, ..)| *changed) {
+        return None;
+    }
+    Some(any(left.into_iter().flat_map(|(changed, text, left)| if changed { ranges(field, &left) } else { vec![json!({"term": {field: text}})] }).collect()))
 }
 
 fn settled(value: &mut Value, viewer: bool) -> Result<(), String> {
@@ -331,7 +413,8 @@ fn refused(field: &str) -> Refusal {
 /// The names of #90 and of messages count only inside a sensor's record: a
 /// store's own `content` or `token` is not a captured one.
 fn is_hidden(path: &str) -> bool {
-    path.split('.').any(is_secret_key)
+    // A pattern for names is refused as one.
+    path.split('.').any(|name| !name.contains(['*', '?']) && is_secret_key(name))
         || path.strip_prefix("honeypot.").or_else(|| path.strip_prefix("zeek.")).is_some_and(|rest| rest.trim_end_matches(".keyword").split('.').any(is_hidden_name))
 }
 
@@ -347,6 +430,10 @@ struct Fields {
     shown: Vec<String>,
     /// Those of them a canarytoken firing repeats its token's id in.
     repeating: Vec<String>,
+    /// Those of them that are shown of a captured message.
+    captures: Vec<String>,
+    /// Fields whose values are addresses in every index.
+    addresses: Vec<String>,
     /// Fields whose values are numbers, dates or addresses in every index.
     ordered: Vec<String>,
     /// `flattened` fields: one field to Elasticsearch, any keys inside.
@@ -384,6 +471,10 @@ fn below(path: &str, parents: &[&str]) -> bool {
     parents.iter().any(|parent| path == *parent || path.strip_prefix(parent).is_some_and(|rest| rest.starts_with('.')))
 }
 
+fn shown_of_a_capture(name: &str) -> bool {
+    !name.contains('*') && viewer_rule::is_kept_of_a_capture(name.strip_suffix(".keyword").unwrap_or(name)) && !below(name, REPEATING_FIELDS)
+}
+
 /// Types whose values can be compared without saying anything about a text.
 pub(crate) const ORDERED_TYPES: &[&str] = &[
     "long", "integer", "short", "byte", "unsigned_long", "double", "float", "half_float", "scaled_float", "date", "date_nanos", "ip", "boolean",
@@ -399,6 +490,8 @@ impl Fields {
             let last = base.rsplit('.').next().unwrap_or(base).to_ascii_lowercase();
             if is_hidden(name) {
                 fields.hidden = true;
+            } else if last.ends_with("community_id") && kind != "keyword" {
+                // Words of a flow's hash, whose inner id a viewer reads.
             } else if kind == "flattened" {
                 fields.flattened.push(name.clone());
             } else if PAIR_LIST_KEYS.contains(&last.as_str()) && matches!(kind.as_str(), "text" | "keyword" | "wildcard") {
@@ -414,6 +507,9 @@ impl Fields {
                 if ORDERED_TYPES.contains(&kind.as_str()) {
                     fields.ordered.push(name.clone());
                 }
+                if kind == "ip" {
+                    fields.addresses.push(name.clone());
+                }
                 continue;
             }
             left_out.push(name.as_str());
@@ -423,6 +519,10 @@ impl Fields {
         };
         let (shown, repeating) = (names(false), names(true));
         let without = |others: &[&'_ str]| -> Vec<String> { others.iter().chain(&left_out).map(|name| name.to_string()).collect() };
+        if events {
+            let (of_a_capture, rest): (Vec<&str>, Vec<&str>) = kept.iter().copied().partition(|name| shown_of_a_capture(name));
+            fields.captures = patterns(&of_a_capture, &without(&rest));
+        }
         fields.repeating = patterns(&repeating, &without(&shown));
         fields.shown = patterns(&shown, &without(&repeating));
         fields
@@ -491,6 +591,8 @@ enum Documents {
     Firings,
     /// A match in a record is checked on the document's source.
     Others,
+    /// Of the network sensor, with a message in it ([`viewer_rule::captures`]).
+    Captures,
 }
 
 struct Build<'a> {
@@ -498,6 +600,7 @@ struct Build<'a> {
     fields: &'a Fields,
     /// The events the clause is for; none for a store's documents.
     of: Option<Documents>,
+    ours: &'a Ours,
 }
 
 fn nothing() -> Value {
@@ -584,6 +687,9 @@ impl Build<'_> {
                 None => Ok(nothing()),
             };
         }
+        if let Some(clause) = self.around_ours(leaf) {
+            return Ok(clause);
+        }
         let Some(name) = leaf.field.as_deref() else {
             return Ok(self.without_field(leaf));
         };
@@ -604,6 +710,12 @@ impl Build<'_> {
         if is_hidden(name) {
             return Err(refused(name));
         }
+        if self.of == Some(Documents::Captures) && !shown_of_a_capture(name) {
+            return Ok(nothing());
+        }
+        if name.strip_suffix(".keyword").unwrap_or(name).ends_with("community_id") && !flow_ids::is_hash(&leaf.literal()) {
+            return Ok(nothing());
+        }
         if self.fields.flattened.iter().any(|root| root == name) {
             return Ok(self.records(leaf, &[name.to_string()]));
         }
@@ -621,9 +733,28 @@ impl Build<'_> {
         Ok(if below(name, REPEATING_FIELDS) && self.of == Some(Documents::Firings) { nothing() } else { clause })
     }
 
+    /// A part that asks for a range of addresses with one of ours in it, as the
+    /// same range without ours. What is shown in the place of ours is a note,
+    /// and halving a range must not find what it stands for.
+    fn around_ours(&self, leaf: &Leaf) -> Option<Value> {
+        let (from, to) = address_range(&without_escapes(&leaf.raw))?;
+        let left = self.ours.left_of(from, to);
+        if left == [(from, to)] {
+            return None;
+        }
+        let fields: Vec<&String> = match leaf.field.as_deref() {
+            None | Some("*") => self.fields.addresses.iter().collect(),
+            Some(name) => self.fields.addresses.iter().filter(|known| *known == name).collect(),
+        };
+        Some(any(fields.into_iter().filter(|name| self.of != Some(Documents::Captures) || shown_of_a_capture(name)).flat_map(|name| ranges(name, &left)).collect()))
+    }
+
     fn without_field(&self, leaf: &Leaf) -> Value {
         if leaf.raw == "*" {
             return json!({"match_all": {}});
+        }
+        if self.of == Some(Documents::Captures) {
+            return if self.fields.captures.is_empty() { nothing() } else { self.over(&leaf.raw, &self.fields.captures, true) };
         }
         let mut clauses = Vec::new();
         if !self.fields.shown.is_empty() {
@@ -746,6 +877,58 @@ impl Build<'_> {
     }
 }
 
+fn ranges(field: &str, left: &[(Ipv6Addr, Ipv6Addr)]) -> Vec<Value> {
+    left.iter().map(|(from, to)| json!({"range": {field: {"gte": from.to_canonical().to_string(), "lte": to.to_canonical().to_string()}}})).collect()
+}
+
+/// The first and the last address a text asks for: one address, a network, or
+/// two bounds as the query language writes them.
+fn address_range(text: &str) -> Option<(Ipv6Addr, Ipv6Addr)> {
+    let text = text.trim();
+    let as_v6 = |ip: IpAddr| match ip {
+        IpAddr::V4(ip) => ip.to_ipv6_mapped(),
+        IpAddr::V6(ip) => ip,
+    };
+    let one = |text: &str| text.trim().trim_matches('"').parse::<IpAddr>().ok().map(as_v6);
+    let (lowest, highest) = (Ipv6Addr::UNSPECIFIED, Ipv6Addr::from(u128::MAX));
+    let next = |ip: Ipv6Addr| u128::from(ip).checked_add(1).map(Ipv6Addr::from);
+    let before = |ip: Ipv6Addr| u128::from(ip).checked_sub(1).map(Ipv6Addr::from);
+    for (sign, side) in [(">=", 0), ("<=", 1), (">", 2), ("<", 3)] {
+        if let Some(bound) = text.strip_prefix(sign) {
+            let bound = one(bound)?;
+            return match side {
+                0 => Some((bound, highest)),
+                1 => Some((lowest, bound)),
+                2 => Some((next(bound)?, highest)),
+                _ => Some((lowest, before(bound)?)),
+            };
+        }
+    }
+    if let Some(inner) = text.strip_prefix(['[', '{']).and_then(|rest| rest.strip_suffix([']', '}'])) {
+        let (from, to) = inner.split_once(" TO ")?;
+        let bound = |text: &str, open: Ipv6Addr| if text.trim() == "*" { Some(open) } else { one(text) };
+        let (mut from, mut to) = (bound(from, lowest)?, bound(to, highest)?);
+        if text.starts_with('{') {
+            from = next(from)?;
+        }
+        if text.ends_with('}') {
+            to = before(to)?;
+        }
+        return Some((from, to));
+    }
+    let text = text.trim_matches('"').trim();
+    let (network, bits) = match text.split_once('/') {
+        Some((network, bits)) => (network.parse::<IpAddr>().ok()?, bits.parse::<u32>().ok()?),
+        None => (text.parse().ok()?, 128),
+    };
+    let bits = if text.contains('/') && network.is_ipv4() { bits + 96 } else { bits };
+    let rest = u128::MAX.checked_shr(bits).unwrap_or(0);
+    (bits <= 128).then(|| {
+        let first = u128::from(as_v6(network)) & !rest;
+        (first.into(), (first | rest).into())
+    })
+}
+
 /// The documents whose texts `sources` hold no typed password.
 fn without_typed_passwords(sources: &[String]) -> Value {
     json!({"term": {value_field(Holds::NoPassword, sources, None, ""): NO_PASSWORD}})
@@ -866,7 +1049,7 @@ struct Used {
 /// The parts of a text share a field, whose name is then a short one: a text
 /// of many parts would otherwise define, compile and run one for each.
 fn define(body: &mut Value) {
-    let mut used = Used::default();
+    let (mut used, ours) = (Used::default(), Ours::configured());
     for part in ["query", "post_filter", "aggs"] {
         if let Some(clauses) = body.get_mut(part) {
             used.collect(clauses);
@@ -882,6 +1065,7 @@ fn define(body: &mut Value) {
             params["names"] = json!(typed_password::NAME_ENDINGS);
             params["commands"] = json!(typed_password::command_words());
             params["line_end"] = json!("\n");
+            params["ours"] = json!(ours.pieces());
             body["runtime_mappings"][format!("{VALUE_FIELD}{n}")] = json!({"type": "keyword", "script": {"source": SHOWN_WORDS, "params": params}});
             continue;
         }
@@ -895,7 +1079,10 @@ fn define(body: &mut Value) {
         params["bodies"] = json!(BODY_FIELDS);
         params["marker"] = json!(REDACT_MARKER);
         params["access"] = json!(ACCESS_NAMES);
+        params["password_words"] = json!(PASSWORD_WORDS);
+        params["password_endings"] = json!(PASSWORD_ENDINGS);
         params["messages"] = json!(MESSAGE_NAMES);
+        params["web"] = json!(crate::sensor_catalog::web_sensors());
         params["login"] = json!(LOGIN_OPEN);
         params["firing_keys"] = json!(FIRING_KEYS);
         body["runtime_mappings"][format!("{VALUE_FIELD}{n}")] = json!({"type": "keyword", "script": {"source": SHOWN_VALUES, "params": params}});
@@ -1003,7 +1190,7 @@ boolean forms(String line, Map p) {
     char c = line.charAt(i);
     if (c >= (char)65281 && c <= (char)65374) { return true; }
     if (c != (char)':' && c != (char)'=') { continue; }
-    int at = i; while (at > 0 && !named(line.charAt(at - 1))) { at--; if (i - at > 16) { return true; } }
+    int at = i; while (at > 0 && (!named(line.charAt(at - 1)) || line.charAt(at - 1) == (char)'-' || line.charAt(at - 1) == (char)'_')) { at--; if (i - at > 16) { return true; } }
     if (ends(line, at, p.names)) { return true; }
     if (ask && at > 0 && line.charAt(at - 1) == (char)'p' && (at == 1 || !named(line.charAt(at - 2)))) { return true; }
   }
@@ -1030,6 +1217,7 @@ boolean forms(String line, Map p) {
 boolean risky(String line, Map p) {
   if (line.indexOf(p.login) >= 0) { return true; }
   for (int n = 0; n < 3 && (line.indexOf('%') >= 0 || line.indexOf('\\') >= 0); n++) { line = decoded(line); }
+  for (def piece : p.ours) { if (line.indexOf(piece) >= 0) { return true; } }
   if (line.indexOf('&#') >= 0 || line.indexOf('&commat') >= 0 || line.indexOf('&colon') >= 0 || forms(line, p)) { return true; }
   int colon = line.indexOf(':'); int last = line.lastIndexOf(':');
   if (colon >= 0 && line.lastIndexOf('@') > colon) { return true; }
@@ -1038,7 +1226,8 @@ boolean risky(String line, Map p) {
     if (line.charAt(i) != (char)'-' || (i > 0 && (named(line.charAt(i - 1)) || line.charAt(i - 1) == (char)'.' || line.charAt(i - 1) == (char)'/'))) { i++; continue; }
     int from = i; while (i < n && named(line.charAt(i))) { i++; }
     String name = line.substring(from, i);
-    if (name.startsWith('--') && ends(name, name.length(), p.names)) { return true; }
+    int end = name.length(); while (end > 0 && (name.charAt(end - 1) == (char)'-' || name.charAt(end - 1) == (char)'_')) { end--; }
+    if (name.startsWith('--') && ends(name, end, p.names)) { return true; }
     if (last >= from && (name.endsWith('u') || name.startsWith('-u') || name.endsWith('user'))) { return true; }
   }
   return false;
@@ -1083,21 +1272,28 @@ for (def w : out) { emit(w); }
 /// "what stays". A value that would be changed is left out whole. For a list of
 /// pairs: the accounts and their words. In doubt a value is left out.
 const SHOWN_VALUES: &str = r#"
-boolean secretKey(String k) {
-  return k == 'pass' || k == 'passwd' || k == 'pwd' || k.endsWith('password') || k.endsWith('passwords') || k.endsWith('_pass') || k.endsWith('_pwd') || k.endsWith('_passwd');
-}
-String words(String k) {
-  StringBuilder b = new StringBuilder(); boolean small = false;
+boolean wordEnd(String k, List names) { for (def n : names) { if (k == n || k.endsWith('_' + n)) { return true; } } return false; }
+boolean small(char c) { return c >= (char)'a' && c <= (char)'z'; }
+boolean big(char c) { return c >= (char)'A' && c <= (char)'Z'; }
+boolean sign(char c) { return c < (char)128 && !small(c) && !big(c) && !(c >= (char)'0' && c <= (char)'9'); }
+String words(String k, boolean split) {
+  StringBuilder b = new StringBuilder(); char last = (char)' ';
   for (int i = 0; i < k.length(); i++) {
-    char c = k.charAt(i); boolean big = c >= (char)'A' && c <= (char)'Z'; if (small && big) { b.append('_'); }
-    small = (c >= (char)'a' && c <= (char)'z') || (c >= (char)'0' && c <= (char)'9'); b.append(c);
+    char c = k.charAt(i);
+    if (split && big(c) && (small(last) || (last >= (char)'0' && last <= (char)'9') || (big(last) && i + 1 < k.length() && small(k.charAt(i + 1))))) { b.append('_'); }
+    b.append(sign(c) ? (char)'_' : c); last = c;
   }
-  return b.toString().toLowerCase();
+  String w = b.toString().toLowerCase(); int n = w.length(); while (n > 0 && w.charAt(n - 1) == (char)'_') { n--; } w = w.substring(0, n);
+  return w.endsWith('_b64') ? w.substring(0, n - 4) : w;
 }
-boolean accessName(String k, List names) {
-  k = k.replace('-', '_'); if (k.endsWith('_b64')) { k = k.substring(0, k.length() - 4); }
-  for (def n : names) { if (k == n || k.endsWith('_' + n)) { return true; } } return false;
+boolean secretKey(String k, Map p) {
+  for (int way = 0; way < 2; way++) {
+    String w = words(k, way == 1); if (wordEnd(w, p.password_words)) { return true; }
+    for (def end : p.password_endings) { if (w.endsWith(end)) { return true; } }
+  }
+  return false;
 }
+boolean accessName(String k, Map p) { return wordEnd(words(k, false), p.access) || wordEnd(words(k, true), p.access); }
 boolean holds(List words, String k) { for (def w : words) { if (k.contains(w)) { return true; } } return false; }
 int hex(char c) { if (c >= (char)'0' && c <= (char)'9') { return c - (char)'0'; } if (c >= (char)'a' && c <= (char)'f') { return c - (char)'a' + 10; } if (c >= (char)'A' && c <= (char)'F') { return c - (char)'A' + 10; } return -1; }
 boolean blank(char c) { return c == (char)' ' || c == (char)9; }
@@ -1188,12 +1384,13 @@ void walk(def node, String path, String key, int depth, boolean pairs, boolean h
   if (node == null) { return; }
   if (node instanceof Map) {
     for (def item : ['kind', 'type']) { def kind = node.get(item); if (kind instanceof String && p.hidden_kinds.contains(kind.toLowerCase())) { return; } }
+    boolean pair = false; for (def item : ['name', 'key', 'header', 'field']) { def named = node.get(item); if (named instanceof String && (secretKey(named, p) || accessName(named, p))) { pair = true; } }
     for (def e : node.entrySet()) {
       String name = e.getKey(); String low = name.toLowerCase(); def child = e.getValue(); boolean plain = false;
-      if (secretKey(low)) { continue; }
+      if (secretKey(name, p)) { continue; }
       if (s.record && !p.marker.equals(child)) {
-        if (accessName(low, p.access) || accessName(words(name), p.access)) { continue; }
-        if (child instanceof String && (p.messages.contains(low) || low == 'payload' || (name == 'data' && 'hl7'.equals(node.get('proto'))))) { continue; }
+        if (accessName(name, p) || (pair && name == 'value')) { continue; }
+        if (child instanceof String && ((p.messages.contains(low) && !(s.web && low == 'payload')) || (name == 'data' && 'hl7'.equals(node.get('proto'))))) { continue; }
       }
       if (p.hidden_kinds.contains(low) && (child instanceof Map || child instanceof List)) { continue; }
       if (s.token && depth == 0 && !p.firing_keys.contains(name)) { continue; }
@@ -1210,17 +1407,18 @@ void walk(def node, String path, String key, int depth, boolean pairs, boolean h
   else { leaf(node.toString(), path, key, pairs, s, p, out); }
 }
 Map src = params._source; Map p = params; Set out = new LinkedHashSet();
-def hp = src.get('honeypot'); Map s = new HashMap(); s.decoy = false; s.token = false; s.record = false; s.pairMode = p.holds == 'accounts'; boolean firing = p.holds == 'firing'; s.ids = new ArrayList();
+def hp = src.get('honeypot'); Map s = new HashMap(); s.decoy = false; s.token = false; s.record = false; s.web = false; s.pairMode = p.holds == 'accounts'; boolean firing = p.holds == 'firing'; s.ids = new ArrayList();
 if (hp instanceof Map) {
   def event = src.get('event'); def one = event instanceof Map ? event.get('sensor') : null; def two = hp.get('sensor');
   s.decoy = hp.get('credential_status') != null || p.decoys.contains(one) || p.decoys.contains(two);
+  s.web = p.web.contains(two);
   s.token = two == 'canarytokens' || one == 'canarytokens' || hp.get('token_type') != null;
   if (s.token) { for (def k : ['token', 'tokenId']) { def id = hp.get(k); if (id instanceof String && id.length() >= p.token_length) { s.ids.add(id.toLowerCase()); } } }
 }
 if (firing && !s.token) { return; }
 for (def root : p.roots) {
   def node = src.get(root); if (node == null || (s.token && !firing && root == 'honeypot')) { continue; }
-  boolean record = root == 'honeypot'; Map scope = new HashMap(s); scope.record = record || root == 'zeek';
+  boolean record = root == 'honeypot'; Map scope = new HashMap(s); scope.record = record || root == 'zeek'; if (!record) { scope.web = false; }
   if (!record) { scope.decoy = false; scope.token = false; }
   walk(node, root, root, 0, false, false, scope, p, out);
 }
@@ -1769,7 +1967,7 @@ mod tests {
                 continue;
             }
             let mut to = at;
-            while to > 0 && !named(line[to - 1]) {
+            while to > 0 && (!named(line[to - 1]) || matches!(line[to - 1], '-' | '_')) {
                 to -= 1;
                 if at - to > 16 {
                     return true;
@@ -1839,7 +2037,7 @@ mod tests {
             }
             line = read;
         }
-        if line.contains("&#") || line.contains("&commat") || line.contains("&colon") || forms(&line) {
+        if Ours::configured().pieces().iter().any(|piece| line.contains(piece.as_str())) || line.contains("&#") || line.contains("&commat") || line.contains("&colon") || forms(&line) {
             return true;
         }
         if line.find(':').is_some_and(|colon| line.rfind('@').is_some_and(|at| at > colon)) {
@@ -1854,7 +2052,7 @@ mod tests {
                 continue;
             }
             let name = line[at..].split(|c| !named(c)).next().unwrap_or("");
-            if name.starts_with("--") && typed_password::NAME_ENDINGS.iter().any(|ending| name.ends_with(ending)) {
+            if name.starts_with("--") && typed_password::NAME_ENDINGS.iter().any(|ending| name.trim_end_matches(['-', '_']).ends_with(ending)) {
                 return true;
             }
             if line[at..].contains(':') && (name.ends_with('u') || name.starts_with("-u") || name.ends_with("user")) {
@@ -1867,7 +2065,7 @@ mod tests {
     /// A name the page hides a value under is one the search looks for.
     #[test]
     fn the_two_lists_of_names_cannot_part() {
-        for name in crate::credential_view::ACCESS_NAMES {
+        for name in ACCESS_NAMES {
             assert!(typed_password::NAME_ENDINGS.iter().any(|ending| name.ends_with(ending)), "{name}");
         }
     }
@@ -2076,6 +2274,61 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_range_with_our_address_in_it_goes_around_it() {
+        let _ours = crate::dashboard::override_self_ips("203.0.113.7");
+        let around = json!([{"range": {"destination.ip": {"gte": "203.0.113.0", "lte": "203.0.113.6"}}}, {"range": {"destination.ip": {"gte": "203.0.113.8", "lte": "203.0.113.15"}}}]);
+        let mapped = BTreeMap::from([("destination.ip", "ip"), ("name", "keyword")].map(|(name, kind)| (name.to_string(), kind.to_string())));
+        let fields = Fields::new(&mapped, false);
+        for text in ["destination.ip:\"203.0.113.0/28\"", "destination.ip:[203.0.113.0 TO 203.0.113.15]", "destination.ip:{203.0.112.255 TO 203.0.113.16}", "\"203.0.113.0/28\""] {
+            let mut clause = viewer_clause(text, EVENTS, &fields).unwrap();
+            assert_eq!(settled(&mut clause, true), Ok(()), "{text}");
+            assert_eq!(clause["bool"]["should"], around, "{text}");
+            let negated = viewer_clause(&format!("NOT {text}"), EVENTS, &fields).unwrap();
+            assert!(negated.to_string().contains(&around.to_string()), "NOT {text}");
+        }
+        assert_eq!(viewer_clause("destination.ip:203.0.113.7", EVENTS, &fields).unwrap(), nothing());
+        // A comparison leaves out ours too, and every other question stays.
+        assert!(viewer_clause("destination.ip:>203.0.113.6", EVENTS, &fields).unwrap().to_string().contains(r#""gte":"203.0.113.8""#));
+        assert!(viewer_clause("destination.ip:\"198.51.100.0/24\"", EVENTS, &fields).unwrap()["query_string"].is_object());
+
+        // The filters of a request.
+        let ours = Ours::configured();
+        let gone_around = |mut clause: Value| {
+            go_around(&mut clause, &ours, None);
+            clause
+        };
+        for clause in [json!({"term": {"destination.ip": "203.0.113.0/28"}}), json!({"term": {"destination.ip": {"value": "203.0.113.0/28"}}}), json!({"terms": {"destination.ip": ["203.0.113.0/28"]}}),
+            json!({"range": {"destination.ip": {"gte": "203.0.113.0", "lt": "203.0.113.16"}}})] {
+            assert_eq!(gone_around(json!({"query": {"bool": {"filter": [clause]}}}))["query"]["bool"]["filter"][0]["bool"]["should"], around);
+        }
+        for clause in [json!({"bool": {"must_not": [{"terms": {"source.ip": ["203.0.113.0/28", "203.0.113.7"]}}]}}), json!({"terms": {"destination.ip": ["203.0.113.7"]}}),
+            json!({"term": {"source.ip": "198.51.100.0/24"}}), json!({"range": {"@timestamp": {"gte": "now-1h"}}}), json!({"aggs": {"a": {"terms": {"field": "url.path", "size": 5}}}})] {
+            assert_eq!(gone_around(clause.clone()), clause);
+        }
+    }
+
+    /// apiary-runbooks#73: what the network sensor recorded of a message is
+    /// found by nothing but who, when and which rule.
+    #[test]
+    fn a_captured_message_is_not_found_by_its_text() {
+        let captures = viewer_rule::captures().unwrap();
+        let of_captures = |text: &str| {
+            let clause = viewer_clause(text, EVENTS, &events()).unwrap();
+            let kinds = clause["bool"]["should"].as_array().cloned().unwrap_or_else(|| panic!("{text}: no clause for each kind of record"));
+            kinds.iter().find(|kind| kind["bool"]["filter"][0] == captures).unwrap()["bool"]["filter"][1].clone()
+        };
+        for text in ["url.path:\"/x\"", "message:word", "suricata.eve.http.url.keyword:word", "suricata.eve.payload_printable:word", "honeypot.command:word"] {
+            assert_eq!(of_captures(text), nothing(), "{text}");
+        }
+        for (_, fields) in searches(&of_captures("word")) {
+            assert!(!fields.is_empty() && fields.iter().all(|field| shown_of_a_capture(field.trim_end_matches(".*"))), "{fields:?}");
+        }
+        let mut filter = json!({"bool": {"filter": [{"term": {"url.path": "/x"}}, {"term": {"source.ip": "192.0.2.7"}}]}});
+        go_around(&mut filter, &Ours::default(), Some(&captures));
+        assert_eq!(filter["bool"]["filter"], json!([{"bool": {"filter": [{"term": {"url.path": "/x"}}], "must_not": [captures]}}, {"term": {"source.ip": "192.0.2.7"}}]));
+    }
+
     /// Elasticsearch reads `>` and `<` only behind a field in the text, and
     /// every word of the part stays in that field.
     #[test]
@@ -2156,8 +2409,10 @@ mod tests {
             // A search over the records is for the events that are shown as
             // they are stored, or stands beside the check.
             let kinds = clause["bool"]["should"].as_array().unwrap();
-            assert_eq!((&kinds[0]["bool"]["filter"][0], &kinds[0]["bool"]["must_not"]), (&plain(), &json!([firing()])), "{text}");
-            assert_eq!((&kinds[1]["bool"]["filter"][0], &kinds[2]["bool"]["must_not"]), (&firing(), &json!([firing(), plain()])), "{text}");
+            let captures = viewer_rule::captures().unwrap();
+            assert_eq!((&kinds[0]["bool"]["filter"][0], &kinds[0]["bool"]["must_not"]), (&plain(), &json!([firing(), &captures])), "{text}");
+            assert_eq!((&kinds[1]["bool"]["filter"][0], &kinds[2]["bool"]["must_not"]), (&firing(), &json!([firing(), plain(), &captures])), "{text}");
+            assert_eq!(kinds[3]["bool"]["filter"][0], captures, "{text}");
             fn unchecked(value: &Value) -> usize {
                 let over = |part: &Value, start: &str| searches(part).iter().any(|(_, fields)| fields.iter().any(|field| field.starts_with(start)));
                 match value {
@@ -2173,7 +2428,7 @@ mod tests {
                     _ => 0,
                 }
             }
-            assert_eq!(kinds.iter().map(unchecked).collect::<Vec<_>>(), [1, 0, 0], "{text}");
+            assert_eq!(kinds.iter().map(unchecked).collect::<Vec<_>>(), [1, 0, 0, 0], "{text}");
         }
         assert_eq!(viewer_clause("*", EVENTS, &events()).unwrap(), json!({"match_all": {}}));
         assert_eq!(viewer_clause("*:*", EVENTS, &events()).unwrap(), json!({"match_all": {}}));
@@ -2294,6 +2549,12 @@ mod tests {
         docs.push(record("multipot", json!({"cookie": "hush42", "secret": "hush43", "proto": "other"})));
         docs.push(record("syslog", json!({"event": "message", "format": "rfc5424", "content": "<134>1 - host.example app - - - hush44 rowan", "content_bytes": 44})));
         docs.push(record("multipot", json!({"proto": "hl7", "event": "message", "data": "hush34"})));
+        // A web decoy's payload is a request's body; only the password in it is hidden.
+        docs.push(record("elasticpot", json!({"payload": "{\"query\": \"hazel\"}", "url": "/_search"})));
+        docs.push(record("elasticpot", json!({"payload": "{\"password\": \"hush45\"}", "url": "/_bulk"})));
+        // Neither a token's record nor a messaging decoy's falls under that.
+        docs.push(record("canarytokens", json!({"token_type": "web", "payload": "hush46"})));
+        docs.push(record("some-broker", json!({"topic": "teak", "payload": "hush47"})));
         docs.push(record("zeek", json!({"note": "plain"})));
         docs.last_mut().unwrap()["zeek"] = json!({"cookie": "hush36", "payload": "hush37", "uri": "/yew"});
         docs.push(record("sentrypeer", json!({"sip_message": "hush35", "sip_method": "MESSAGE"})));
@@ -2306,6 +2567,8 @@ mod tests {
         }
         let mut other = record("zeek", json!({"uid": "willow"}));
         other["zeek"] = json!({"password": "hush24", "uri": "/yarrow"});
+        // The one above states no port, and is withheld whole.
+        other["destination"] = json!({"port": 80});
         other["user"] = json!({"password": "hush25", "name": "yew"});
         docs.push(other);
         let many: serde_json::Map<String, Value> = (0..150).map(|n| (format!("k{n}"), json!(format!("value{n:03}")))).collect();
@@ -2321,6 +2584,9 @@ mod tests {
     #[ignore = "needs a disposable Elasticsearch in VIEWER_SEARCH_TEST_ES"]
     async fn a_value_is_found_exactly_where_a_viewer_reads_it() {
         const INDEX: &str = "honeypot-v2-rehearsal";
+        let _ours = crate::dashboard::override_self_ips("203.0.113.7");
+        let ports = [("destination.ip", "ip"), ("destination.port", "long"), ("source.port", "long")];
+        let mapping: BTreeMap<String, String> = mapped_texts().into_iter().chain(ports.map(|(name, kind)| (name.to_string(), kind.to_string()))).collect();
         let base = std::env::var("VIEWER_SEARCH_TEST_ES").expect("VIEWER_SEARCH_TEST_ES");
         let http = reqwest::Client::new();
         let send = |method: reqwest::Method, path: String, body: Value| {
@@ -2330,7 +2596,7 @@ mod tests {
         };
         send(reqwest::Method::DELETE, format!("/{INDEX}"), Value::Null).await;
         let mut properties = json!({});
-        for (name, kind) in mapped_texts() {
+        for (name, kind) in &mapping {
             if let Some(field) = name.strip_suffix(".keyword") {
                 let path = format!("/{}/fields", field.replace('.', "/properties/"));
                 let parent = path.split('/').skip(1).fold(&mut properties, |at, part| &mut at[part]);
@@ -2353,16 +2619,23 @@ mod tests {
                 docs.push(json!({"@timestamp": "2026-01-01T00:00:00Z", "event": {"sensor": sensor}, "process": {"command_line": text},
                     "honeypot": {"sensor": sensor, "command": text, "message": format!("CMD: {text}")}}));
             }
-            docs.push(json!({"@timestamp": "2026-01-01T00:00:00Z", "event": {"sensor": "suricata"}, "message": format!("aspen\n{text}\nlinden tree"),
+            docs.push(json!({"@timestamp": "2026-01-01T00:00:00Z", "event": {"sensor": "suricata"}, "destination": {"port": 80}, "message": format!("aspen\n{text}\nlinden tree"),
                 "suricata": {"eve": {"http": {"url": [text]}, "alert": {"signature": "ET POLICY hawthorn"}}}}));
         }
-        docs.push(json!({"@timestamp": "2026-01-01T00:00:00Z", "event": {"sensor": "suricata"}, "message": "GET /rowanberry tree", "suricata": {"eve": {"http": {"url": "/rowanberry/tree"}}}}));
+        docs.push(json!({"@timestamp": "2026-01-01T00:00:00Z", "event": {"sensor": "suricata"}, "destination": {"port": 80}, "message": "GET /rowanberry tree", "suricata": {"eve": {"http": {"url": "/rowanberry/tree"}}}}));
+        // What the network sensor read of a message, its answer, and of our address.
+        let alert = |from: (&str, u16), to: (&str, u16), text: &str| json!({"@timestamp": "2026-01-01T00:00:00Z", "event": {"sensor": "suricata"},
+            "source": {"ip": from.0, "port": from.1}, "destination": {"ip": to.0, "port": to.1}, "message": text, "url": {"path": format!("/{text}")},
+            "suricata": {"eve": {"alert": {"signature": "ET POLICY medlar"}, "http": {"url": [text]}, "payload_printable": text}}});
+        docs.push(alert(("192.0.2.9", 40012), ("203.0.113.7", 5070), "sorrel"));
+        docs.push(alert(("203.0.113.7", 5070), ("192.0.2.9", 40012), "sorrel"));
+        docs.push(alert(("192.0.2.9", 40012), ("203.0.113.9", 80), "medick\ntamarisk http://203.0.113.7/x\nteasel 3405803783"));
         for (n, doc) in docs.iter().enumerate() {
             let stored = send(reqwest::Method::PUT, format!("/{INDEX}/_doc/{n}?refresh=true"), doc.clone()).await;
             assert_eq!(stored["result"], "created", "{stored}");
         }
 
-        let fields = Fields::new(&mapped_texts(), true);
+        let fields = Fields::new(&mapping, true);
         let in_record = |path: &str| fields.root_of(path).is_some();
         let quoted = |text: &str| format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""));
         let mut wrong = Vec::new();
@@ -2377,7 +2650,7 @@ mod tests {
             leaves(&seen, "", &mut shown);
             for (path, value) in stored.iter().filter(|(path, _)| in_record(path)) {
                 let kept = shown.iter().any(|item| item.1 == *value && stored.contains(item));
-                let mut texts = vec![(quoted(value), kept), (format!("honeypot:{}", quoted(value)), kept && path.starts_with("honeypot"))];
+                let mut texts = vec![(quoted(value), kept), (format!("honeypot:{}", quoted(value)), shown.iter().any(|item| item.1 == *value && item.0.starts_with("honeypot") && stored.contains(item)))];
                 if !is_hidden(path) && !path.contains('-') {
                     texts.push((format!("{path}:{}", quoted(value)), shown.contains(&(path.clone(), value.clone()))));
                 }
@@ -2409,6 +2682,8 @@ mod tests {
         }
         // In every other field, over all documents at once.
         let several = typed().len();
+        // The field holds messages of other sensors, so nobody asks for it by name.
+        assert_eq!(viewer_clause("honeypot.payload:hazel", EVENTS, &fields).unwrap_err().0, StatusCode::FORBIDDEN);
         let mut asked: Vec<(String, usize)> = Vec::new();
         for (n, text) in typed().iter().enumerate() {
             for hidden in [format!("hush{}", 50 + n), quoted(&format!("hush{}", 50 + n)), quoted(&format!("amber:hush{}", 50 + n)), quoted(text)] {
@@ -2431,11 +2706,11 @@ mod tests {
                 wrong.push(format!("{text}: {} instead of {wanted}: {}", answer["hits"]["total"]["value"], answer["error"]["failed_shards"][0]["reason"]));
             }
         }
-        assert_eq!(docs.len(), of_records + 3 * several + 1);
+        assert_eq!(docs.len(), of_records + 3 * several + 4);
         // Changed values are found by what is left of them.
         // Of a canarytoken firing nothing but its time and source is read.
         for (text, wanted) in [("\"login attempt [amber/[redacted]] failed\"", 1), ("honeypot.command:\"cat birch\"", 1), ("zeek.uri:\"/yarrow\"", 1), ("honeypot.username:amber", 1),
-            ("honeypot.many.k149:value149", 1), ("honeypot.many.k148:value149", 0), ("value149", 1), ("larch", 0), ("_exists_:honeypot.memo", 0), ("_exists_:honeypot.command", 1 + 2 * several),
+            ("honeypot.many.k149:value149", 1), ("honeypot.many.k148:value149", 0), ("value149", 1), ("honeypot:\"{\\\"query\\\": \\\"hazel\\\"}\"", 1), ("larch", 0), ("_exists_:honeypot.memo", 0), ("_exists_:honeypot.command", 1 + 2 * several),
             ("@timestamp:[2026-01-01 TO 2026-01-02]", docs.len()), ("@timestamp:>2026-01-02", 0)] {
             let mut body = json!({"query": viewer_clause(text, EVENTS, &fields).unwrap()});
             settle(&mut body).unwrap();
@@ -2443,6 +2718,17 @@ mod tests {
             let answer = send(reqwest::Method::POST, format!("/{INDEX}/_search"), body).await;
             if answer["hits"]["total"]["value"] != wanted {
                 wrong.push(format!("{text}: {} instead of {wanted}", answer["hits"]["total"]["value"]));
+            }
+        }
+        for (text, wanted) in [("sorrel", 0), ("message:sorrel", 0), ("suricata.eve.http.url:sorrel", 0), ("url.path:\"/sorrel\"", 0), ("medlar", 3), ("destination.port:5070", 1), ("medlar NOT sorrel", 3),
+            ("medick", 1), ("tamarisk", 0), ("teasel", 0), ("message:\"203.0.113.7\"", 0), ("message:3405803783", 0), ("destination.ip:\"203.0.113.0/28\"", 1), ("destination.ip:203.0.113.7", 0),
+            ("destination.ip:[203.0.113.7 TO 203.0.113.9]", 1), ("destination.ip:203.0.113.9", 1)] {
+            let mut body = json!({"query": viewer_clause(text, EVENTS, &fields).unwrap()});
+            settle(&mut body).unwrap();
+            define(&mut body);
+            let answer = send(reqwest::Method::POST, format!("/{INDEX}/_search"), body).await;
+            if answer["hits"]["total"]["value"] != wanted {
+                wrong.push(format!("{text}: {} instead of {wanted}: {}", answer["hits"]["total"]["value"], answer["error"]["failed_shards"][0]["reason"]));
             }
         }
         assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));

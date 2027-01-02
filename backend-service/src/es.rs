@@ -281,6 +281,15 @@ impl EsAccess {
     }
 }
 
+/// What Elasticsearch answered, as the request reads it: a viewer's without the
+/// messages the network sensor recorded, so that no route shows or counts them.
+fn as_read(mut answer: Value) -> Value {
+    if crate::credential_view::accounts_only() {
+        crate::viewer_rule::withhold_from_hits(&mut answer);
+    }
+    answer
+}
+
 impl Es {
     pub fn connect(url: &str) -> anyhow::Result<Self> {
         // Transport::single_node's own default carries no request timeout at
@@ -573,7 +582,7 @@ impl Es {
             return Ok(None);
         }
         let status = response.status();
-        let mut json = response.json::<Value>().await?;
+        let mut json = as_read(response.json::<Value>().await?);
         if !status.is_success() {
             anyhow::bail!("elasticsearch get {}: {}", status, json);
         }
@@ -597,7 +606,7 @@ impl Es {
             return Ok(None);
         }
         let status = response.status();
-        let json = response.json::<Value>().await?;
+        let json = as_read(response.json::<Value>().await?);
         if !status.is_success() {
             anyhow::bail!("elasticsearch get {}: {}", status, json);
         }
@@ -940,7 +949,8 @@ impl Es {
 
     async fn searched(&self, path: &[&str], params: &[(&str, &str)], body: &Value) -> anyhow::Result<(reqwest::StatusCode, Value)> {
         let response = self.send(Method::POST, path, params, Some(body)).await?;
-        Ok((response.status(), response.json::<Value>().await?))
+        let status = response.status();
+        Ok((status, as_read(response.json::<Value>().await?)))
     }
 
     async fn search_with_policy(&self, indices: &[&str], mut body: Value, strict: bool) -> anyhow::Result<Value> {

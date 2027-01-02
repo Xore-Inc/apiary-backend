@@ -220,6 +220,9 @@ pub mod topology;
 pub mod trail;
 pub mod trust;
 pub mod typed_password;
+mod flow_ids;
+mod packed_files;
+mod viewer_rule;
 mod viewer_search;
 #[cfg(test)]
 mod error_scrub_router_tests;

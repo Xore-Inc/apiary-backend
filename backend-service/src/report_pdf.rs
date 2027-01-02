@@ -411,7 +411,7 @@ fn wrap_text(face: Face, size: f64, width: f64, value: &str) -> Vec<String> {
     let space = advance(face, ' ') * size;
     // A report leaves the service as a download. Masked before it is cut into
     // lines, so that no address is split past the mask.
-    let value = crate::dashboard::mask_own_addresses(value);
+    let value = masked(value);
     for word in value.split_whitespace() {
         let word = printable(face, word);
         let word = word.as_ref();
@@ -442,6 +442,12 @@ fn wrap_text(face: Face, size: f64, width: f64, value: &str) -> Vec<String> {
     lines
 }
 
+/// A report is a file, and every signed-in account may open it: our addresses
+/// and names are taken out for all of them.
+fn masked(text: &str) -> std::borrow::Cow<'_, str> {
+    crate::own_addresses::Ours::configured().replaced(text, "[own address]").map_or(text.into(), Into::into)
+}
+
 /// A recorded text as the lines of a tape `width` points wide: its own line
 /// ends are kept, its spaces are kept, and a line longer than the tape goes
 /// on in the next row at the character where the row ends, as in a terminal.
@@ -449,7 +455,7 @@ fn wrap_text(face: Face, size: f64, width: f64, value: &str) -> Vec<String> {
 fn wrap_recorded(width: f64, value: &str) -> Vec<String> {
     let columns = ((width / (advance(Face::Mono, 'M') * TAPE_SIZE)).floor() as usize).max(1);
     let mut rows = Vec::new();
-    let value = crate::dashboard::mask_own_addresses(value);
+    let value = masked(value);
     for line in value.split('\n') {
         let line = line.strip_suffix('\r').unwrap_or(line).replace('\t', "    ");
         let chars: Vec<char> = printable(Face::Mono, &line).chars().collect();
@@ -884,7 +890,7 @@ impl PdfReportWriter {
             let rows = if recorded.is_empty() {
                 Vec::new()
             } else {
-                wrap_recorded(CONTENT - 2.0 * TAPE_PAD_X, truncate_utf8(&crate::dashboard::mask_own_addresses(recorded), EVENT_APPENDIX_DETAIL_CAP))
+                wrap_recorded(CONTENT - 2.0 * TAPE_PAD_X, truncate_utf8(&masked(recorded), EVENT_APPENDIX_DETAIL_CAP))
             };
             // The head stays with the first rows of its line.
             self.ensure(15.0 + rows.len().clamp(1, 3) as f64 * TAPE_LINE + 2.0 * TAPE_PAD_Y + 10.0);
@@ -1029,7 +1035,7 @@ impl PdfReportWriter {
 
     /// One run of text at `at` (x, baseline). `tracking` is the letter spacing in em.
     fn put(&mut self, at: (f64, f64), size: f64, face: Face, color: PdfRgb, tracking: f64, value: &str) {
-        let value = crate::dashboard::mask_own_addresses(value);
+        let value = masked(value);
         self.put_shown(at, size, face, color, tracking, &printable(face, &value));
     }
 
@@ -1057,7 +1063,7 @@ impl PdfReportWriter {
 
     /// Text that ends at `right`.
     fn text_right(&mut self, right: f64, y: f64, size: f64, face: Face, color: PdfRgb, value: &str) {
-        let value = crate::dashboard::mask_own_addresses(value);
+        let value = masked(value);
         let value = printable(face, &value);
         self.put_shown((right - text_width(face, size, 0.0, &value), y), size, face, color, 0.0, &value);
     }

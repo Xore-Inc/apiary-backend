@@ -656,12 +656,12 @@ pub fn head_now(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
 }
 
 /// `text` as this request reads it, for a place that cuts it: blanked first,
-/// so a cut leaves nothing to put together.
+/// so a cut leaves nothing to put together. Our own addresses too.
 pub fn blank_now(text: &str) -> std::borrow::Cow<'_, str> {
-    match request().and_then(|own| own.hidden.blank_text(text, &own.asked)) {
-        Some(clean) => clean.into(),
-        None => text.into(),
-    }
+    let Some(own) = request() else { return text.into() };
+    let clean = own.hidden.blank_text(text, &own.asked);
+    let ours = crate::own_addresses::Ours::configured().replaced(clean.as_deref().unwrap_or(text), crate::viewer_rule::OURS);
+    ours.or(clean).map_or(text.into(), Into::into)
 }
 
 #[cfg(test)]
