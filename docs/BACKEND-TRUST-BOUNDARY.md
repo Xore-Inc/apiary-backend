@@ -727,6 +727,13 @@ Under `enforce`, for requests on the BFF credential:
     and gzip, more than 64 MiB), is for administrators (403).
   - A generated report is a file that every account may open. Messages of the
     network sensor and our addresses are taken out for all when it is drawn.
+- **The DNS history** (`GET /api/v1/dns/history`, APIARY#4734) is read from
+  the sandbox records of the runs the caller may open, chosen before anything
+  is read or counted, as for related runs: a verified administrator's are
+  every account's, everyone else's their own. A CAPE record is kept per
+  sample; it is read through a finished CAPE child of such a run. A viewer's
+  names and answer data are withheld before rows are compared or counted.
+
 - **A viewer reads nothing that names a canarytoken** (`canary_values.rs`),
   whatever source holds it: the reverse proxy log, the network sensors, DNS,
   command lines, payload text, recordings. The canarytokens page answers a

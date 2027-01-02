@@ -144,6 +144,7 @@ pub mod run_records;
 pub mod run_related;
 pub mod run_subscriptions;
 mod dns_evidence;
+pub mod dns_history;
 pub mod run_exports;
 pub mod run_family_hints;
 pub mod run_zip;
@@ -1543,6 +1544,7 @@ fn routes_of_the_records(routes: ContractRouter) -> ContractRouter {
         .routes(utoipa_axum::routes!(run_notes::list, run_notes::create))
         .routes(utoipa_axum::routes!(run_notes::edit, run_notes::delete))
         // apiary-dashboard#612: the sandbox run viewer's shell and Results menu.
+        .routes(utoipa_axum::routes!(dns_history::history))
         .routes(utoipa_axum::routes!(run_viewer::viewer))
         .routes(utoipa_axum::routes!(run_viewer::results))
         .routes(utoipa_axum::routes!(run_viewer_processes::processes))
