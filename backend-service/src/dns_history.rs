@@ -1,6 +1,7 @@
 //! `GET /api/v1/dns/history` (APIARY#4734): what the runs the caller may open
 //! recorded about DNS names, by name, type, data and origin, with when it was
-//! first and last seen and in how many records.
+//! first and last seen and in how many records. An administrator's read, like
+//! the related runs (`trust::ADMIN_READ_ROUTES`).
 //!
 //! The runs are chosen before anything is read or counted, as for related runs,
 //! so a run outside that scope changes no number. A record is counted once,
@@ -8,8 +9,7 @@
 //! it last: it is read for a run only if it is the one that run was finished
 //! with, never one written after. Nothing is stored:
 //! the history is read from the run records, which keeps their retention, and a
-//! record written again changes no count. A viewer's names and data are
-//! withheld before anything is compared or counted.
+//! record written again changes no count.
 //!
 //! Only sandbox records are read. Only a recorded answer of the real internet
 //! links to an address or a name.
@@ -107,17 +107,6 @@ async fn read<'a>(es: &Es, runs: &'a [WorkbenchRun]) -> anyhow::Result<Vec<Read<
     Ok(out)
 }
 
-/// A recorded text as this request may read it: the same as the answer's own
-/// rule, applied here because rows are compared and counted by it.
-fn shown(raw: String, viewer: bool) -> String {
-    if !viewer {
-        return raw;
-    }
-    let text = crate::canary_values::blank_now(&raw).into_owned();
-    let text = crate::typed_password::without(&text).unwrap_or(text);
-    crate::own_addresses::Ours::configured().replaced(&text, crate::viewer_rule::OURS).unwrap_or(text)
-}
-
 /// What one name, address or text is compared by.
 fn key(value: &str) -> String {
     match value.trim().parse::<IpAddr>() {
@@ -156,7 +145,7 @@ struct Row {
 }
 
 /// `name`: only what was recorded about this one name.
-fn answer(records: &[Read], name: &str, page: usize, viewer: bool, full: bool, time: &TimeDisplay) -> Value {
+fn answer(records: &[Read], name: &str, page: usize, full: bool, time: &TimeDisplay) -> Value {
     let wanted = (!name.trim().is_empty()).then(|| key(name.trim()));
     let mut newest: Vec<&Read> = records.iter().collect();
     newest.sort_by(|a, b| b.run.created_at.cmp(&a.run.created_at).then_with(|| b.run.id.cmp(&a.run.id)));
@@ -165,7 +154,7 @@ fn answer(records: &[Read], name: &str, page: usize, viewer: bool, full: bool, t
         // One record counts once for a row, however often it says the same.
         let mut counted = HashSet::new();
         for one in &record.observations {
-            let (recorded, data) = (shown(one.name.clone(), viewer), shown(one.data.clone(), viewer));
+            let (recorded, data) = (one.name.clone(), one.data.clone());
             let named = key(&recorded);
             if wanted.as_ref().is_some_and(|wanted| *wanted != named) {
                 continue;
@@ -267,7 +256,7 @@ pub async fn history(
     let records = read(&state.es, &runs).await.map_err(failed)?;
     let time = crate::preferences::time_display(&state, verified.map(|v| v.subject.as_str()), q.tz.as_deref()).await;
     let name = q.name.as_deref().unwrap_or("");
-    Ok(Json(answer(&records, name, q.page.unwrap_or(1), crate::credential_view::accounts_only(), runs.len() == MAX_RUNS, &time)))
+    Ok(Json(answer(&records, name, q.page.unwrap_or(1), runs.len() == MAX_RUNS, &time)))
 }
 
 #[cfg(test)]

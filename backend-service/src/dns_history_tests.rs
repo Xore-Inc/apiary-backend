@@ -61,11 +61,16 @@ fn one_name() -> Vec<Doc> {
 }
 
 async fn get(docs: Vec<Doc>, actor: &str, role: &str, query: &str) -> Value {
-    read_as(docs, actor, role, "/api/v1/dns/history", query).await
+    ok(read_as(docs, actor, role, "/api/v1/dns/history", query).await)
+}
+
+fn ok((status, body): (StatusCode, String)) -> Value {
+    assert_eq!(status, StatusCode::OK, "{body}");
+    serde_json::from_str(&body).unwrap()
 }
 
 /// One read through the real router, as `actor` with `role`.
-async fn read_as(docs: Vec<Doc>, actor: &str, role: &str, path: &str, query: &str) -> Value {
+async fn read_as(docs: Vec<Doc>, actor: &str, role: &str, path: &str, query: &str) -> (StatusCode, String) {
     let es = crate::test_store::serve(docs).await;
     let signer = Signer::generate();
     let mut state = crate::caller_limits_router_tests::state(&es);
@@ -86,8 +91,7 @@ async fn read_as(docs: Vec<Doc>, actor: &str, role: &str, path: &str, query: &st
     let response = crate::router(state).oneshot(request).await.unwrap();
     let status = response.status();
     let body = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
-    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
-    serde_json::from_slice(&body).unwrap()
+    (status, String::from_utf8_lossy(&body).into_owned())
 }
 
 fn rows(answer: &Value) -> Vec<(String, String, String, String, u64, String)> {
@@ -128,44 +132,14 @@ async fn a_record_written_again_or_reached_twice_counts_once() {
 }
 
 #[tokio::test]
-async fn a_run_the_caller_may_not_open_changes_no_row_and_no_number() {
-    let visible = vec![stored_run(R1, "a", "bob", "linux-sandbox", 10), sandbox(R1, "2026-12-20T10:00:00Z", &["mine.example.org"])];
-    let mut with_foreign = visible.clone();
-    with_foreign.push(stored_run(FOREIGN, "d", "alice", "linux-sandbox", 20));
-    with_foreign.push(sandbox(FOREIGN, "2026-12-23T10:00:00Z", &["theirs.example.org", "mine.example.org"]));
-    for query in ["", "?name=mine.example.org", "?name=theirs.example.org"] {
-        let before = get(visible.clone(), "bob", "viewer", query).await;
-        assert_eq!(before, get(with_foreign.clone(), "bob", "viewer", query).await, "{query}");
+async fn a_view_only_account_is_refused_also_for_its_own_runs() {
+    for query in ["", "?name=one.example.org"] {
+        let (status, body) = read_as(one_name(), "bob", "viewer", "/api/v1/dns/history", query).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        for recorded in ["example.org", "192.0.2."] {
+            assert!(!body.contains(recorded), "{body}");
+        }
     }
-    let admin = get(with_foreign, "bob", "admin", "?name=theirs.example.org").await;
-    assert_eq!(admin["pager"]["total"], 1);
-}
-
-#[tokio::test]
-async fn a_viewer_reads_neither_our_addresses_our_names_nor_a_token() {
-    let _addresses = crate::dashboard::override_self_ips(OWN_ADDRESS);
-    crate::own_addresses::override_domains(&["own.example"]);
-    let token_name = format!("{TOKEN}.tokens.example.net");
-    let docs = vec![
-        stored_run(R1, "a", "bob", "cape", 10),
-        cape("a", "guarded", "2026-12-20T10:00:00Z", json!([
-            {"request": OWN_NAME, "type": "A", "answers": answers(&[("A", OWN_ADDRESS)])},
-            {"request": token_name, "type": "A", "answers": answers(&[("A", "192.0.2.5")])},
-        ])),
-        (crate::canarytokens::CANARY_INDEX, TOKEN, json!({"id": TOKEN, "hostname": token_name.clone()})),
-    ];
-    let admin = get(docs.clone(), "bob", "admin", "").await.to_string();
-    for held in [OWN_ADDRESS, OWN_NAME, TOKEN] {
-        assert!(admin.contains(held), "{held}: {admin}");
-    }
-    let viewer = get(docs.clone(), "bob", "viewer", "").await;
-    for held in [OWN_ADDRESS, OWN_NAME, TOKEN] {
-        assert!(!viewer.to_string().contains(held), "{held}: {viewer}");
-    }
-    assert!(rows(&viewer).iter().all(|row| row.5.is_empty() || !row.2.contains(crate::viewer_rule::OURS)));
-    // Asking for a withheld name finds nothing that says it is there.
-    let asked = get(docs, "bob", "viewer", &format!("?name={OWN_NAME}")).await;
-    assert_eq!(asked["pager"]["total"], 0);
 }
 
 #[tokio::test]
@@ -186,20 +160,15 @@ async fn a_cape_record_written_after_the_run_is_not_that_runs() {
     let theirs = stored_run(FOREIGN, "a", "alice", "cape", 20);
     let record = |at: &str, address: &str| cape("a", "guarded", at, json!([{"request": "one.example.org", "type": "A", "answers": answers(&[("A", address)])}]));
 
-    let own = get(vec![mine.clone(), record("2026-12-20T10:59:00Z", "192.0.2.7")], "bob", "viewer", "").await;
+    let own = get(vec![mine.clone(), record("2026-12-20T10:59:00Z", "192.0.2.7")], "bob", "admin", "").await;
     assert_eq!(rows(&own).len(), 1);
 
     let later = record("2026-12-22T10:00:00Z", "192.0.2.9");
-    let none = get(vec![mine.clone()], "bob", "viewer", "").await;
-    for role in ["viewer", "admin"] {
-        let with = get(vec![mine.clone(), later.clone()], "bob", role, "").await;
-        assert_eq!(with["rows"], json!([]), "{role}");
-    }
-    assert_eq!(none, get(vec![mine.clone(), theirs.clone(), later.clone()], "bob", "viewer", "").await);
-    // The account whose analysis wrote it reads it, and so does an administrator
-    // through that run.
-    assert_eq!(rows(&get(vec![mine.clone(), theirs.clone(), later.clone()], "alice", "viewer", "").await).len(), 1);
-    assert_eq!(rows(&get(vec![mine, theirs, later], "bob", "admin", "").await).len(), 1);
+    assert_eq!(get(vec![mine.clone(), later.clone()], "bob", "admin", "").await["rows"], json!([]));
+    // Through the run whose analysis wrote it, it is there.
+    let through = get(vec![mine, theirs, later], "bob", "admin", "").await;
+    assert_eq!(rows(&through).len(), 1);
+    assert_eq!(through["rows"][0]["run_href"], json!(format!("/payloads/{}/runs?run={FOREIGN}", sha("a"))));
 }
 
 #[tokio::test]
@@ -215,8 +184,8 @@ async fn the_dns_rows_of_a_cape_report_are_withheld_like_the_report() {
         (crate::canarytokens::CANARY_INDEX, TOKEN, json!({"id": TOKEN, "hostname": token_name.clone()})),
     ];
     let path = format!("/api/v1/cape/{}/raw", sha("a"));
-    let admin = read_as(docs.clone(), "bob", "admin", &path, "").await["dns_rows"].to_string();
-    let viewer = read_as(docs, "bob", "viewer", &path, "").await;
+    let admin = ok(read_as(docs.clone(), "bob", "admin", &path, "").await)["dns_rows"].to_string();
+    let viewer = ok(read_as(docs, "bob", "viewer", &path, "").await);
     assert_eq!(viewer["dns_rows"].as_array().unwrap().len(), 1);
     for held in [OWN_ADDRESS, OWN_NAME, TOKEN] {
         assert!(admin.contains(held), "{held}: {admin}");
