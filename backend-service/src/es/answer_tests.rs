@@ -370,7 +370,7 @@ async fn elasticsearch_itself_is_understood() {
     assert!(kept("dashboard-port-demand-v1", json!({"match_all": {}})).await > 0, "port demand");
     crate::source_rows::refresh(&state, chrono::Utc::now()).await.expect("source rows");
     crate::canary_values::current(&state).await.expect("the values a view-only account is not shown");
-    crate::capture_coverage::coverage(State(state.clone()), None, axum::extract::Query(Default::default())).await.expect("capture coverage");
+    let _ = crate::capture_coverage::coverage(State(state.clone()), None, axum::extract::Query(Default::default())).await.expect("capture coverage");
     drop(ours);
 
     // Another day's index, whose shard is nowhere.
@@ -381,7 +381,12 @@ async fn elasticsearch_itself_is_understood() {
     let found = overview("cowrie").await;
     assert_eq!((&found["events"], &found["coverage"]["state"], &found["coverage"]["reasons"][0]["code"]), (&json!(3), &json!("partial"), &json!("shards_failed")), "{found}");
     crate::page_rollup::write_cycle(&state).await;
-    assert_eq!(stored().await, before, "the former snapshots stay");
+    let after = stored().await;
+    for page in &before {
+        // Those read other indices, whose shards are all there.
+        let whole = ["ja4l", "tcp-stack", "ics-"].iter().any(|part| page.0.contains(part));
+        assert_eq!(after.contains(page), !whole, "{}", page.0);
+    }
 
     // The list of additional sensors, with the index as its writer makes it.
     send(Method::PUT, "/dashboard-sensor-catalog-v1", json!({"settings": {"number_of_shards": 1, "number_of_replicas": 0}, "mappings": {"dynamic": false}})).await;
