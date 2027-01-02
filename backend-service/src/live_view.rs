@@ -524,11 +524,25 @@ pub(crate) async fn read_artifact(child: &WorkbenchChild, kind: &str, cap: u64) 
         return Err(RUN_FILES_ELSEWHERE.into());
     }
     let Some(path) = names.iter().find_map(|name| artifact_path(&dirs, root, name)) else { return Ok(None) };
-    let size = tokio::fs::metadata(&path).await.map_err(|err| err.to_string())?.len();
-    if size > cap {
-        return Err(format!("the run's {kind} file is {size} bytes, over the {cap}-byte read limit"));
+    let kind = kind.to_string();
+    tokio::task::spawn_blocking(move || read_within(&path, &kind, cap).map(Some)).await.map_err(|err| err.to_string())?
+}
+
+/// A file of at most `cap` bytes, whatever its size says before the read.
+fn read_within(path: &std::path::Path, kind: &str, cap: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let file = host_fs::local::open_plain(path).map_err(|err| err.to_string())?;
+    let mut size = file.metadata().map_err(|err| err.to_string())?.len();
+    let mut bytes = Vec::new();
+    if size <= cap {
+        // One byte past the limit tells a file that has grown since.
+        file.take(cap.saturating_add(1)).read_to_end(&mut bytes).map_err(|err| err.to_string())?;
+        size = bytes.len() as u64;
     }
-    tokio::fs::read(&path).await.map(Some).map_err(|err| err.to_string())
+    if size > cap {
+        return Err(format!("the run's {kind} file is over the {cap}-byte read limit"));
+    }
+    Ok(bytes)
 }
 
 /// The run files are mounted only on the backend that submits runs (#4869). On
@@ -823,6 +837,16 @@ pub async fn recording(
 
 #[cfg(test)]
 mod tests {
+    /// apiary-backend#284: the limit holds for what is read, not only for the
+    /// size seen before. A file of /proc says 0 and holds more.
+    #[test]
+    fn a_file_that_holds_more_than_its_size_says_is_held_to_the_limit() {
+        let path = std::path::Path::new("/proc/self/status");
+        assert_eq!(std::fs::metadata(path).unwrap().len(), 0);
+        assert!(super::read_within(path, "webpages", 10).unwrap_err().contains("over the 10-byte"));
+        assert!(!super::read_within(path, "webpages", 1 << 20).unwrap().is_empty());
+    }
+
     use super::*;
     use crate::run_options::RunOptions;
 

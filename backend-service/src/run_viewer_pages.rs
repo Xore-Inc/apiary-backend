@@ -351,12 +351,19 @@ pub(crate) async fn read_webpages(child: &crate::workbench_domain::WorkbenchChil
     let bytes = crate::live_view::read_artifact(child, "webpages", WEBPAGES_CAP)
         .await
         .map_err(|err| error(axum::http::StatusCode::BAD_GATEWAY, err))?;
-    Ok(bytes.and_then(|bytes| {
+    let Some(bytes) = bytes else { return Ok(None) };
+    Ok(parse_webpages(bytes).await)
+}
+
+/// The report's JSON, parsed off the request's thread: it may be megabytes.
+async fn parse_webpages(bytes: Vec<u8>) -> Option<Value> {
+    let parse = move || {
         // One JSON document; older runs wrote one object per line, the last complete.
         serde_json::from_slice::<Value>(&bytes)
             .ok()
             .or_else(|| String::from_utf8_lossy(&bytes).lines().rev().find_map(|line| serde_json::from_str(line).ok()))
-    }))
+    };
+    tokio::task::spawn_blocking(parse).await.ok().flatten()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -853,6 +860,18 @@ mod tests {
         let answer = navigation(&nav((1..=300).map(big).collect()), "time");
         assert!(serde_json::to_string(&answer).unwrap().len() < 4 * 1024 * 1024 + 4096);
         assert!(answer["omitted_text"].as_str().unwrap().contains("are not shown here"));
+    }
+
+    /// apiary-backend#284: on one thread, another task gets its turn while a
+    /// large report is parsed.
+    #[tokio::test]
+    async fn a_report_is_parsed_off_the_requests_thread() {
+        let other_ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = other_ran.clone();
+        tokio::spawn(async move { flag.store(true, std::sync::atomic::Ordering::SeqCst) });
+        let report = format!("{{\"pages\": [{}0]}}", "0,".repeat(2_000_000));
+        assert!(super::parse_webpages(report.into_bytes()).await.is_some());
+        assert!(other_ran.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[test]
