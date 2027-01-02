@@ -2168,7 +2168,8 @@ pub fn plan_artifacts(run: &WorkbenchRun, others: &Referenced, completed_at: imp
             "windows-sandbox" | "browser-check" if crate::run_purge::is_windows_job_id(&child.job) => {
                 artifacts.push(Artifact::WindowsJob { job: child.job.clone() })
             }
-            "linux-sandbox" | "windows-sandbox" | "browser-check" => {
+            "windows-ghosts" if crate::run_purge::is_ghosts_job_id(&child.job) => artifacts.push(Artifact::GhostsJob { job: child.job.clone() }),
+            "linux-sandbox" | "windows-sandbox" | "windows-ghosts" | "browser-check" => {
                 if !child.job.is_empty() {
                     kept.push(format!("{id}: job id {} has no known shape", child.job));
                 }
@@ -2202,6 +2203,8 @@ pub fn plan_artifacts(run: &WorkbenchRun, others: &Referenced, completed_at: imp
             artifacts.push(Artifact::LinuxJob { job: attempt.job.clone() });
         } else if crate::run_purge::is_windows_job_id(&attempt.job) {
             artifacts.push(Artifact::WindowsJob { job: attempt.job.clone() });
+        } else if crate::run_purge::is_ghosts_job_id(&attempt.job) {
+            artifacts.push(Artifact::GhostsJob { job: attempt.job.clone() });
         }
     }
     for tool in &run.tools {
@@ -2235,7 +2238,7 @@ async fn delete_index_docs(state: &AppState, run: &WorkbenchRun, artifacts: &[cr
     };
     for artifact in artifacts {
         match artifact {
-            Artifact::LinuxJob { job } | Artifact::WindowsJob { job } => {
+            Artifact::LinuxJob { job } | Artifact::WindowsJob { job } | Artifact::GhostsJob { job } => {
                 note("sandbox-analysis-v1", state.es.delete_doc("sandbox-analysis-v1", &format!("sandbox:{job}")).await.is_ok());
             }
             Artifact::CapeResult { sha256 } => note("cape-analysis-v1", state.es.delete_doc("cape-analysis-v1", &format!("cape:{sha256}")).await.is_ok()),

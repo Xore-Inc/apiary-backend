@@ -1,0 +1,31 @@
+{
+  "windows-job": [
+    "windows-20261202T033944-cccccccccccc",
+    "windows-20270101T000000-0123456789ab"
+  ],
+  "ghosts-job": [
+    "windows-ghosts-20261202T033944Z-cccccccccccc",
+    "windows-ghosts-20270101T000000Z-0123456789ab"
+  ],
+  "neither": [
+    "",
+    "windows-20261202T033944Z-cccccccccccc",
+    "windows-ghosts-20261202T033944-cccccccccccc",
+    "windows-ghosts-20261202T033944Z-cccccccccccc\n",
+    "windows-20261202T033944-cccccccccccc\n",
+    " windows-ghosts-20261202T033944Z-cccccccccccc",
+    "windows-ghosts-20261202T033944Z-CCCCCCCCCCCC",
+    "windows-ghosts-20261202T033944Z-ccccccccccc",
+    "windows-ghosts-20261202T033944Z-ccccccccccccc",
+    "windows-ghosts-2026120T033944Z-cccccccccccc",
+    "windows-ghosts-\u0662\u0660\u0662\u06661202T033944Z-cccccccccccc",
+    "windows-ghosts-20261202T033944Z-cccccccccccc.json",
+    "windows-ghosts-20261202T033944Z-cccccccccccc/..",
+    "windows-ghosts-../../../etc/passwd",
+    "windows-ghosts-*",
+    "windows-ghosts-ghosts-20261202T033944Z-cccccccccccc",
+    "windows-probe-20261202T033944",
+    "ghosts-20261202T033944Z-cccccccccccc",
+    "linux-20261202T033944Z-cccccccccccc"
+  ]
+}
