@@ -495,6 +495,9 @@ struct Notifier {
     /// #1750's ingestion check aggregates a week of documents per index, so
     /// it runs on INGEST_CHECK_EVERY rather than on every 60s pass.
     last_ingest_check: Option<std::time::Instant>,
+    /// How often the check that is running runs, which says how long a
+    /// condition must have been missing to have been gone.
+    checking_every: Duration,
     /// Whether the alert store has the fields a finding is stored in. Until
     /// it has, alerts are written without them: Elasticsearch would guess
     /// their types from the first value.
@@ -566,11 +569,18 @@ impl Notifier {
             // APIARY#4709: a resolved alert with something new is open again. Not
             // in the first pass, which sends nothing.
             let reopened = existed && !mark_only && alert_review::reopen(&mut record, &finding, self.watching_since, chrono::Utc::now());
+            if existed && !mark_only && !reopened {
+                let absent_after = chrono::Duration::from_std(self.checking_every * 3 / 2).unwrap_or_default().max(chrono::Duration::minutes(3));
+                alert_review::back_within(&mut record, &finding, absent_after, self.watching_since, chrono::Utc::now());
+            }
             let acknowledged = record["Acknowledged"].as_bool().unwrap_or(false);
             let last_notified = record["LastNotified"]
                 .as_str()
                 .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok());
-            let due = !mark_only && notify_due(last_notified, acknowledged, chrono::Utc::now(), self.cooldown);
+            // APIARY#4709: a resolved alert is quiet; `reopen` above ends that.
+            let due = !mark_only
+                && !alert_review::silences(&record)
+                && notify_due(last_notified, acknowledged, chrono::Utc::now(), self.cooldown);
             // A look-up made for this version of the source stays: this pass
             // did not repeat it.
             let waits = self.again.get(key).is_some_and(|(version, at)| *version == finding.looked_up_for && *at > std::time::Instant::now());
@@ -590,7 +600,11 @@ impl Notifier {
                 record["Title"] = json!(finding.title);
                 record["Reason"] = json!(finding.reason);
             }
-            record["LastSeen"] = json!(now);
+            // APIARY#4709: a resolved condition that is back after more than an
+            // hour keeps its old time until `reopen` has opened it again.
+            if !(existed && !reopened && alert_review::awaits_reopen(&record, &finding, chrono::Utc::now())) {
+                record["LastSeen"] = json!(now);
+            }
             record["Count"] = json!(record["Count"].as_u64().unwrap_or(0) + 1);
             // APIARY#4707: a held alert is not sent, so when it was last sent
             // and whether it is acknowledged stay as they are.
@@ -1526,7 +1540,9 @@ impl Notifier {
         // 14. Ingestion lag per index (#1750), on its own slower cadence.
         if self.last_ingest_check.is_none_or(|at| at.elapsed() >= INGEST_CHECK_EVERY) {
             self.last_ingest_check = Some(std::time::Instant::now());
+            self.checking_every = INGEST_CHECK_EVERY;
             crate::isolate::item("alert-notifier", "ingest-lag", self.ingest_lag_alerts(mark_only)).await;
+            self.checking_every = INTERVAL;
         }
 
         // Webhook fan-out for everything that newly notified.
@@ -1831,6 +1847,7 @@ async fn alert_notifier_loop(state: AppState) {
         windows: Vec::new(),
         watching_since: chrono::Utc::now(),
         last_ingest_check: None,
+        checking_every: INTERVAL,
         fields_ready: false,
         to_look_up: Vec::new(),
         slow: Default::default(),
@@ -1861,6 +1878,7 @@ fn test_notifier(state: &AppState, webhook: &str) -> Notifier {
         windows: Vec::new(),
         watching_since: chrono::Utc::now(),
         last_ingest_check: Some(std::time::Instant::now()),
+        checking_every: INTERVAL,
         fields_ready: false,
         to_look_up: Vec::new(),
         slow: Default::default(),

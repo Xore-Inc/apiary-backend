@@ -299,3 +299,115 @@ async fn a_resolved_alert_is_sent_again_only_for_something_new() {
     assert_eq!(record["Acknowledged"], false);
     assert_eq!(got.lock().unwrap().len(), 2);
 }
+
+/// APIARY#4709, decided 1 January: a resolved alert stays quiet until there is
+/// new evidence, though its cause goes on and nobody marked it as seen.
+#[tokio::test]
+async fn a_resolved_alert_stays_quiet_while_its_cause_goes_on() {
+    let store = Store::start().await;
+    let (hook, got) = webhook(200).await;
+    let mut notifier = test_notifier(&state(&store.url), &hook);
+    notifier.watching_since = chrono::Utc::now() - chrono::Duration::days(1);
+    pass(&mut notifier, &[silent("alpha")]).await;
+    let key = silent("alpha").key();
+    let mut record = store.get(ALERT_INDEX, &key);
+    let long_ago = (chrono::Utc::now() - chrono::Duration::days(2)).to_rfc3339();
+    record["LastNotified"] = json!(long_ago);
+    record["Review"] = json!({"state": "resolved", "owner": "alice", "occurrence": 1, "revision": 1, "since": long_ago});
+    store.put(ALERT_INDEX, &key, record);
+
+    pass(&mut notifier, &[silent("alpha")]).await;
+    pass(&mut notifier, &[silent("alpha")]).await;
+    assert_eq!(got.lock().unwrap().len(), 1, "only the message from before it was resolved");
+    let record = store.get(ALERT_INDEX, &key);
+    assert_eq!((record["Acknowledged"].clone(), record["LastNotified"].clone()), (json!(false), json!(long_ago)));
+}
+
+#[tokio::test]
+async fn an_alert_resolved_while_held_is_not_in_the_windows_summary() {
+    let store = Store::start().await;
+    let (hook, got) = webhook(200).await;
+    let state = state(&store.url);
+    store.put(WINDOWS, "w1", json!(window("w1", -5, 60)));
+    let mut notifier = test_notifier(&state, &hook);
+    pass(&mut notifier, &[silent("cowrie"), silent("dionaea")]).await;
+    let mut record = store.get(ALERT_INDEX, "stale:dionaea");
+    record["Review"] = json!({"state": "resolved", "occurrence": 1, "revision": 1, "since": chrono::Utc::now()});
+    store.put(ALERT_INDEX, "stale:dionaea", record);
+
+    store.put(WINDOWS, "w1", json!(window("w1", -60, -1)));
+    pass(&mut notifier, &[silent("cowrie"), silent("dionaea")]).await;
+    let sent = got.lock().unwrap().clone();
+    assert!(sent.len() == 1 && sent[0].contains("cowrie is silent") && !sent[0].contains("dionaea"), "{sent:?}");
+}
+
+#[tokio::test]
+async fn a_condition_back_within_the_hour_is_noted_in_the_resolved_alerts_history() {
+    let store = Store::start().await;
+    let (hook, got) = webhook(200).await;
+    let mut notifier = test_notifier(&state(&store.url), &hook);
+    notifier.watching_since = chrono::Utc::now() - chrono::Duration::days(1);
+    let condition = Finding::new(AlertKind::DeadLetters, "");
+    pass(&mut notifier, std::slice::from_ref(&condition)).await;
+    let key = condition.key();
+    let mut record = store.get(ALERT_INDEX, &key);
+    let earlier = (chrono::Utc::now() - chrono::Duration::minutes(20)).to_rfc3339();
+    record["LastSeen"] = json!(earlier);
+    record["Review"] = json!({"state": "resolved", "occurrence": 1, "revision": 1, "since": earlier});
+    store.put(ALERT_INDEX, &key, record);
+
+    pass(&mut notifier, std::slice::from_ref(&condition)).await;
+    assert_eq!(got.lock().unwrap().len(), 1);
+    assert_eq!(store.get(ALERT_INDEX, &key)["Review"]["history"][0]["action"], "same-occurrence");
+}
+
+/// The ingestion checks, the delivery lag among them, run every ten minutes: a
+/// condition seen at the last one never left.
+#[tokio::test]
+async fn a_slow_check_that_finds_it_again_notes_no_return() {
+    let store = Store::start().await;
+    let (hook, _got) = webhook(200).await;
+    let mut notifier = test_notifier(&state(&store.url), &hook);
+    notifier.watching_since = chrono::Utc::now() - chrono::Duration::days(1);
+    notifier.checking_every = INGEST_CHECK_EVERY;
+    let condition = Finding::new(AlertKind::DeliveryLag, "");
+    pass(&mut notifier, std::slice::from_ref(&condition)).await;
+    let key = condition.key();
+    let mut record = store.get(ALERT_INDEX, &key);
+    let earlier = (chrono::Utc::now() - INGEST_CHECK_EVERY).to_rfc3339();
+    record["LastSeen"] = json!(earlier);
+    record["Review"] = json!({"state": "resolved", "occurrence": 1, "revision": 1, "since": earlier});
+    store.put(ALERT_INDEX, &key, record);
+
+    pass(&mut notifier, std::slice::from_ref(&condition)).await;
+    assert!(store.get(ALERT_INDEX, &key)["Review"]["history"].as_array().is_none_or(Vec::is_empty));
+}
+
+/// APIARY#4709: a resolved condition without events that is back opens again,
+/// also when the worker has just started and its first pass only marks.
+#[tokio::test]
+async fn a_resolved_condition_back_as_the_worker_starts_opens_again() {
+    let hours = |n: i64| (chrono::Utc::now() - chrono::Duration::hours(n)).to_rfc3339();
+    for restart in [false, true] {
+        let store = Store::start().await;
+        let (hook, got) = webhook(200).await;
+        let mut notifier = test_notifier(&state(&store.url), &hook);
+        let feed = crate::alert_findings::ingest_lag("sensor", &["idx: stopped".to_string()], 1);
+        let key = feed.key();
+        // Resolved six hours ago, last seen five hours ago.
+        let review = json!({"state": "resolved", "owner": "alice", "occurrence": 1, "revision": 1, "since": hours(6)});
+        store.put(ALERT_INDEX, &key, json!({"Key": key, "FirstSeen": hours(30), "Count": 5, "Acknowledged": false, "LastNotified": hours(7), "LastSeen": hours(5), "Review": review}));
+        notifier.fields_ready = true;
+        if restart {
+            // The first pass of a fresh worker only marks.
+            notifier.observe(feed.clone(), true).await;
+            notifier.flush().await;
+        }
+        notifier.watching_since = chrono::Utc::now() - chrono::Duration::minutes(10);
+        for _ in 0..3 {
+            pass(&mut notifier, std::slice::from_ref(&feed)).await;
+        }
+        let record = store.get(ALERT_INDEX, &key);
+        assert_eq!((&record["Review"]["state"], got.lock().unwrap().len()), (&json!("unassigned"), 1), "restart={restart}: {record}");
+    }
+}

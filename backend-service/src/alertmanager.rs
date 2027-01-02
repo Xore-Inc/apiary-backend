@@ -41,6 +41,8 @@ const MUTE_BY: &str = "apiary-backend";
 const MUTE_HOURS: i64 = 48;
 /// The creator of the silence that stands for one maintenance window.
 const WINDOW_BY: &str = "apiary-backend-window";
+/// The creator of the silence that stands for one feed's resolved alert.
+const RESOLVED_BY: &str = "apiary-backend-resolved";
 const ALERT_NAME: &str = "IngestStalled";
 const SEND_EVERY: Duration = Duration::from_secs(60);
 /// How long a firing alert stays open in Alertmanager without a refresh.
@@ -377,6 +379,52 @@ async fn window_silences(client: &reqwest::Client, url: &str, windows: &[Window]
     Ok(())
 }
 
+/// The codes of the feeds whose dashboard alert is resolved.
+async fn resolved_codes(es: &Es, records: &[Lifecycle]) -> anyhow::Result<Vec<String>> {
+    let mut resolved = Vec::new();
+    for record in records {
+        let key = crate::finding::Finding::new(AlertKind::IngestLag, &record.feed).key();
+        if es.get_doc(crate::worker::ALERT_INDEX, &key).await?.is_some_and(|alert| crate::alert_review::silences(&alert)) {
+            resolved.push(record.code.clone());
+        }
+    }
+    Ok(resolved)
+}
+
+/// A silence in Alertmanager for each feed whose dashboard alert is resolved,
+/// and none for one that is open again (APIARY#4709: resolved stays quiet).
+async fn resolved_silences(es: &Es, client: &reqwest::Client, url: &str, now: DateTime<Utc>) -> anyhow::Result<()> {
+    let wanted = resolved_codes(es, &lifecycles(es).await?).await?;
+    let silences: Vec<Value> = client.get(format!("{url}/api/v2/silences")).send().await?.error_for_status()?.json().await?;
+    let mine: Vec<&Value> = silences.iter().filter(|s| s["createdBy"] == RESOLVED_BY && s["status"]["state"] != "expired").collect();
+    let lasts = |silence: &Value| {
+        let ends = silence["endsAt"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok());
+        ends.is_some_and(|at| at.with_timezone(&Utc) - now > chrono::Duration::hours(MUTE_HOURS / 2))
+    };
+    for code in &wanted {
+        if mine.iter().any(|s| s["comment"] == code.as_str() && lasts(s)) {
+            continue;
+        }
+        let matcher = |name: &str, value: &str| json!({"name": name, "value": value, "isRegex": false, "isEqual": true});
+        let silence = json!({
+            "matchers": [matcher("alertname", ALERT_NAME), matcher("feed", code)],
+            "startsAt": stamp(now),
+            "endsAt": stamp(now + chrono::Duration::hours(MUTE_HOURS)),
+            "createdBy": RESOLVED_BY,
+            "comment": code,
+        });
+        client.post(format!("{url}/api/v2/silences")).json(&silence).send().await?.error_for_status()?;
+    }
+    for silence in mine {
+        if !wanted.iter().any(|code| silence["comment"] == code.as_str()) {
+            if let Some(id) = silence["id"].as_str().and_then(silence_id) {
+                client.delete(format!("{url}/api/v2/silence/{id}")).send().await?.error_for_status()?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Posts the recorded state once, unless sending is suppressed.
 async fn send(es: &Es, client: &reqwest::Client, url: &str) -> anyhow::Result<()> {
     let (settings, _) = settings(es).await?;
@@ -390,6 +438,9 @@ async fn send(es: &Es, client: &reqwest::Client, url: &str) -> anyhow::Result<()
             }
         }
         Err(error) => tracing::warn!(%error, "maintenance windows could not be read"),
+    }
+    if let Err(error) = resolved_silences(es, client, url, now).await {
+        tracing::warn!(%error, "resolved alerts could not be applied in Alertmanager");
     }
     if suppression(&settings).is_some() {
         return mute(client, url, now).await;
@@ -498,7 +549,9 @@ async fn service(url: Option<&str>) -> (Value, Vec<Value>) {
         .and_then(|body| serde_json::from_str::<Vec<Value>>(&body).ok())
         .unwrap_or_default()
         .iter()
-        .filter(|silence| silence["status"]["state"] != "expired" && silence["createdBy"] != MUTE_BY && silence["createdBy"] != WINDOW_BY)
+        .filter(|silence| silence["status"]["state"] != "expired")
+        // The backend's own silences are explained on the feed's row.
+        .filter(|silence| ![MUTE_BY, WINDOW_BY, RESOLVED_BY].iter().any(|own| silence["createdBy"] == *own))
         .map(|silence| {
             let feed = silence["matchers"]
                 .as_array()
@@ -542,6 +595,7 @@ pub async fn overview(State(state): State<AppState>, binding: ActorBinding) -> R
         silence["feed_name"] = json!(name);
     }
     let now = Utc::now();
+    let resolved = resolved_codes(&state.es, &records).await.map_err(bad_gateway)?;
     let held = alert_windows::all(&state.es).await.unwrap_or_default().iter().any(|window| window.open_at(now) && holds_feeds(window));
     let alerts: Vec<Value> = records
         .iter()
@@ -551,7 +605,8 @@ pub async fn overview(State(state): State<AppState>, binding: ActorBinding) -> R
             row["label"] = json!(label);
             row["tone"] = json!(tone);
             row["why"] = json!(why);
-            row["suppressed"] = json!(suppression(&settings).or(held.then_some("A maintenance window holds it.")));
+            let quiet = resolved.contains(&record.code).then_some("Its alert is resolved: nothing is sent until there is new evidence.");
+            row["suppressed"] = json!(suppression(&settings).or(held.then_some("A maintenance window holds it.")).or(quiet));
             row
         })
         .collect();
@@ -922,6 +977,64 @@ mod tests {
                        alertmanager_notifications_failed_total{integration=\"email\",reason=\"other\"} 1\n";
         assert_eq!(email_counter(metrics, "alertmanager_notifications_total"), 3);
         assert_eq!(email_counter(metrics, "alertmanager_notifications_failed_total"), 1);
+    }
+
+    /// An Alertmanager that keeps the silences it is given.
+    async fn fake_alertmanager() -> (String, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
+        let held = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let seen = held.clone();
+        let app = axum::Router::new().fallback(move |method: axum::http::Method, uri: axum::http::Uri, body: String| {
+            let held = seen.clone();
+            async move {
+                let mut held = held.lock().unwrap();
+                match (method.as_str(), uri.path()) {
+                    ("GET", "/api/v2/silences") => axum::Json(json!(*held)),
+                    ("POST", "/api/v2/silences") => {
+                        let mut silence: Value = serde_json::from_str(&body).unwrap();
+                        silence["id"] = json!(format!("00000000-0000-0000-0000-{:012}", held.len()));
+                        silence["status"] = json!({"state": "active"});
+                        held.push(silence);
+                        axum::Json(json!({}))
+                    }
+                    ("DELETE", path) => {
+                        held.retain(|silence| !path.ends_with(silence["id"].as_str().unwrap()));
+                        axum::Json(json!({}))
+                    }
+                    _ => axum::Json(json!([])),
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url, held)
+    }
+
+    /// APIARY#4709: resolving the dashboard's alert also quiets the mail.
+    #[tokio::test]
+    async fn a_feed_whose_alert_is_resolved_is_silenced_until_it_is_open_again() {
+        let store = crate::alert_windows::tests::Store::start().await;
+        let es = Es::connect(&store.url).unwrap();
+        let (url, held) = fake_alertmanager().await;
+        observe(&es, "sensor", "f1", 2, 2, 1).await;
+        let key = crate::alert_findings::ingest_lag("sensor", &[], 2).key();
+        let review = |state: &str| store.put(crate::worker::ALERT_INDEX, &key, json!({"Key": key, "Review": {"state": state}}));
+        let mine = || held.lock().unwrap().iter().filter(|s| s["createdBy"] == "apiary-backend-resolved").cloned().collect::<Vec<_>>();
+
+        review("resolved");
+        send(&es, &client(), &url).await.unwrap();
+        send(&es, &client(), &url).await.unwrap();
+        let silences = mine();
+        assert_eq!(silences.len(), 1, "one silence, not one a pass: {silences:?}");
+        assert!(silences[0]["matchers"].to_string().contains("\"f1\""), "{silences:?}");
+        // It is the backend's own: the page explains the feed, not a silence
+        // somebody would have to end.
+        assert!(service(Some(&url)).await.1.is_empty());
+        assert_eq!(resolved_codes(&es, &lifecycles(&es).await.unwrap()).await.unwrap(), ["f1"]);
+
+        review("unassigned");
+        send(&es, &client(), &url).await.unwrap();
+        assert!(mine().is_empty());
     }
 
     /// Against a real Elasticsearch and Alertmanager with a local mail sink:

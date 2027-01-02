@@ -78,6 +78,11 @@ pub struct Attempt {
     pub finished_at: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub finished_source: String,
+    /// APIARY#4708: when this service first saw the finished result, which is when
+    /// its report could be opened. Only for a completed attempt. There is no
+    /// "first evidence" time: no analyzer reports one.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub report_ready_at: String,
     /// The outcome; empty while the attempt is open.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub state: String,
@@ -236,6 +241,9 @@ pub fn track(
         attempt.job = child.job.clone();
         attempt.finished_at = stamp.clone();
         attempt.finished_source = "observed".into();
+        if child.state == "completed" {
+            attempt.report_ready_at = stamp.clone();
+        }
         if !attempt.job.is_empty() {
             if let Some(result) = result_for(&attempt.analyzer_id, attempt.number, &attempt.queued_at, None) {
                 take_host_times(attempt, &result, now);

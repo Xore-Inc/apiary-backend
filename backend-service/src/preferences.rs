@@ -50,13 +50,21 @@ async fn current_users(state: &AppState) -> anyhow::Result<Option<UsersVersion>>
 }
 
 /// The accounts that may hold an alert (APIARY#4709): `(subject, username)` of
-/// the roster's administrators.
+/// the roster's administrators. An account made again in the identity provider
+/// is stored twice under one name; the one seen last counts (apiary-backend#263).
 pub(crate) async fn administrators(state: &AppState) -> anyhow::Result<Vec<(String, String)>> {
     let doc = load_users_doc(state).await?.doc;
-    Ok(doc["payload"]["users"]
-        .as_array()
+    let seen = |user: &Value| user["last_seen_at"].as_str().unwrap_or_default().to_string();
+    let mut latest: Vec<&Value> = Vec::new();
+    for user in doc["payload"]["users"].as_array().into_iter().flatten() {
+        match latest.iter_mut().find(|kept| kept["last_username"] == user["last_username"]) {
+            Some(kept) if seen(user) >= seen(kept) => *kept = user,
+            Some(_) => {}
+            None => latest.push(user),
+        }
+    }
+    Ok(latest
         .into_iter()
-        .flatten()
         .filter(|user| user["role_snapshot"] == "admin")
         .filter_map(|user| Some((user["subject"].as_str()?.to_string(), user["last_username"].as_str()?.to_string())))
         .collect())

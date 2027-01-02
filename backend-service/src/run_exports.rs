@@ -51,17 +51,29 @@ pub struct ExportFile {
 /// Every export of a run, `kind` and `id` as for the run archive: `sandbox`
 /// and its record, or `cape` and CAPE's stored analysis.
 pub fn build(kind: &str, id: &str, record: &Value) -> Vec<ExportFile> {
+    build_with(kind, id, record, None)
+}
+
+fn build_with(kind: &str, id: &str, record: &Value, webpages: Option<&Value>) -> Vec<ExportFile> {
     // These leave the service as downloads, so our own addresses are masked.
     let mut record = record.clone();
     crate::exports::mask_own_in(&mut record);
     let record = &record;
-    render(&if kind == "cape" { cape_facts(id, record) } else { sandbox_facts(id, record) })
+    let mut facts = if kind == "cape" { cape_facts(id, record) } else { sandbox_facts(id, record) };
+    if kind != "cape" && webpages.is_some() {
+        let sandbox = &record["sandbox"];
+        let url_run = !first(&[text(&sandbox["target"], "url"), text(&record["target"], "url")]).is_empty();
+        facts.coverage = crate::run_coverage::coverage(Some(sandbox), url_run, webpages);
+    }
+    render(&facts)
 }
 
 /// What a run's single downloads and its archive carry: [`build`]'s files and
 /// the Navigator layer. The reduced handoff renders without the layer.
-pub fn downloads(kind: &str, id: &str, record: &Value) -> Vec<ExportFile> {
-    let mut files = build(kind, id, record);
+/// `webpages` is a web page run's page report, where the caller could read it:
+/// it says which pages were seen (APIARY#4723).
+pub fn downloads(kind: &str, id: &str, record: &Value, webpages: Option<&Value>) -> Vec<ExportFile> {
+    let mut files = build_with(kind, id, record, webpages);
     files.push(navigator::file(kind, id, record));
     files
 }
@@ -991,6 +1003,20 @@ mod tests {
         assert_eq!(said(&whole), ["", "", "", "null"]);
     }
 
+    /// APIARY#4723: a web page run's exports answer from its page report, as the viewer does.
+    #[test]
+    fn a_web_page_runs_report_confirms_the_page_its_page_report_saw() {
+        let record = json!({"sandbox": {"target": {"url": "https://example.test/"}, "webpages": {"pages": 1, "requests": 2}}});
+        let pages = json!({"pages": [{"id": "1", "first_seen": 1796508152.5}]});
+        let line = |webpages: Option<&Value>| {
+            let files = downloads("sandbox", "w-1", &record, webpages);
+            let report = String::from_utf8(files[0].bytes.clone()).unwrap();
+            report.lines().find(|line| line.contains("The browser was seen opening a page")).unwrap().trim().to_string()
+        };
+        assert!(line(None).contains("Partly"), "{}", line(None));
+        assert!(line(Some(&pages)).contains(": Confirmed. A page was recorded with the time it was opened."), "{}", line(Some(&pages)));
+    }
+
     #[test]
     fn no_export_names_a_public_address_of_ours() {
         let _own = crate::dashboard::override_self_ips("203.0.113.7");
@@ -1169,7 +1195,7 @@ mod tests {
             ("exchange", "cape", "ef6c0e2b8f4ad1e1c3b4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f7081922"),
         ] {
             let record: Value = serde_json::from_str(&std::fs::read_to_string(dir.join(format!("{fixture}.record.json"))).expect("fixture record")).expect("fixture JSON");
-            for file in downloads(kind, id, &record) {
+            for file in downloads(kind, id, &record, None) {
                 let name = format!("{fixture}.{}", file.path.trim_start_matches("report/"));
                 let path = dir.join(&name);
                 if update {
