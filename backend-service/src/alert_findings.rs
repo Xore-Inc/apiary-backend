@@ -691,7 +691,7 @@ pub fn sandbox_failed(failed: i64, jobs: &[Value]) -> Finding {
         if is_sha256(sha) {
             // A job of a run that hides its source names none.
             let (at, source) = (text(&job["requested_at"]), text(&job["source"]));
-            let from = if source.is_empty() { at } else { format!("{at} from {source}") };
+            let from = if source.is_empty() { at.to_string() } else { format!("{at} from {source}") };
             finding = finding.fact("Requested", from);
         }
     }
