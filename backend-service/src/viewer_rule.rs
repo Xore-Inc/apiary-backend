@@ -169,6 +169,7 @@ const NOT_KEPT: &[&str] = &["event.original", "event.reason", "destination.domai
 pub(crate) const NETWORK_SENSORS: &[&str] = &["suricata", "zeek", "zeek-proxy"];
 /// Where such a record has its ports.
 pub(crate) const PORT_FIELDS: &[&str] = &["destination.port", "source.port", "suricata.eve.dest_port", "suricata.eve.src_port"];
+const PROTOCOL_FIELDS: &[&str] = &["network.transport", "suricata.eve.proto"];
 
 fn below(path: &str, parents: &[&str]) -> bool {
     parents.iter().any(|parent| path.strip_prefix(parent).is_some_and(|rest| rest.is_empty() || rest.starts_with('.')))
@@ -199,8 +200,9 @@ pub(crate) fn withhold_captured(doc: &mut Value, ports: &MessagePorts) {
     let stated: Vec<u64> = PORT_FIELDS.iter().filter_map(|path| at(doc, path).and_then(Value::as_u64)).collect();
     let is_one = match ports {
         MessagePorts::NotRead => true,
+        MessagePorts::Known(known) if known.is_empty() => false,
         // Fields without the port: it cannot be told, unless there is none.
-        MessagePorts::Known(_) if stated.is_empty() => !["suricata.eve.proto", "network.transport"]
+        MessagePorts::Known(_) if stated.is_empty() => !PROTOCOL_FIELDS
             .iter()
             .any(|path| at(doc, path).and_then(Value::as_str).is_some_and(|proto| proto.to_ascii_lowercase().contains("icmp"))),
         MessagePorts::Known(known) => stated.iter().any(|port| u16::try_from(*port).is_ok_and(|port| known.contains(&port))),
@@ -261,7 +263,11 @@ pub(crate) fn captures() -> Option<Value> {
         MessagePorts::NotRead => Some(sensors),
         MessagePorts::Known(ports) if ports.is_empty() => None,
         MessagePorts::Known(ports) => {
-            let on: Vec<Value> = PORT_FIELDS.iter().map(|field| json!({"terms": {*field: &ports}})).collect();
+            let mut on: Vec<Value> = PORT_FIELDS.iter().map(|field| json!({"terms": {*field: &ports}})).collect();
+            // As in `withhold_captured`: no port stated, and not for want of one.
+            let states_one = PORT_FIELDS.iter().map(|field| json!({"exists": {"field": field}}));
+            let has_none = PROTOCOL_FIELDS.iter().map(|field| json!({"terms": {*field: ["icmp", "ICMP", "icmp6", "ICMP6", "ipv6-icmp", "IPv6-ICMP"]}}));
+            on.push(json!({"bool": {"must_not": states_one.chain(has_none).collect::<Vec<_>>()}}));
             Some(json!({"bool": {"filter": [sensors, {"bool": {"should": on, "minimum_should_match": 1}}]}}))
         }
     }

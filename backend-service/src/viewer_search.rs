@@ -2559,6 +2559,8 @@ mod tests {
         }
         let mut other = record("zeek", json!({"uid": "willow"}));
         other["zeek"] = json!({"password": "hush24", "uri": "/yarrow"});
+        // The one above states no port, and is withheld whole.
+        other["destination"] = json!({"port": 80});
         other["user"] = json!({"password": "hush25", "name": "yew"});
         docs.push(other);
         let many: serde_json::Map<String, Value> = (0..150).map(|n| (format!("k{n}"), json!(format!("value{n:03}")))).collect();
@@ -2619,7 +2621,7 @@ mod tests {
             "suricata": {"eve": {"alert": {"signature": "ET POLICY medlar"}, "http": {"url": [text]}, "payload_printable": text}}});
         docs.push(alert(("192.0.2.9", 40012), ("203.0.113.7", 5070), "sorrel"));
         docs.push(alert(("203.0.113.7", 5070), ("192.0.2.9", 40012), "sorrel"));
-        docs.push(alert(("192.0.2.9", 40012), ("203.0.113.9", 80), "quince\ntamarisk http://203.0.113.7/x\nteasel 3405803783"));
+        docs.push(alert(("192.0.2.9", 40012), ("203.0.113.9", 80), "medick\ntamarisk http://203.0.113.7/x\nteasel 3405803783"));
         for (n, doc) in docs.iter().enumerate() {
             let stored = send(reqwest::Method::PUT, format!("/{INDEX}/_doc/{n}?refresh=true"), doc.clone()).await;
             assert_eq!(stored["result"], "created", "{stored}");
@@ -2709,7 +2711,7 @@ mod tests {
             }
         }
         for (text, wanted) in [("sorrel", 0), ("message:sorrel", 0), ("suricata.eve.http.url:sorrel", 0), ("url.path:\"/sorrel\"", 0), ("medlar", 3), ("destination.port:5070", 1), ("medlar NOT sorrel", 3),
-            ("quince", 1), ("tamarisk", 0), ("teasel", 0), ("message:\"203.0.113.7\"", 0), ("message:3405803783", 0), ("destination.ip:\"203.0.113.0/28\"", 1), ("destination.ip:203.0.113.7", 0),
+            ("medick", 1), ("tamarisk", 0), ("teasel", 0), ("message:\"203.0.113.7\"", 0), ("message:3405803783", 0), ("destination.ip:\"203.0.113.0/28\"", 1), ("destination.ip:203.0.113.7", 0),
             ("destination.ip:[203.0.113.7 TO 203.0.113.9]", 1), ("destination.ip:203.0.113.9", 1)] {
             let mut body = json!({"query": viewer_clause(text, EVENTS, &fields).unwrap()});
             settle(&mut body).unwrap();
