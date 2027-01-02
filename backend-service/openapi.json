@@ -5092,6 +5092,75 @@
         ]
       }
     },
+    "/api/v1/charts/request-patterns": {
+      "get": {
+        "operationId": "get_api_v1_charts_request_patterns",
+        "parameters": [
+          {
+            "description": "1h, 6h, 24h, 7d (default) or 30d.",
+            "in": "query",
+            "name": "range",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "`{version, range, note, complete, without_method: [{key, count}], events, without_path, groups_total, groups: [{pattern, events, distinct_paths, sessions, events_without_session, sensors: [{key, count}], first, last, examples: [{id, sensor, when}]}]}`. A pattern holds no text of a request beyond words of a fixed list. The newest 20,000 requests are read and at most 100 groups given; `complete` is false when there were more requests or a shard failed. Every record is counted, since no field identifies one request on every sensor; `note` says so for a page. A shared pattern says nothing about who sent the requests."
+          },
+          "400": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Rejected: the request was understood but its input is not acceptable."
+          },
+          "401": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          },
+          "502": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Elasticsearch (or a sibling it proxies) refused or failed the query."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "Web requests of one shape, grouped across paths and sensors.",
+        "tags": [
+          "charts"
+        ]
+      }
+    },
     "/api/v1/charts/ssh-fingerprints": {
       "get": {
         "operationId": "get_api_v1_charts_ssh_fingerprints",
