@@ -75,6 +75,17 @@ fn the_note_names_the_limit_and_a_damaged_list_of_pages() {
     assert_eq!(listed(&written("something new", 0, json!([]))).state, "failed");
 }
 
+/// apiary-backend#284: free text from a file.
+#[test]
+fn the_renderer_and_the_time_are_cut_to_64_characters() {
+    let mut long = four();
+    long["renderer"] = json!("\u{e9}".repeat(200));
+    long["rendered_at"] = json!("\u{10000}".repeat(200));
+    let found = listed(&long);
+    assert_eq!(found.renderer.unwrap(), "\u{e9}".repeat(64));
+    assert_eq!(found.rendered_at.unwrap(), "\u{10000}".repeat(64));
+}
+
 #[test]
 fn without_a_record_the_reason_is_named() {
     let state = |row: Value, configured| answer(&row, None, configured).state;

@@ -379,9 +379,12 @@ pub mod local {
             let mut item = entry_from(name, &meta);
             if let Some(cap) = filter.content_cap {
                 if meta.is_file() && meta.len() <= cap.min(MAX_READ_BYTES) && meta.len() <= content_budget {
-                    if let Ok(body) = std::fs::read(&path) {
-                        content_budget = content_budget.saturating_sub(body.len() as u64);
-                        item.content = Some(body);
+                    if let Ok((body, size)) = read(dirs, root, &item.name, cap.min(content_budget)) {
+                        // A file that grew past the limit since is left out, not cut.
+                        if size == body.len() as u64 {
+                            content_budget -= size;
+                            item.content = Some(body);
+                        }
                     }
                 }
             }
@@ -938,6 +941,14 @@ pub fn b64(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// apiary-backend#284 follow-up: file content is read through `read`
+    /// alone, which holds the limits; not by a second way beside it.
+    #[test]
+    fn content_is_read_through_the_one_reader() {
+        let source = include_str!("host_fs.rs");
+        assert!(!source.contains(concat!("std::fs::", "read(")));
+    }
+
     use super::*;
 
     #[test]
