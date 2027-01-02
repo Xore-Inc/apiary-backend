@@ -3244,6 +3244,41 @@ mod named_result_tests {
     }
 
 
+    /// APIARY#5382: the static tools result is a document of its own in the
+    /// report files' index. It goes with its own run, and only then.
+    #[tokio::test]
+    async fn a_purge_removes_the_static_tools_document_with_its_own_result_only() {
+        use crate::run_purge::Artifact;
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let seen = asked.clone();
+        let app = axum::Router::new().fallback(move |method: axum::http::Method, uri: axum::http::Uri, body: String| {
+            seen.lock().unwrap().push((format!("{method} {}", uri.path().replace("%3A", ":")), body));
+            async { axum::Json(json!({"result": "deleted", "deleted": 1})) }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind stub");
+        let url = format!("http://{}", listener.local_addr().expect("stub addr"));
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        let state = crate::page_rollup_tests::state_at(&url);
+        let sha = "d".repeat(64);
+        let sent = |artifact: Artifact| {
+            let (state, asked) = (state.clone(), asked.clone());
+            async move {
+                asked.lock().unwrap().clear();
+                delete_index_docs(&state, &WorkbenchRun::default(), &[artifact], &json!({})).await;
+                let found = asked.lock().unwrap().iter().filter(|(line, _)| line.contains("/ghidra-report-artifacts-v1/")).cloned().collect::<Vec<_>>();
+                found
+            }
+        };
+        let ghidra = sent(Artifact::GhidraResult { sha256: sha.clone() }).await;
+        assert_eq!(ghidra.len(), 1, "{ghidra:?}");
+        assert!(ghidra[0].0.ends_with("/_delete_by_query"), "{ghidra:?}");
+        let query: Value = serde_json::from_str(&ghidra[0].1).unwrap();
+        assert_eq!(query["query"]["bool"]["must_not"], json!([{"term": {"kind": "statictools"}}]), "{query}");
+        let alone = sent(Artifact::StatictoolsResult { sha256: sha.clone() }).await;
+        assert_eq!(alone.len(), 1, "{alone:?}");
+        assert_eq!(alone[0].0, format!("DELETE /ghidra-report-artifacts-v1/_doc/{sha}:statictools"));
+    }
+
     #[test]
     fn a_purge_plan_covers_every_analyzer_and_spares_shared_or_older_results() {
         use crate::run_purge::Artifact;
