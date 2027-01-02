@@ -516,28 +516,41 @@ pub struct NotAsked {
     pub reason: &'static str,
 }
 
-/// The hosts of a list, and what else was in it: names a run recorded come as
-/// they are, and one that is no host must not cost its neighbours the answer
-/// (APIARY#4735).
-fn parse_domains(raw: &str) -> Result<(Vec<String>, Vec<NotAsked>), String> {
+/// The hosts of a list and what else was in it.
+#[derive(Default)]
+struct Domains {
+    hosts: Vec<String>,
+    /// A spelling that was sent and is not the host's own, with that host: the
+    /// answer stands under both, so a page finds it by what it recorded.
+    spelled: Vec<(String, String)>,
+    not_asked: Vec<NotAsked>,
+}
+
+/// Names a run recorded come as they are, and one that is no host must not cost
+/// its neighbours the answer (APIARY#4735).
+fn parse_domains(raw: &str) -> Result<Domains, String> {
     let entries: Vec<&str> = raw.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
     if entries.len() > MAX_VALUES {
         return Err(format!("at most {MAX_VALUES} values per kind"));
     }
-    let (mut hosts, mut rest) = (Vec::new(), Vec::new());
+    let mut out = Domains::default();
     for entry in entries {
         let (kind, reason) = match classify(entry) {
             Name::Host(key) => {
-                hosts.push(key);
+                if key != entry {
+                    out.spelled.push((entry.to_string(), key.clone()));
+                }
+                out.hosts.push(key);
                 continue;
             }
             Name::Owner(_, reason) => ("dns_name", reason),
             Name::Address(_) => ("address", "an address, not a domain name"),
             Name::Malformed(reason) => ("malformed", reason),
         };
-        rest.push(NotAsked { value: entry.chars().take(300).collect(), kind, reason });
+        out.not_asked.push(NotAsked { value: entry.chars().take(300).collect(), kind, reason });
     }
-    Ok((dedupe(hosts.into_iter()), rest))
+    out.hosts = dedupe(out.hosts.into_iter());
+    Ok(out)
 }
 
 #[derive(Deserialize, Default)]
@@ -605,26 +618,26 @@ impl Assessor {
     params(
         ("ips" = inline(Option<String>), Query, description = "Comma-separated IP addresses, at most 100."),
         ("hashes" = inline(Option<String>), Query, description = "Comma-separated SHA-256 hashes, at most 100."),
-        ("domains" = inline(Option<String>), Query, description = "Comma-separated domain names, at most 100. One that is no host name is not looked up and is named in `not_asked`; the others are answered."),
+        ("domains" = inline(Option<String>), Query, description = "Comma-separated domain names, at most 100. One that is no host name, or is written outside ASCII, is not looked up and is named in `not_asked`; the others are answered."),
         ("url" = inline(Option<String>), Query, description = "One captured URL, matched exactly against the downloaded URL lists."),
         ("asns" = inline(Option<String>), Query, description = "Comma-separated AS numbers (digits only), at most 100."),
         ("tz" = inline(Option<String>), Query, description = "The browser's time zone, for the times in the texts; a zone set in the preferences wins.")
     ),
     responses(
-        (status = 200, description = "{checked_at, rows: {<indicator>: {level (malicious|suspicious|benign|unknown), flagged, sources: [{source, kind (feed|lookup), verdict, score, summary, version, looked_up_at, reference, malware, tags, pulses: [{id, name, url}], ports, cves, details, other_references?}], relevance: null or {state (active|review_due|expired|unknown), label, reasons: [{code, text}], seen_at, seen_by, next_review_at, next_review, policy, window_days, evidence: [{source, seen_at, published_at, looked_up_at, recheck_at, withdrawn_at, text}]}}}}. The verdicts are the sources' own; relevance says whether a warning still matters now and is null when no source warns or warned (APIARY#4706). An indicator no source knows is absent. not_asked: [{value, kind (dns_name|address|malformed), reason}] are the domains that were not looked up (APIARY#4735).", body = inline(serde_json::Value), content_type = "application/json"),
+        (status = 200, description = "{checked_at, rows: {<indicator>: {level (malicious|suspicious|benign|unknown), flagged, sources: [{source, kind (feed|lookup), verdict, score, summary, version, looked_up_at, reference, malware, tags, pulses: [{id, name, url}], ports, cves, details, other_references?}], relevance: null or {state (active|review_due|expired|unknown), label, reasons: [{code, text}], seen_at, seen_by, next_review_at, next_review, policy, window_days, evidence: [{source, seen_at, published_at, looked_up_at, recheck_at, withdrawn_at, text}]}}}}. The verdicts are the sources' own; relevance says whether a warning still matters now and is null when no source warns or warned (APIARY#4706). An indicator no source knows is absent. A domain sent in another spelling than its own (capitals, a root dot) is answered under the spelling that was sent too. not_asked: [{value, kind (dns_name|address|malformed), reason}] are the domains that were not looked up (APIARY#4735).", body = inline(serde_json::Value), content_type = "application/json"),
         (status = 400, description = "A value is not an address, hash or AS number, or a list or the URL is too long.", body = String),
     ), security(("serviceToken" = [])))]
 pub async fn reputation(State(state): State<AppState>, verified: Option<Extension<VerifiedActor>>, Query(query): Query<ReputationQuery>) -> Result<Json<Value>, (StatusCode, String)> {
     let subject = verified.as_ref().map(|Extension(actor)| actor.subject.as_str());
     let assessor = Assessor::load(&state, subject, query.tz.as_deref()).await;
     let mut rows = serde_json::Map::new();
-    let mut not_asked = Vec::new();
+    let mut domains = Domains::default();
     for (kind, raw) in [(Kind::Ip, &query.ips), (Kind::Sha256, &query.hashes), (Kind::Domain, &query.domains), (Kind::Url, &query.url), (Kind::Asn, &query.asns)] {
         let raw = raw.as_deref().unwrap_or("");
         let values = if kind == Kind::Domain {
-            parse_domains(raw).map(|(hosts, rest)| {
-                not_asked = rest;
-                hosts
+            parse_domains(raw).map(|found| {
+                domains = found;
+                domains.hosts.clone()
             })
         } else {
             parse_list(kind, raw)
@@ -635,7 +648,12 @@ pub async fn reputation(State(state): State<AppState>, verified: Option<Extensio
         }
         rows.extend(assessor.rows(&state, kind, &values).await.0);
     }
-    Ok(Json(json!({"checked_at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true), "rows": rows, "not_asked": not_asked})))
+    for (spelling, host) in domains.spelled {
+        if let Some(row) = rows.get(&host).cloned() {
+            rows.entry(spelling).or_insert(row);
+        }
+    }
+    Ok(Json(json!({"checked_at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true), "rows": rows, "not_asked": domains.not_asked})))
 }
 
 #[cfg(test)]
@@ -750,10 +768,31 @@ mod tests {
         let state = crate::caller_limits_router_tests::state(&crate::test_store::serve(docs).await);
         let query = ReputationQuery { domains: Some("_service._tcp.example.org,Bad.example.org.,bad.example.org,bad.example.org..,192.0.2.1".into()), ..Default::default() };
         let Json(out) = reputation(State(state), None, axum::extract::Query(query)).await.unwrap();
-        assert_eq!(out["rows"].as_object().unwrap().keys().collect::<Vec<_>>(), ["bad.example.org"]);
+        // One lookup; the answer stands under the host and under the spelling sent.
+        assert_eq!(out["rows"].as_object().unwrap().keys().collect::<Vec<_>>(), ["Bad.example.org.", "bad.example.org"]);
+        assert_eq!(out["rows"]["Bad.example.org."], out["rows"]["bad.example.org"]);
         let rest: Vec<_> = out["not_asked"].as_array().unwrap().iter().map(|one| (one["value"].as_str().unwrap(), one["kind"].as_str().unwrap())).collect();
         assert_eq!(rest, [("_service._tcp.example.org", "dns_name"), ("bad.example.org..", "malformed"), ("192.0.2.1", "address")]);
         assert!(parse_domains(&vec!["a.example"; MAX_VALUES + 1].join(",")).is_err());
+    }
+
+    #[test]
+    fn the_lookup_asks_for_the_hosts_of_the_shared_cases_only() {
+        for case in crate::dns_name::tests::vectors() {
+            let input = case["input"].as_str().unwrap();
+            // A list is split at commas and trimmed: an empty entry is no entry.
+            if input.trim().is_empty() {
+                continue;
+            }
+            let found = parse_domains(input).unwrap();
+            if case["kind"] == "host" {
+                assert_eq!(found.hosts, [case["key"].as_str().unwrap()], "{input:?}");
+                assert!(found.not_asked.is_empty(), "{input:?}");
+            } else {
+                assert!(found.hosts.is_empty(), "{input:?}");
+                assert_eq!((found.not_asked[0].kind, found.not_asked[0].reason), (case["kind"].as_str().unwrap(), case["reason"].as_str().unwrap()), "{input:?}");
+            }
+        }
     }
 
     #[tokio::test]

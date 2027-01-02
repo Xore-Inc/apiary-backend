@@ -992,6 +992,15 @@ mod tests {
     }
 
     #[test]
+    fn the_exports_write_a_name_of_the_shared_cases_by_its_comparison_form() {
+        for case in crate::dns_name::tests::vectors() {
+            let input = case["input"].as_str().unwrap();
+            let written = accept(IocKind::Domain, input).ok().map(|(_, name)| name);
+            assert_eq!(written.as_deref(), case["key"].as_str(), "{input:?}");
+        }
+    }
+
+    #[test]
     fn what_is_turned_down_is_counted_by_reason_and_adds_up() {
         let mut set = IocSet::default();
         for (kind, value) in [

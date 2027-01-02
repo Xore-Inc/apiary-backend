@@ -1,0 +1,137 @@
+{
+  "comment": "One reading of a recorded DNS name (APIARY#4735): what the exports, the reputation lookup and the dashboard's contract tests run. Reserved names and addresses only.",
+  "names": [
+    {
+      "input": "www.example.org",
+      "kind": "host",
+      "key": "www.example.org",
+      "reason": null
+    },
+    {
+      "input": "WWW.Example.org.",
+      "kind": "host",
+      "key": "www.example.org",
+      "reason": null
+    },
+    {
+      "input": " www.example.org ",
+      "kind": "host",
+      "key": "www.example.org",
+      "reason": null
+    },
+    {
+      "input": "xn--bcher-kva.example",
+      "kind": "host",
+      "key": "xn--bcher-kva.example",
+      "reason": null
+    },
+    {
+      "input": "b\u00fccher.example",
+      "kind": "dns_name",
+      "key": "xn--bcher-kva.example",
+      "reason": "written outside ASCII: compared as its xn-- form, not looked up"
+    },
+    {
+      "input": "B\u00dcCHER.Example.",
+      "kind": "dns_name",
+      "key": "xn--bcher-kva.example",
+      "reason": "written outside ASCII: compared as its xn-- form, not looked up"
+    },
+    {
+      "input": "_service._tcp.example.org",
+      "kind": "dns_name",
+      "key": "_service._tcp.example.org",
+      "reason": "a DNS record's name, not a host"
+    },
+    {
+      "input": "-a.example.org",
+      "kind": "dns_name",
+      "key": "-a.example.org",
+      "reason": "a part starts or ends with a hyphen"
+    },
+    {
+      "input": "1.2.3.999",
+      "kind": "dns_name",
+      "key": "1.2.3.999",
+      "reason": "ends in a number, like an address"
+    },
+    {
+      "input": "192.0.2.1",
+      "kind": "address",
+      "key": null,
+      "reason": "an address, not a domain name"
+    },
+    {
+      "input": "192.0.2.1.",
+      "kind": "address",
+      "key": null,
+      "reason": "an address, not a domain name"
+    },
+    {
+      "input": "2001:db8::1",
+      "kind": "address",
+      "key": null,
+      "reason": "an address, not a domain name"
+    },
+    {
+      "input": "",
+      "kind": "malformed",
+      "key": null,
+      "reason": "not a full domain name"
+    },
+    {
+      "input": ".",
+      "kind": "malformed",
+      "key": null,
+      "reason": "not a full domain name"
+    },
+    {
+      "input": "localhost",
+      "kind": "malformed",
+      "key": null,
+      "reason": "not a full domain name"
+    },
+    {
+      "input": "www.example.org..",
+      "kind": "malformed",
+      "key": null,
+      "reason": "a part between two dots is empty"
+    },
+    {
+      "input": "a..example.org",
+      "kind": "malformed",
+      "key": null,
+      "reason": "a part between two dots is empty"
+    },
+    {
+      "input": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example.org",
+      "kind": "malformed",
+      "key": null,
+      "reason": "too long for a domain name"
+    },
+    {
+      "input": "bad domain.org",
+      "kind": "malformed",
+      "key": null,
+      "reason": "a character no domain name has"
+    },
+    {
+      "input": "exam\u200bple.org",
+      "kind": "malformed",
+      "key": null,
+      "reason": "a character no domain name has"
+    },
+    {
+      "input": "\uff45xample.org",
+      "kind": "malformed",
+      "key": null,
+      "reason": "a character no domain name has"
+    },
+    {
+      "input": "ex\u00adample.org",
+      "kind": "malformed",
+      "key": null,
+      "reason": "a character no domain name has"
+    }
+  ]
+}

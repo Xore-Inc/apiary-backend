@@ -380,7 +380,7 @@ fn advance(face: Face, c: char) -> f64 {
 /// A character that leaves no mark of its own on paper, or changes how its
 /// neighbours are shown: the soft hyphen, fillers, zero width and the marks
 /// that turn the direction of writing.
-fn unseen(c: char) -> bool {
+pub(crate) fn unseen(c: char) -> bool {
     matches!(
         c,
         '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'

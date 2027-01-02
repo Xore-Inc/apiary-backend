@@ -166,6 +166,12 @@ fn correlate_set(floss: &BTreeSet<String>, sandbox_static: &BTreeSet<String>, sa
     out
 }
 
+/// Names by their comparison form, so that capitals, a root dot or the `xn--`
+/// spelling do not part one name from itself. What is no name stays as it was.
+fn by_name(names: BTreeSet<String>) -> BTreeSet<String> {
+    names.into_iter().map(|name| crate::dns_name::classify(&name).key().unwrap_or(name)).collect()
+}
+
 /// Every string in a `_source` array field, skipping non-strings rather than
 /// failing — these documents are worker output and a malformed entry should
 /// cost one value, not the whole card.
@@ -254,7 +260,8 @@ pub async fn correlate(state: &AppState, sha256: &str, ghidra_source: &Value) ->
 
     let empty = BTreeSet::new();
     out.ips = correlate_set(&floss_ips, &static_ips, &dynamic_ips);
-    out.domains = correlate_set(&floss_domains, &static_domains, &dynamic_domains);
+    // One name in two spellings is one name (APIARY#4735).
+    out.domains = correlate_set(&by_name(floss_domains), &by_name(static_domains), &by_name(dynamic_domains));
     out.urls = correlate_set(&floss_urls, &static_urls, &dynamic_urls);
     // No dynamic set for UNC paths — see IocKindCorrelation's doc comment.
     out.unc_paths = correlate_set(&floss_uncs, &static_uncs, &empty);
@@ -268,6 +275,17 @@ mod tests {
 
     fn set(values: &[&str]) -> BTreeSet<String> {
         values.iter().map(|v| v.to_string()).collect()
+    }
+
+    #[test]
+    fn a_name_in_two_spellings_is_one_name() {
+        let spelled = correlate_set(
+            &by_name(set(&["Evil.Example.NET.", "b\u{fc}cher.example"])),
+            &by_name(set(&[])),
+            &by_name(set(&["evil.example.net", "xn--bcher-kva.example"])),
+        );
+        assert_eq!(spelled.confirmed_at_runtime, ["evil.example.net", "xn--bcher-kva.example"]);
+        assert!(spelled.floss_only.is_empty());
     }
 
     #[test]

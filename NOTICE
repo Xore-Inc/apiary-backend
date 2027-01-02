@@ -9,6 +9,11 @@ backend-service/src/run_exports/attack-ids.json
   the permission of The MITRE Corporation, under the ATT&CK Terms of Use
   (https://attack.mitre.org/resources/legal-and-branding/terms-of-use/).
 
+idna (crate, built into the service)
+  Comparison form of DNS names written outside ASCII (UTS #46).
+  Copyright (c) 2013-2025 The rust-url developers, MIT or Apache License 2.0
+  (https://github.com/servo/rust-url).
+
 backend-service/assets_pdf/fonts/
   The two typefaces of the PDF reports, as static instances without layout
   tables, embedded in every report.

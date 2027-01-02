@@ -65,6 +65,9 @@ cfb = "0.17"
 # #4221: URL targets are parsed and normalized with the WHATWG URL parser
 # (already in the tree through reqwest), never fetched.
 url = "2"
+# APIARY#4735: a name written outside ASCII is compared by its xn-- form
+# (UTS #46). Already in the tree through `url`. MIT or Apache-2.0.
+idna = "1"
 # #3325: the /api contract, generated from the routes rather than
 # transcribed beside them. `utoipa-axum` collects the `#[utoipa::path]`
 # annotations off the handlers into the same `Router` the process serves,
