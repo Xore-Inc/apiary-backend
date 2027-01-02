@@ -100,6 +100,12 @@ pub(crate) fn is_access_name(name: &str) -> bool {
     named(name, |name| ACCESS_NAMES.iter().any(|known| ends_with_word(name, known)))
 }
 
+/// Whether a sensor's field of this name holds a message. `web` is for a sensor
+/// that speaks nothing but the web (`sensor_catalog::web_sensors`).
+pub(crate) fn is_message_of(name: &str, web: bool) -> bool {
+    is_message_name(name) && !(web && name.eq_ignore_ascii_case("payload"))
+}
+
 pub(crate) fn is_message_name(name: &str) -> bool {
     MESSAGE_NAMES.iter().any(|known| name.eq_ignore_ascii_case(known))
 }

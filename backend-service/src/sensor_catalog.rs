@@ -69,10 +69,24 @@ pub(crate) fn current_message_ports() -> MessagePorts {
     }
 }
 
+/// Whether a sensor speaks nothing but the web. What it keeps as a `payload` is
+/// a request's body, which every account reads, and not a message.
+fn is_web(row: &Value) -> bool {
+    row["protocols"].as_array().is_some_and(|all| !all.is_empty() && all.iter().all(|one| matches!(one.as_str(), Some("http" | "https"))))
+}
+
+/// The sensors of the catalog that do. One that is not in it is none: its
+/// `payload` is taken for a message.
+pub(crate) fn web_sensors() -> &'static [String] {
+    static WEB: LazyLock<Vec<String>> = LazyLock::new(|| CATALOG.iter().filter(|(_, row)| is_web(row)).map(|(id, _)| id.clone()).collect());
+    &WEB
+}
+
 fn message_ports(row: &Value) -> Vec<u16> {
+    let web = is_web(row);
     let fields = ["columns", "artefacts"].iter().filter_map(|part| row[*part].as_array()).flatten().map(|one| &one["field"]);
     let names = fields.flat_map(|field| field.as_array().map_or_else(|| vec![field], |all| all.iter().collect())).filter_map(Value::as_str);
-    if !names.into_iter().any(|name| name.rsplit('.').next().is_some_and(crate::viewer_rule::is_message_name)) {
+    if !names.into_iter().any(|name| name.rsplit('.').next().is_some_and(|name| crate::viewer_rule::is_message_of(name, web))) {
         return Vec::new();
     }
     row["ports"].as_array().into_iter().flatten().filter_map(|port| u16::try_from(port["port"].as_u64()?).ok()).collect()

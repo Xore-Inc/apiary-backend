@@ -1082,6 +1082,7 @@ fn define(body: &mut Value) {
         params["password_words"] = json!(PASSWORD_WORDS);
         params["password_endings"] = json!(PASSWORD_ENDINGS);
         params["messages"] = json!(MESSAGE_NAMES);
+        params["web"] = json!(crate::sensor_catalog::web_sensors());
         params["login"] = json!(LOGIN_OPEN);
         params["firing_keys"] = json!(FIRING_KEYS);
         body["runtime_mappings"][format!("{VALUE_FIELD}{n}")] = json!({"type": "keyword", "script": {"source": SHOWN_VALUES, "params": params}});
@@ -1389,7 +1390,7 @@ void walk(def node, String path, String key, int depth, boolean pairs, boolean h
       if (secretKey(name, p)) { continue; }
       if (s.record && !p.marker.equals(child)) {
         if (accessName(name, p) || (pair && name == 'value')) { continue; }
-        if (child instanceof String && (p.messages.contains(low) || (name == 'data' && 'hl7'.equals(node.get('proto'))))) { continue; }
+        if (child instanceof String && ((p.messages.contains(low) && !(s.web && low == 'payload')) || (name == 'data' && 'hl7'.equals(node.get('proto'))))) { continue; }
       }
       if (p.hidden_kinds.contains(low) && (child instanceof Map || child instanceof List)) { continue; }
       if (s.token && depth == 0 && !p.firing_keys.contains(name)) { continue; }
@@ -1406,17 +1407,18 @@ void walk(def node, String path, String key, int depth, boolean pairs, boolean h
   else { leaf(node.toString(), path, key, pairs, s, p, out); }
 }
 Map src = params._source; Map p = params; Set out = new LinkedHashSet();
-def hp = src.get('honeypot'); Map s = new HashMap(); s.decoy = false; s.token = false; s.record = false; s.pairMode = p.holds == 'accounts'; boolean firing = p.holds == 'firing'; s.ids = new ArrayList();
+def hp = src.get('honeypot'); Map s = new HashMap(); s.decoy = false; s.token = false; s.record = false; s.web = false; s.pairMode = p.holds == 'accounts'; boolean firing = p.holds == 'firing'; s.ids = new ArrayList();
 if (hp instanceof Map) {
   def event = src.get('event'); def one = event instanceof Map ? event.get('sensor') : null; def two = hp.get('sensor');
   s.decoy = hp.get('credential_status') != null || p.decoys.contains(one) || p.decoys.contains(two);
+  s.web = p.web.contains(two);
   s.token = two == 'canarytokens' || one == 'canarytokens' || hp.get('token_type') != null;
   if (s.token) { for (def k : ['token', 'tokenId']) { def id = hp.get(k); if (id instanceof String && id.length() >= p.token_length) { s.ids.add(id.toLowerCase()); } } }
 }
 if (firing && !s.token) { return; }
 for (def root : p.roots) {
   def node = src.get(root); if (node == null || (s.token && !firing && root == 'honeypot')) { continue; }
-  boolean record = root == 'honeypot'; Map scope = new HashMap(s); scope.record = record || root == 'zeek';
+  boolean record = root == 'honeypot'; Map scope = new HashMap(s); scope.record = record || root == 'zeek'; if (!record) { scope.web = false; }
   if (!record) { scope.decoy = false; scope.token = false; }
   walk(node, root, root, 0, false, false, scope, p, out);
 }
@@ -2547,6 +2549,9 @@ mod tests {
         docs.push(record("multipot", json!({"cookie": "hush42", "secret": "hush43", "proto": "other"})));
         docs.push(record("syslog", json!({"event": "message", "format": "rfc5424", "content": "<134>1 - host.example app - - - hush44 rowan", "content_bytes": 44})));
         docs.push(record("multipot", json!({"proto": "hl7", "event": "message", "data": "hush34"})));
+        // A web decoy's payload is a request's body; only the password in it is hidden.
+        docs.push(record("elasticpot", json!({"payload": "{\"query\": \"hazel\"}", "url": "/_search"})));
+        docs.push(record("elasticpot", json!({"payload": "{\"password\": \"hush45\"}", "url": "/_bulk"})));
         docs.push(record("zeek", json!({"note": "plain"})));
         docs.last_mut().unwrap()["zeek"] = json!({"cookie": "hush36", "payload": "hush37", "uri": "/yew"});
         docs.push(record("sentrypeer", json!({"sip_message": "hush35", "sip_method": "MESSAGE"})));
@@ -2611,10 +2616,10 @@ mod tests {
                 docs.push(json!({"@timestamp": "2026-01-01T00:00:00Z", "event": {"sensor": sensor}, "process": {"command_line": text},
                     "honeypot": {"sensor": sensor, "command": text, "message": format!("CMD: {text}")}}));
             }
-            docs.push(json!({"@timestamp": "2026-01-01T00:00:00Z", "event": {"sensor": "suricata"}, "message": format!("aspen\n{text}\nlinden tree"),
+            docs.push(json!({"@timestamp": "2026-01-01T00:00:00Z", "event": {"sensor": "suricata"}, "destination": {"port": 80}, "message": format!("aspen\n{text}\nlinden tree"),
                 "suricata": {"eve": {"http": {"url": [text]}, "alert": {"signature": "ET POLICY hawthorn"}}}}));
         }
-        docs.push(json!({"@timestamp": "2026-01-01T00:00:00Z", "event": {"sensor": "suricata"}, "message": "GET /rowanberry tree", "suricata": {"eve": {"http": {"url": "/rowanberry/tree"}}}}));
+        docs.push(json!({"@timestamp": "2026-01-01T00:00:00Z", "event": {"sensor": "suricata"}, "destination": {"port": 80}, "message": "GET /rowanberry tree", "suricata": {"eve": {"http": {"url": "/rowanberry/tree"}}}}));
         // What the network sensor read of a message, its answer, and of our address.
         let alert = |from: (&str, u16), to: (&str, u16), text: &str| json!({"@timestamp": "2026-01-01T00:00:00Z", "event": {"sensor": "suricata"},
             "source": {"ip": from.0, "port": from.1}, "destination": {"ip": to.0, "port": to.1}, "message": text, "url": {"path": format!("/{text}")},
@@ -2642,7 +2647,7 @@ mod tests {
             leaves(&seen, "", &mut shown);
             for (path, value) in stored.iter().filter(|(path, _)| in_record(path)) {
                 let kept = shown.iter().any(|item| item.1 == *value && stored.contains(item));
-                let mut texts = vec![(quoted(value), kept), (format!("honeypot:{}", quoted(value)), kept && path.starts_with("honeypot"))];
+                let mut texts = vec![(quoted(value), kept), (format!("honeypot:{}", quoted(value)), shown.iter().any(|item| item.1 == *value && item.0.starts_with("honeypot") && stored.contains(item)))];
                 if !is_hidden(path) && !path.contains('-') {
                     texts.push((format!("{path}:{}", quoted(value)), shown.contains(&(path.clone(), value.clone()))));
                 }
@@ -2700,7 +2705,7 @@ mod tests {
         // Changed values are found by what is left of them.
         // Of a canarytoken firing nothing but its time and source is read.
         for (text, wanted) in [("\"login attempt [amber/[redacted]] failed\"", 1), ("honeypot.command:\"cat birch\"", 1), ("zeek.uri:\"/yarrow\"", 1), ("honeypot.username:amber", 1),
-            ("honeypot.many.k149:value149", 1), ("honeypot.many.k148:value149", 0), ("value149", 1), ("larch", 0), ("_exists_:honeypot.memo", 0), ("_exists_:honeypot.command", 1 + 2 * several),
+            ("honeypot.many.k149:value149", 1), ("honeypot.many.k148:value149", 0), ("value149", 1), ("honeypot.payload:\"{\\\"query\\\": \\\"hazel\\\"}\"", 1), ("larch", 0), ("_exists_:honeypot.memo", 0), ("_exists_:honeypot.command", 1 + 2 * several),
             ("@timestamp:[2026-01-01 TO 2026-01-02]", docs.len()), ("@timestamp:>2026-01-02", 0)] {
             let mut body = json!({"query": viewer_clause(text, EVENTS, &fields).unwrap()});
             settle(&mut body).unwrap();

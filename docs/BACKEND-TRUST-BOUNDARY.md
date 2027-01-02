@@ -828,6 +828,8 @@ Under `enforce`, for requests on the BFF credential:
     (`hide_record_values`): the field stays and says that something is there,
     a message also how long it is. A new sensor that keeps a message under
     another name adds it to `MESSAGE_NAMES` (`viewer_rule.rs`).
+    The `payload` of a sensor whose description names no protocol but HTTP(S) is
+    a request's body: it is readable like every body, without the passwords in it.
   - After a change to `viewer_rule.rs`, `own_addresses.rs`,
     `credential_view.rs`, `secrets_boundary.rs` or `viewer_search.rs`, and before an Elasticsearch upgrade, run the
     rehearsal. It plants documents in an empty cluster of its own and checks

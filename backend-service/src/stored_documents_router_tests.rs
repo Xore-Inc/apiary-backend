@@ -154,6 +154,7 @@ fn planted() -> Vec<Value> {
         })),
         transport,
         event("sip", "dionaea", json!({"credentials": {"username": "marigold", "password": "hush-i"}, "data": {"from": {"uri": {"user": "marigold", "password": "hush-j"}}}})),
+        event("web-body", "elasticpot", json!({"eventid": "elasticpot.attack", "request": "POST", "url": "/_search", "payload": "{\"script\": \"readable body\", \"password\": \"hush-2\"}"})),
         event("firing", "canarytokens", json!({
             "token": TOKEN_ID, "token_type": "web", "memo": "hush-note of the token", "manage_url": format!("https://canary.test/manage?token={TOKEN_ID}&auth=hush-k"),
             "additional_data": {"location": format!("https://canary.test/{TOKEN_ID}/x.gif")},
@@ -663,6 +664,17 @@ async fn no_read_route_hands_a_viewer_what_a_stored_document_withholds() {
     for path in ["/api/v1/sensors/{sensor}/overview", "/api/v1/sensors/{sensor}/page", "/api/v1/overview/dashboard", "/api/v1/entities/{id}/related", "/api/v1/alerts/{key}", "/api/v1/trail/{kind}/{id}"] {
         assert!(carried.contains(path), "{path} carries no document: {carried:?}");
     }
+}
+
+/// The body of a request to a web decoy is read by everybody, whatever the
+/// sensor calls it; a message of the same name is not.
+#[tokio::test]
+async fn a_request_body_called_payload_is_readable() {
+    let walk = Walk::new().await;
+    let (_, text) = walk.get("viewer", "/api/v1/event/web-body").await;
+    assert!(text.contains("readable body") && !text.contains("hush"), "{text}");
+    let (_, text) = walk.get("admin", "/api/v1/event/web-body").await;
+    assert!(text.contains("hush-2"), "{text}");
 }
 
 /// What is ours in a question, and the same question about an address nobody

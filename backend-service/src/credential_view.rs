@@ -92,7 +92,7 @@ pub(crate) const PAIR_LIST_KEYS: &[&str] = &["credentials", "creds", "cred_pairs
 pub(crate) const SECRET_KINDS: &[&str] = &["credential", "password"];
 
 pub use crate::viewer_rule::is_secret_key;
-pub(crate) use crate::viewer_rule::{is_access_name, is_message_name, words};
+pub(crate) use crate::viewer_rule::{is_access_name, words};
 
 /// Whether a viewer is not shown the values under a name, wherever a list or a
 /// search is built over it.
@@ -163,6 +163,11 @@ pub(crate) fn note_message(text: &mut String, base64: bool) {
 /// field stays, with a note that there is something. Only for sensors'
 /// records: the answers' own `content` or `token` fields are not touched.
 pub(crate) fn hide_record_values(record: &mut Value) {
+    let web = record["sensor"].as_str().is_some_and(|sensor| crate::sensor_catalog::web_sensors().iter().any(|one| one == sensor));
+    hide_values(record, web);
+}
+
+fn hide_values(record: &mut Value, web: bool) {
     match record {
         Value::Object(map) => {
             let sizes = Sizes::beside(map);
@@ -173,7 +178,7 @@ pub(crate) fn hide_record_values(record: &mut Value) {
             // which needs it to still be there.
             let firing = is_canary_fire(map);
             for (key, child) in map.iter_mut() {
-                let message = is_message_name(key) || (hl7 && key == "data");
+                let message = viewer_rule::is_message_of(key, web) || (hl7 && key == "data");
                 match child {
                     Value::String(text) if message => {
                         if !text.is_empty() && !text.starts_with(MESSAGE_NOTE) {
@@ -185,11 +190,11 @@ pub(crate) fn hide_record_values(record: &mut Value) {
                     _ if (pair && key == "value") || (is_access_name(key) && !(firing && CANARY_ID_KEYS.contains(&key.as_str()))) => {
                         viewer_rule::hide(child);
                     }
-                    _ => hide_record_values(child),
+                    _ => hide_values(child, web),
                 }
             }
         }
-        Value::Array(items) => items.iter_mut().for_each(hide_record_values),
+        Value::Array(items) => items.iter_mut().for_each(|item| hide_values(item, web)),
         _ => {}
     }
 }
