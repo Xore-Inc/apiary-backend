@@ -2552,6 +2552,9 @@ mod tests {
         // A web decoy's payload is a request's body; only the password in it is hidden.
         docs.push(record("elasticpot", json!({"payload": "{\"query\": \"hazel\"}", "url": "/_search"})));
         docs.push(record("elasticpot", json!({"payload": "{\"password\": \"hush45\"}", "url": "/_bulk"})));
+        // Neither a token's record nor a messaging decoy's falls under that.
+        docs.push(record("canarytokens", json!({"token_type": "web", "payload": "hush46"})));
+        docs.push(record("some-broker", json!({"topic": "teak", "payload": "hush47"})));
         docs.push(record("zeek", json!({"note": "plain"})));
         docs.last_mut().unwrap()["zeek"] = json!({"cookie": "hush36", "payload": "hush37", "uri": "/yew"});
         docs.push(record("sentrypeer", json!({"sip_message": "hush35", "sip_method": "MESSAGE"})));
@@ -2679,6 +2682,8 @@ mod tests {
         }
         // In every other field, over all documents at once.
         let several = typed().len();
+        // The field holds messages of other sensors, so nobody asks for it by name.
+        assert_eq!(viewer_clause("honeypot.payload:hazel", EVENTS, &fields).unwrap_err().0, StatusCode::FORBIDDEN);
         let mut asked: Vec<(String, usize)> = Vec::new();
         for (n, text) in typed().iter().enumerate() {
             for hidden in [format!("hush{}", 50 + n), quoted(&format!("hush{}", 50 + n)), quoted(&format!("amber:hush{}", 50 + n)), quoted(text)] {
@@ -2705,7 +2710,7 @@ mod tests {
         // Changed values are found by what is left of them.
         // Of a canarytoken firing nothing but its time and source is read.
         for (text, wanted) in [("\"login attempt [amber/[redacted]] failed\"", 1), ("honeypot.command:\"cat birch\"", 1), ("zeek.uri:\"/yarrow\"", 1), ("honeypot.username:amber", 1),
-            ("honeypot.many.k149:value149", 1), ("honeypot.many.k148:value149", 0), ("value149", 1), ("honeypot.payload:\"{\\\"query\\\": \\\"hazel\\\"}\"", 1), ("larch", 0), ("_exists_:honeypot.memo", 0), ("_exists_:honeypot.command", 1 + 2 * several),
+            ("honeypot.many.k149:value149", 1), ("honeypot.many.k148:value149", 0), ("value149", 1), ("honeypot:\"{\\\"query\\\": \\\"hazel\\\"}\"", 1), ("larch", 0), ("_exists_:honeypot.memo", 0), ("_exists_:honeypot.command", 1 + 2 * several),
             ("@timestamp:[2026-01-01 TO 2026-01-02]", docs.len()), ("@timestamp:>2026-01-02", 0)] {
             let mut body = json!({"query": viewer_clause(text, EVENTS, &fields).unwrap()});
             settle(&mut body).unwrap();

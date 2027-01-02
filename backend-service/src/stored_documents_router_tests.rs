@@ -155,8 +155,9 @@ fn planted() -> Vec<Value> {
         transport,
         event("sip", "dionaea", json!({"credentials": {"username": "marigold", "password": "hush-i"}, "data": {"from": {"uri": {"user": "marigold", "password": "hush-j"}}}})),
         event("web-body", "elasticpot", json!({"eventid": "elasticpot.attack", "request": "POST", "url": "/_search", "payload": "{\"script\": \"readable body\", \"password\": \"hush-2\"}"})),
+        event("broker", "some-broker", json!({"proto": "mqtt", "topic": "marigold", "payload": "hush-4 of a message"})),
         event("firing", "canarytokens", json!({
-            "token": TOKEN_ID, "token_type": "web", "memo": "hush-note of the token", "manage_url": format!("https://canary.test/manage?token={TOKEN_ID}&auth=hush-k"),
+            "token": TOKEN_ID, "token_type": "web", "memo": "hush-note of the token", "payload": "hush-3", "manage_url": format!("https://canary.test/manage?token={TOKEN_ID}&auth=hush-k"),
             "additional_data": {"location": format!("https://canary.test/{TOKEN_ID}/x.gif")},
         })),
         json!({"_index": "attackers-v1", "_id": "identity", "sort": [1, "identity"], "_source": {
@@ -675,6 +676,12 @@ async fn a_request_body_called_payload_is_readable() {
     assert!(text.contains("readable body") && !text.contains("hush"), "{text}");
     let (_, text) = walk.get("admin", "/api/v1/event/web-body").await;
     assert!(text.contains("hush-2"), "{text}");
+    for (id, told) in [("firing", "hush-3"), ("broker", "hush-4")] {
+        let (_, text) = walk.get("viewer", &format!("/api/v1/event/{id}")).await;
+        assert!(!text.contains("hush"), "{id}: {text}");
+        let (_, text) = walk.get("admin", &format!("/api/v1/event/{id}")).await;
+        assert!(text.contains(told), "{id}: {text}");
+    }
 }
 
 /// What is ours in a question, and the same question about an address nobody

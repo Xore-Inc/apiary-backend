@@ -931,6 +931,30 @@ mod tests {
         }
     }
 
+    /// The exception for a web decoy's request body reaches no canarytoken and no
+    /// messaging decoy, also if a description said that they speak only HTTP.
+    #[test]
+    fn only_a_web_decoys_payload_is_a_request_body() {
+        let web = crate::sensor_catalog::web_sensors();
+        assert!(web.iter().any(|sensor| sensor == "elasticpot"));
+        for sensor in ["canarytokens", "sentrypeer", "multipot", "syslog", "some-broker"] {
+            assert!(!web.iter().any(|one| one == sensor), "{sensor}");
+            let mut event = json!({"event": {"sensor": sensor}, "honeypot": {"sensor": sensor, "payload": "hush", "src_ip": "192.0.2.7"}});
+            if sensor == "canarytokens" {
+                event["honeypot"]["token_type"] = json!("web");
+            }
+            strip_secrets(&mut event);
+            assert!(!event.to_string().contains("hush") && event.to_string().contains("192.0.2.7"), "{event}");
+        }
+        let mut message = json!({"payload": "GET / HTTP/1.1", "content": "hush", "sip_message": "hush"});
+        hide_values(&mut message, true);
+        assert!(message["payload"] == "GET / HTTP/1.1" && !message.to_string().contains("hush"), "{message}");
+        let mut firing = json!({"sensor": "canarytokens", "token_type": "web", "src_ip": "192.0.2.7", "payload": "hush"});
+        hide_values(&mut firing, true);
+        strip_canary_ids(firing.as_object_mut().unwrap());
+        assert_eq!(firing, json!({"sensor": "canarytokens", "src_ip": "192.0.2.7"}));
+    }
+
     #[test]
     fn a_raw_event_keeps_its_account_and_loses_every_password() {
         let mut doc = cowrie_event();
