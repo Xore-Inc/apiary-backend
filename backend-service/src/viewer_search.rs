@@ -39,15 +39,18 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 
-use crate::credential_view::{accounts_only, is_hidden_name, is_secret_key, ACCESS_NAMES, CANARY_ID_MIN_LEN, MESSAGE_NAMES, FIRING_KEYS, PAIR_LIST_KEYS, SECRET_KINDS};
+use crate::credential_view::{accounts_only, is_hidden_name, CANARY_ID_MIN_LEN, FIRING_KEYS, PAIR_LIST_KEYS, SECRET_KINDS};
 use crate::secrets_boundary::{BODY_FIELDS, CREDENTIAL_SENSORS, ENVELOPE_FIELDS, REDACT_KEYS, REDACT_MARKER, SECRET_HEADERS};
+use crate::own_addresses::Ours;
+use crate::viewer_rule::{self, is_secret_key, ACCESS_NAMES, MESSAGE_NAMES, PASSWORD_ENDINGS, PASSWORD_WORDS};
 use crate::{typed_password, AppState};
 
 type Refusal = (StatusCode, String);
@@ -89,24 +92,31 @@ pub fn as_typed(text: &str, language: Language) -> Value {
 }
 
 fn viewer_clause(text: &str, language: Language, fields: &Fields) -> Result<Value, Refusal> {
+    let ours = &Ours::configured();
     match parse(text, language.all_words) {
-        Ok(node) if fields.holds_nothing_hidden() && !node.matches_in_part() && !node.asks_a_password() => Ok(as_typed(text, language)),
+        Ok(node) if !fields.events && fields.addresses.is_empty() && fields.holds_nothing_hidden() && !node.matches_in_part() && !node.asks_a_password() => Ok(as_typed(text, language)),
         Ok(node) if fields.events => {
-            let of = |kind| Build { language, fields, of: Some(kind) }.node(&node);
+            let of = |kind| Build { language, fields, of: Some(kind), ours }.node(&node);
             let (plain_ones, firings, others) = (of(Documents::Plain)?, of(Documents::Firings)?, of(Documents::Others)?);
+            let captures = viewer_rule::captures();
+            let captured = captures.is_some().then(|| of(Documents::Captures)).transpose()?;
             // What a document is does not depend on the text, and finding out
             // is dear: it is asked once and not beside every part.
-            Ok(if plain_ones == firings && plain_ones == others {
-                others
-            } else {
-                any(vec![
-                    json!({"bool": {"filter": [plain(), plain_ones], "must_not": [firing()]}}),
-                    json!({"bool": {"filter": [firing(), firings]}}),
-                    json!({"bool": {"filter": [others], "must_not": [firing(), plain()]}}),
-                ])
-            })
+            if plain_ones == firings && plain_ones == others && captured.as_ref().is_none_or(|captured| *captured == others) {
+                return Ok(others);
+            }
+            let not = |kinds: Vec<Value>| -> Vec<Value> { kinds.into_iter().chain(captures.clone()).collect() };
+            let mut clauses = vec![
+                json!({"bool": {"filter": [plain(), plain_ones], "must_not": not(vec![firing()])}}),
+                json!({"bool": {"filter": [firing(), firings], "must_not": not(Vec::new())}}),
+                json!({"bool": {"filter": [others], "must_not": not(vec![firing(), plain()])}}),
+            ];
+            if let (Some(captures), Some(captured)) = (&captures, captured) {
+                clauses.push(json!({"bool": {"filter": [captures, captured]}}));
+            }
+            Ok(any(clauses))
         }
-        Ok(node) => Build { language, fields, of: None }.node(&node),
+        Ok(node) => Build { language, fields, of: None, ours }.node(&node),
         // `us*r:x` is no search text at all, but what is meant is a part.
         Err(_) if text.contains(['*', '?']) => Err(part_refused()),
         Err(_) if language.lenient => Ok(json!({"match_none": {}})),
@@ -248,10 +258,82 @@ fn holds_a_text(value: &Value) -> bool {
 /// anything else in it matches a part of a value, so a route that forgets the
 /// rule answers nothing rather than too much.
 fn settle(body: &mut Value) -> anyhow::Result<()> {
-    settled(body, accounts_only()).map_err(|part| {
+    let viewer = accounts_only();
+    if viewer {
+        go_around(body, &Ours::configured(), viewer_rule::captures().as_ref());
+    }
+    settled(body, viewer).map_err(|part| {
         tracing::error!(part, "a viewer's search matches parts of values; not sent");
         anyhow::anyhow!("a viewer's search matches parts of values ({part}); not sent")
     })
+}
+
+/// What a typed text's clauses keep to, for the filters of a request: a source
+/// or a network goes around our addresses ([`Build::around_ours`]), and a value
+/// the network sensor records (an address, a client) is not looked for where it
+/// is a message. Below a `must_not` the backend leaves out its own addresses,
+/// and a clause for exactly one of our networks is its own as well.
+fn go_around(value: &mut Value, ours: &Ours, captures: Option<&Value>) {
+    match value {
+        Value::Object(map) => {
+            if let Some(clause) = ["term", "terms", "range"].iter().find_map(|kind| around(kind, map.get(*kind)?.as_object()?, ours)) {
+                *value = clause;
+                return;
+            }
+            let fields = ["term", "terms", "match", "match_phrase"].iter().filter_map(|kind| map.get(*kind)?.as_object()).filter(|_| map.len() == 1).flat_map(Map::keys);
+            if let Some(captures) = captures.filter(|_| fields.into_iter().any(|field| can_be_captured(field))) {
+                let clause = value.take();
+                *value = json!({"bool": {"filter": [clause], "must_not": [captures]}});
+                return;
+            }
+            map.iter_mut().filter(|(name, _)| *name != "must_not").for_each(|(_, child)| go_around(child, ours, captures));
+        }
+        Value::Array(items) => items.iter_mut().for_each(|item| go_around(item, ours, captures)),
+        _ => {}
+    }
+}
+
+fn can_be_captured(field: &str) -> bool {
+    below(field, REPEATING_FIELDS) && !below(field, &["host", "process"]) || (below(field, &["suricata", "zeek", "file", "email"]) && !shown_of_a_capture(field))
+}
+
+fn around(kind: &str, clause: &Map<String, Value>, ours: &Ours) -> Option<Value> {
+    if clause.contains_key("field") {
+        // An aggregation, not a clause.
+        return None;
+    }
+    let (field, asked) = clause.iter().find(|(name, _)| *name != "boost")?;
+    let texts: Vec<String> = match (kind, asked) {
+        ("range", bounds) => {
+            let side = |names: [&'static str; 2]| names.into_iter().find_map(|name| bounds[name].as_str().map(|text| (name, text.to_string())));
+            let (from, to) = (side(["gte", "gt"]), side(["lte", "lt"]));
+            let open = if matches!(from, Some(("gt", _))) { '{' } else { '[' };
+            let close = if matches!(to, Some(("lt", _))) { '}' } else { ']' };
+            let text = |bound: Option<(&str, String)>| bound.map_or("*".to_string(), |(_, text)| text);
+            if from.is_none() && to.is_none() {
+                return None;
+            }
+            vec![format!("{open}{} TO {}{close}", text(from), text(to))]
+        }
+        (_, Value::Array(all)) => all.iter().filter_map(Value::as_str).map(String::from).collect(),
+        (_, Value::String(text)) => vec![text.clone()],
+        (_, one) => vec![one["value"].as_str()?.to_string()],
+    };
+    let own = |text: &str| crate::dashboard::parse_entry(text).is_some_and(|(network, bits)| ours.has_network(network, bits));
+    let left: Vec<(bool, String, Vec<(Ipv6Addr, Ipv6Addr)>)> = texts
+        .into_iter()
+        .map(|text| match address_range(&text).filter(|_| !own(&text)) {
+            Some((from, to)) => {
+                let left = ours.left_of(from, to);
+                (left != [(from, to)], text, left)
+            }
+            None => (false, text, Vec::new()),
+        })
+        .collect();
+    if !left.iter().any(|(changed, ..)| *changed) {
+        return None;
+    }
+    Some(any(left.into_iter().flat_map(|(changed, text, left)| if changed { ranges(field, &left) } else { vec![json!({"term": {field: text}})] }).collect()))
 }
 
 fn settled(value: &mut Value, viewer: bool) -> Result<(), String> {
@@ -331,7 +413,8 @@ fn refused(field: &str) -> Refusal {
 /// The names of #90 and of messages count only inside a sensor's record: a
 /// store's own `content` or `token` is not a captured one.
 fn is_hidden(path: &str) -> bool {
-    path.split('.').any(is_secret_key)
+    // A pattern for names is refused as one.
+    path.split('.').any(|name| !name.contains(['*', '?']) && is_secret_key(name))
         || path.strip_prefix("honeypot.").or_else(|| path.strip_prefix("zeek.")).is_some_and(|rest| rest.trim_end_matches(".keyword").split('.').any(is_hidden_name))
 }
 
@@ -347,6 +430,10 @@ struct Fields {
     shown: Vec<String>,
     /// Those of them a canarytoken firing repeats its token's id in.
     repeating: Vec<String>,
+    /// Those of them that are shown of a captured message.
+    captures: Vec<String>,
+    /// Fields whose values are addresses in every index.
+    addresses: Vec<String>,
     /// Fields whose values are numbers, dates or addresses in every index.
     ordered: Vec<String>,
     /// `flattened` fields: one field to Elasticsearch, any keys inside.
@@ -384,6 +471,10 @@ fn below(path: &str, parents: &[&str]) -> bool {
     parents.iter().any(|parent| path == *parent || path.strip_prefix(parent).is_some_and(|rest| rest.starts_with('.')))
 }
 
+fn shown_of_a_capture(name: &str) -> bool {
+    !name.contains('*') && viewer_rule::is_kept_of_a_capture(name.strip_suffix(".keyword").unwrap_or(name)) && !below(name, REPEATING_FIELDS)
+}
+
 /// Types whose values can be compared without saying anything about a text.
 pub(crate) const ORDERED_TYPES: &[&str] = &[
     "long", "integer", "short", "byte", "unsigned_long", "double", "float", "half_float", "scaled_float", "date", "date_nanos", "ip", "boolean",
@@ -414,6 +505,9 @@ impl Fields {
                 if ORDERED_TYPES.contains(&kind.as_str()) {
                     fields.ordered.push(name.clone());
                 }
+                if kind == "ip" {
+                    fields.addresses.push(name.clone());
+                }
                 continue;
             }
             left_out.push(name.as_str());
@@ -423,6 +517,10 @@ impl Fields {
         };
         let (shown, repeating) = (names(false), names(true));
         let without = |others: &[&'_ str]| -> Vec<String> { others.iter().chain(&left_out).map(|name| name.to_string()).collect() };
+        if events {
+            let (of_a_capture, rest): (Vec<&str>, Vec<&str>) = kept.iter().copied().partition(|name| shown_of_a_capture(name));
+            fields.captures = patterns(&of_a_capture, &without(&rest));
+        }
         fields.repeating = patterns(&repeating, &without(&shown));
         fields.shown = patterns(&shown, &without(&repeating));
         fields
@@ -491,6 +589,8 @@ enum Documents {
     Firings,
     /// A match in a record is checked on the document's source.
     Others,
+    /// Of the network sensor, with a message in it ([`viewer_rule::captures`]).
+    Captures,
 }
 
 struct Build<'a> {
@@ -498,6 +598,7 @@ struct Build<'a> {
     fields: &'a Fields,
     /// The events the clause is for; none for a store's documents.
     of: Option<Documents>,
+    ours: &'a Ours,
 }
 
 fn nothing() -> Value {
@@ -584,6 +685,9 @@ impl Build<'_> {
                 None => Ok(nothing()),
             };
         }
+        if let Some(clause) = self.around_ours(leaf) {
+            return Ok(clause);
+        }
         let Some(name) = leaf.field.as_deref() else {
             return Ok(self.without_field(leaf));
         };
@@ -604,6 +708,9 @@ impl Build<'_> {
         if is_hidden(name) {
             return Err(refused(name));
         }
+        if self.of == Some(Documents::Captures) && !shown_of_a_capture(name) {
+            return Ok(nothing());
+        }
         if self.fields.flattened.iter().any(|root| root == name) {
             return Ok(self.records(leaf, &[name.to_string()]));
         }
@@ -621,9 +728,28 @@ impl Build<'_> {
         Ok(if below(name, REPEATING_FIELDS) && self.of == Some(Documents::Firings) { nothing() } else { clause })
     }
 
+    /// A part that asks for a range of addresses with one of ours in it, as the
+    /// same range without ours. What is shown in the place of ours is a note,
+    /// and halving a range must not find what it stands for.
+    fn around_ours(&self, leaf: &Leaf) -> Option<Value> {
+        let (from, to) = address_range(&without_escapes(&leaf.raw))?;
+        let left = self.ours.left_of(from, to);
+        if left == [(from, to)] {
+            return None;
+        }
+        let fields: Vec<&String> = match leaf.field.as_deref() {
+            None | Some("*") => self.fields.addresses.iter().collect(),
+            Some(name) => self.fields.addresses.iter().filter(|known| *known == name).collect(),
+        };
+        Some(any(fields.into_iter().filter(|name| self.of != Some(Documents::Captures) || shown_of_a_capture(name)).flat_map(|name| ranges(name, &left)).collect()))
+    }
+
     fn without_field(&self, leaf: &Leaf) -> Value {
         if leaf.raw == "*" {
             return json!({"match_all": {}});
+        }
+        if self.of == Some(Documents::Captures) {
+            return if self.fields.captures.is_empty() { nothing() } else { self.over(&leaf.raw, &self.fields.captures, true) };
         }
         let mut clauses = Vec::new();
         if !self.fields.shown.is_empty() {
@@ -746,6 +872,58 @@ impl Build<'_> {
     }
 }
 
+fn ranges(field: &str, left: &[(Ipv6Addr, Ipv6Addr)]) -> Vec<Value> {
+    left.iter().map(|(from, to)| json!({"range": {field: {"gte": from.to_canonical().to_string(), "lte": to.to_canonical().to_string()}}})).collect()
+}
+
+/// The first and the last address a text asks for: one address, a network, or
+/// two bounds as the query language writes them.
+fn address_range(text: &str) -> Option<(Ipv6Addr, Ipv6Addr)> {
+    let text = text.trim();
+    let as_v6 = |ip: IpAddr| match ip {
+        IpAddr::V4(ip) => ip.to_ipv6_mapped(),
+        IpAddr::V6(ip) => ip,
+    };
+    let one = |text: &str| text.trim().trim_matches('"').parse::<IpAddr>().ok().map(as_v6);
+    let (lowest, highest) = (Ipv6Addr::UNSPECIFIED, Ipv6Addr::from(u128::MAX));
+    let next = |ip: Ipv6Addr| u128::from(ip).checked_add(1).map(Ipv6Addr::from);
+    let before = |ip: Ipv6Addr| u128::from(ip).checked_sub(1).map(Ipv6Addr::from);
+    for (sign, side) in [(">=", 0), ("<=", 1), (">", 2), ("<", 3)] {
+        if let Some(bound) = text.strip_prefix(sign) {
+            let bound = one(bound)?;
+            return match side {
+                0 => Some((bound, highest)),
+                1 => Some((lowest, bound)),
+                2 => Some((next(bound)?, highest)),
+                _ => Some((lowest, before(bound)?)),
+            };
+        }
+    }
+    if let Some(inner) = text.strip_prefix(['[', '{']).and_then(|rest| rest.strip_suffix([']', '}'])) {
+        let (from, to) = inner.split_once(" TO ")?;
+        let bound = |text: &str, open: Ipv6Addr| if text.trim() == "*" { Some(open) } else { one(text) };
+        let (mut from, mut to) = (bound(from, lowest)?, bound(to, highest)?);
+        if text.starts_with('{') {
+            from = next(from)?;
+        }
+        if text.ends_with('}') {
+            to = before(to)?;
+        }
+        return Some((from, to));
+    }
+    let text = text.trim_matches('"').trim();
+    let (network, bits) = match text.split_once('/') {
+        Some((network, bits)) => (network.parse::<IpAddr>().ok()?, bits.parse::<u32>().ok()?),
+        None => (text.parse().ok()?, 128),
+    };
+    let bits = if text.contains('/') && network.is_ipv4() { bits + 96 } else { bits };
+    let rest = u128::MAX.checked_shr(bits).unwrap_or(0);
+    (bits <= 128).then(|| {
+        let first = u128::from(as_v6(network)) & !rest;
+        (first.into(), (first | rest).into())
+    })
+}
+
 /// The documents whose texts `sources` hold no typed password.
 fn without_typed_passwords(sources: &[String]) -> Value {
     json!({"term": {value_field(Holds::NoPassword, sources, None, ""): NO_PASSWORD}})
@@ -866,7 +1044,7 @@ struct Used {
 /// The parts of a text share a field, whose name is then a short one: a text
 /// of many parts would otherwise define, compile and run one for each.
 fn define(body: &mut Value) {
-    let mut used = Used::default();
+    let (mut used, ours) = (Used::default(), Ours::configured());
     for part in ["query", "post_filter", "aggs"] {
         if let Some(clauses) = body.get_mut(part) {
             used.collect(clauses);
@@ -882,6 +1060,7 @@ fn define(body: &mut Value) {
             params["names"] = json!(typed_password::NAME_ENDINGS);
             params["commands"] = json!(typed_password::command_words());
             params["line_end"] = json!("\n");
+            params["ours"] = json!(ours.pieces());
             body["runtime_mappings"][format!("{VALUE_FIELD}{n}")] = json!({"type": "keyword", "script": {"source": SHOWN_WORDS, "params": params}});
             continue;
         }
@@ -895,6 +1074,8 @@ fn define(body: &mut Value) {
         params["bodies"] = json!(BODY_FIELDS);
         params["marker"] = json!(REDACT_MARKER);
         params["access"] = json!(ACCESS_NAMES);
+        params["password_words"] = json!(PASSWORD_WORDS);
+        params["password_endings"] = json!(PASSWORD_ENDINGS);
         params["messages"] = json!(MESSAGE_NAMES);
         params["login"] = json!(LOGIN_OPEN);
         params["firing_keys"] = json!(FIRING_KEYS);
@@ -1003,7 +1184,7 @@ boolean forms(String line, Map p) {
     char c = line.charAt(i);
     if (c >= (char)65281 && c <= (char)65374) { return true; }
     if (c != (char)':' && c != (char)'=') { continue; }
-    int at = i; while (at > 0 && !named(line.charAt(at - 1))) { at--; if (i - at > 16) { return true; } }
+    int at = i; while (at > 0 && (!named(line.charAt(at - 1)) || line.charAt(at - 1) == (char)'-' || line.charAt(at - 1) == (char)'_')) { at--; if (i - at > 16) { return true; } }
     if (ends(line, at, p.names)) { return true; }
     if (ask && at > 0 && line.charAt(at - 1) == (char)'p' && (at == 1 || !named(line.charAt(at - 2)))) { return true; }
   }
@@ -1030,6 +1211,7 @@ boolean forms(String line, Map p) {
 boolean risky(String line, Map p) {
   if (line.indexOf(p.login) >= 0) { return true; }
   for (int n = 0; n < 3 && (line.indexOf('%') >= 0 || line.indexOf('\\') >= 0); n++) { line = decoded(line); }
+  for (def piece : p.ours) { if (line.indexOf(piece) >= 0) { return true; } }
   if (line.indexOf('&#') >= 0 || line.indexOf('&commat') >= 0 || line.indexOf('&colon') >= 0 || forms(line, p)) { return true; }
   int colon = line.indexOf(':'); int last = line.lastIndexOf(':');
   if (colon >= 0 && line.lastIndexOf('@') > colon) { return true; }
@@ -1083,21 +1265,28 @@ for (def w : out) { emit(w); }
 /// "what stays". A value that would be changed is left out whole. For a list of
 /// pairs: the accounts and their words. In doubt a value is left out.
 const SHOWN_VALUES: &str = r#"
-boolean secretKey(String k) {
-  return k == 'pass' || k == 'passwd' || k == 'pwd' || k.endsWith('password') || k.endsWith('passwords') || k.endsWith('_pass') || k.endsWith('_pwd') || k.endsWith('_passwd');
-}
-String words(String k) {
-  StringBuilder b = new StringBuilder(); boolean small = false;
+boolean wordEnd(String k, List names) { for (def n : names) { if (k == n || k.endsWith('_' + n)) { return true; } } return false; }
+boolean small(char c) { return c >= (char)'a' && c <= (char)'z'; }
+boolean big(char c) { return c >= (char)'A' && c <= (char)'Z'; }
+boolean sign(char c) { return c < (char)128 && !small(c) && !big(c) && !(c >= (char)'0' && c <= (char)'9'); }
+String words(String k, boolean split) {
+  StringBuilder b = new StringBuilder(); char last = (char)' ';
   for (int i = 0; i < k.length(); i++) {
-    char c = k.charAt(i); boolean big = c >= (char)'A' && c <= (char)'Z'; if (small && big) { b.append('_'); }
-    small = (c >= (char)'a' && c <= (char)'z') || (c >= (char)'0' && c <= (char)'9'); b.append(c);
+    char c = k.charAt(i);
+    if (split && big(c) && (small(last) || (last >= (char)'0' && last <= (char)'9') || (big(last) && i + 1 < k.length() && small(k.charAt(i + 1))))) { b.append('_'); }
+    b.append(sign(c) ? (char)'_' : c); last = c;
   }
-  return b.toString().toLowerCase();
+  String w = b.toString().toLowerCase(); int n = w.length(); while (n > 0 && w.charAt(n - 1) == (char)'_') { n--; } w = w.substring(0, n);
+  return w.endsWith('_b64') ? w.substring(0, n - 4) : w;
 }
-boolean accessName(String k, List names) {
-  k = k.replace('-', '_'); if (k.endsWith('_b64')) { k = k.substring(0, k.length() - 4); }
-  for (def n : names) { if (k == n || k.endsWith('_' + n)) { return true; } } return false;
+boolean secretKey(String k, Map p) {
+  for (int way = 0; way < 2; way++) {
+    String w = words(k, way == 1); if (wordEnd(w, p.password_words)) { return true; }
+    for (def end : p.password_endings) { if (w.endsWith(end)) { return true; } }
+  }
+  return false;
 }
+boolean accessName(String k, Map p) { return wordEnd(words(k, false), p.access) || wordEnd(words(k, true), p.access); }
 boolean holds(List words, String k) { for (def w : words) { if (k.contains(w)) { return true; } } return false; }
 int hex(char c) { if (c >= (char)'0' && c <= (char)'9') { return c - (char)'0'; } if (c >= (char)'a' && c <= (char)'f') { return c - (char)'a' + 10; } if (c >= (char)'A' && c <= (char)'F') { return c - (char)'A' + 10; } return -1; }
 boolean blank(char c) { return c == (char)' ' || c == (char)9; }
@@ -1188,12 +1377,13 @@ void walk(def node, String path, String key, int depth, boolean pairs, boolean h
   if (node == null) { return; }
   if (node instanceof Map) {
     for (def item : ['kind', 'type']) { def kind = node.get(item); if (kind instanceof String && p.hidden_kinds.contains(kind.toLowerCase())) { return; } }
+    boolean pair = false; for (def item : ['name', 'key', 'header', 'field']) { def named = node.get(item); if (named instanceof String && (secretKey(named, p) || accessName(named, p))) { pair = true; } }
     for (def e : node.entrySet()) {
       String name = e.getKey(); String low = name.toLowerCase(); def child = e.getValue(); boolean plain = false;
-      if (secretKey(low)) { continue; }
+      if (secretKey(name, p)) { continue; }
       if (s.record && !p.marker.equals(child)) {
-        if (accessName(low, p.access) || accessName(words(name), p.access)) { continue; }
-        if (child instanceof String && (p.messages.contains(low) || low == 'payload' || (name == 'data' && 'hl7'.equals(node.get('proto'))))) { continue; }
+        if (accessName(name, p) || (pair && name == 'value')) { continue; }
+        if (child instanceof String && (p.messages.contains(low) || (name == 'data' && 'hl7'.equals(node.get('proto'))))) { continue; }
       }
       if (p.hidden_kinds.contains(low) && (child instanceof Map || child instanceof List)) { continue; }
       if (s.token && depth == 0 && !p.firing_keys.contains(name)) { continue; }
@@ -1769,7 +1959,7 @@ mod tests {
                 continue;
             }
             let mut to = at;
-            while to > 0 && !named(line[to - 1]) {
+            while to > 0 && (!named(line[to - 1]) || matches!(line[to - 1], '-' | '_')) {
                 to -= 1;
                 if at - to > 16 {
                     return true;
@@ -1839,7 +2029,7 @@ mod tests {
             }
             line = read;
         }
-        if line.contains("&#") || line.contains("&commat") || line.contains("&colon") || forms(&line) {
+        if Ours::configured().pieces().iter().any(|piece| line.contains(piece.as_str())) || line.contains("&#") || line.contains("&commat") || line.contains("&colon") || forms(&line) {
             return true;
         }
         if line.find(':').is_some_and(|colon| line.rfind('@').is_some_and(|at| at > colon)) {
@@ -1867,7 +2057,7 @@ mod tests {
     /// A name the page hides a value under is one the search looks for.
     #[test]
     fn the_two_lists_of_names_cannot_part() {
-        for name in crate::credential_view::ACCESS_NAMES {
+        for name in ACCESS_NAMES {
             assert!(typed_password::NAME_ENDINGS.iter().any(|ending| name.ends_with(ending)), "{name}");
         }
     }

@@ -9,8 +9,8 @@
 //! `dashboard-sensor-catalog-v1`. They are read at start and every minute, and
 //! never replace a row of the pinned list.
 
-use std::collections::HashMap;
-use std::sync::{LazyLock, RwLock};
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, LazyLock, RwLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -46,6 +46,37 @@ static CATALOG: LazyLock<HashMap<String, Value>> = LazyLock::new(|| {
 const ADDITIONS_INDEX: &str = "dashboard-sensor-catalog-v1";
 const ADDITIONS_EVERY: Duration = Duration::from_secs(60);
 static ADDITIONS: LazyLock<RwLock<HashMap<String, Value>>> = LazyLock::new(Default::default);
+/// The ports of the stored rows that [`MessagePorts`] is about; none before the
+/// rows were read.
+static STORED_MESSAGE_PORTS: RwLock<Option<Arc<BTreeSet<u16>>>> = RwLock::new(None);
+static PINNED_MESSAGE_PORTS: LazyLock<BTreeSet<u16>> = LazyLock::new(|| CATALOG.values().flat_map(message_ports).collect());
+
+/// The public ports of the sensors whose description names a field with a
+/// message in it (`viewer_rule::MESSAGE_NAMES`).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum MessagePorts {
+    Known(BTreeSet<u16>),
+    /// The installation's own rows were not read yet: any port can be one.
+    NotRead,
+}
+
+pub(crate) fn current_message_ports() -> MessagePorts {
+    let stored = STORED_MESSAGE_PORTS.read().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+    match stored {
+        Some(stored) => MessagePorts::Known(PINNED_MESSAGE_PORTS.union(&stored).copied().collect()),
+        None if cfg!(test) => MessagePorts::Known(PINNED_MESSAGE_PORTS.clone()),
+        None => MessagePorts::NotRead,
+    }
+}
+
+fn message_ports(row: &Value) -> Vec<u16> {
+    let fields = ["columns", "artefacts"].iter().filter_map(|part| row[*part].as_array()).flatten().map(|one| &one["field"]);
+    let names = fields.flat_map(|field| field.as_array().map_or_else(|| vec![field], |all| all.iter().collect())).filter_map(Value::as_str);
+    if !names.into_iter().any(|name| name.rsplit('.').next().is_some_and(crate::viewer_rule::is_message_name)) {
+        return Vec::new();
+    }
+    row["ports"].as_array().into_iter().flatten().filter_map(|port| u16::try_from(port["port"].as_u64()?).ok()).collect()
+}
 
 /// What the pages use of a stored row. Any other key is dropped, and a row
 /// with another shape is not taken.
@@ -140,7 +171,9 @@ fn replace_additions(rows: &[Value]) {
     if taken.len() < rows.len() {
         tracing::debug!(stored = rows.len(), taken = taken.len(), "some stored sensor rows are not usable");
     }
+    let ports = taken.values().flat_map(message_ports).collect();
     *ADDITIONS.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = taken;
+    *STORED_MESSAGE_PORTS.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(ports));
 }
 
 /// Keep the installation's own rows current. Without the index there are none;
@@ -410,5 +443,15 @@ mod tests {
         for name in ["honeypot.path", "honeypot.URL", "honeypot.USERAGENT", "honeypot.message"] {
             assert!(fields.iter().any(|f| f == name), "{name}: {fields:?}");
         }
+    }
+
+    #[test]
+    fn a_description_says_on_which_ports_messages_arrive() {
+        let row = |field: Value| json!({"ports": [{"proto": "tcp", "port": 11211}, {"proto": "udp", "port": 514}], "columns": [{"header": "x", "field": field}]});
+        assert_eq!(message_ports(&row(json!("content"))), [11211, 514]);
+        assert_eq!(message_ports(&row(json!(["size", "parts.content"]))), [11211, 514]);
+        assert!(message_ports(&row(json!("content_bytes"))).is_empty());
+        // The pinned list: the SIP decoy names its message, the SSH one none.
+        assert!(PINNED_MESSAGE_PORTS.contains(&5070) && !PINNED_MESSAGE_PORTS.contains(&22));
     }
 }

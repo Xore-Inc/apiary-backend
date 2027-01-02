@@ -37,19 +37,21 @@
 //! plain word (`passwd` asks, `echo hunter2`) cannot be told from any other.
 
 use std::future::Future;
+use std::sync::Arc;
 
 use axum::{
     body::{Body, Bytes},
     extract::Request,
     middleware::Next,
-    http::{header, HeaderValue},
+    http::{header, HeaderValue, Uri},
     response::{IntoResponse, Response},
 };
 use futures::StreamExt;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+use tower::ServiceExt;
 
-use crate::{canary_values, trust::percent_decode, typed_password, AppState};
+use crate::{canary_values, own_addresses::Ours, trust::percent_decode, typed_password, viewer_rule, AppState};
 use crate::secrets_boundary::REDACT_MARKER;
 
 tokio::task_local! {
@@ -83,67 +85,71 @@ pub(crate) const PAIR_LIST_KEYS: &[&str] = &["credentials", "creds", "cred_pairs
 /// `secret: true`.
 pub(crate) const SECRET_KINDS: &[&str] = &["credential", "password"];
 
-/// Whether a field name holds a password: `password`, `passwd`, `pass`,
-/// `pwd`, and any name ending in `password(s)`, `_pass` or `_pwd`
-/// (`canonical_pass`, beelzebub's `Password`, ECS `user.password`). Not
-/// `bypass` or `compass`: a bare `pass` suffix needs the underscore.
-pub fn is_secret_key(key: &str) -> bool {
-    let key = key.to_ascii_lowercase();
-    matches!(key.as_str(), "pass" | "passwd" | "pwd")
-        || key.ends_with("password")
-        || key.ends_with("passwords")
-        || key.ends_with("_pass")
-        || key.ends_with("_pwd")
-        || key.ends_with("_passwd")
-}
-
-/// Names under which a sensor keeps a captured access key, token, cookie or the
-/// like (#90), and their coded forms. Matched as a whole name or its ending,
-/// `-` read as `_` and a capital inside as a new word: `x-api-key`,
-/// `session_token`, `accessToken`, not `token_type`.
-pub(crate) const ACCESS_NAMES: &[&str] = &["api_key", "apikey", "token", "secret", "secret_key", "access_key", "authorization", "cookie", "cookies", "private_key", "passphrase", "jwt", "bearer"];
-
-/// Names under which a sensor keeps what a visitor wrote into a message.
-pub(crate) const MESSAGE_NAMES: &[&str] = &["content", "sip_message"];
-
-pub(crate) fn is_access_name(key: &str) -> bool {
-    let named = |key: &str| {
-        let key = key.strip_suffix("_b64").unwrap_or(key);
-        ACCESS_NAMES.iter().any(|name| key == *name || key.strip_suffix(name).is_some_and(|rest| rest.ends_with('_')))
-    };
-    named(&key.to_ascii_lowercase().replace('-', "_")) || named(&words(key))
-}
-
-/// `accessToken` as `access_token`.
-pub(crate) fn words(key: &str) -> String {
-    let mut words = String::with_capacity(key.len() + 4);
-    let mut small = false;
-    for c in key.chars() {
-        if small && c.is_ascii_uppercase() {
-            words.push('_');
-        }
-        small = c.is_ascii_lowercase() || c.is_ascii_digit();
-        words.push(if c == '-' { '_' } else { c.to_ascii_lowercase() });
-    }
-    words
-}
-
-fn is_message_name(key: &str) -> bool {
-    MESSAGE_NAMES.iter().any(|name| key.eq_ignore_ascii_case(name)) || key.eq_ignore_ascii_case("payload")
-}
+pub use crate::viewer_rule::is_secret_key;
+pub(crate) use crate::viewer_rule::{is_access_name, is_message_name, words};
 
 /// Whether a viewer is not shown the values under a name, wherever a list or a
 /// search is built over it.
 pub(crate) fn is_hidden_name(name: &str) -> bool {
-    is_secret_key(name) || is_access_name(name) || is_message_name(name)
+    viewer_rule::by_name(name).is_some()
 }
 
 const MESSAGE_NOTE: &str = "[message of ";
 
+/// The sizes a record states beside its `content`, as the sensor wrote it: how
+/// it is coded, how many bytes are kept, whether that is all, and how many
+/// arrived.
+#[derive(Clone, Copy, Default)]
+struct Sizes {
+    base64: bool,
+    escaped: bool,
+    kept: Option<u64>,
+    cut: bool,
+    arrived: Option<u64>,
+}
+
+impl Sizes {
+    /// From the object the message stands in, no other.
+    fn beside(record: &Map<String, Value>) -> Sizes {
+        let number = |name: &str| record.get(name).and_then(Value::as_u64);
+        let coding = record.get("content_encoding").and_then(Value::as_str);
+        Sizes {
+            base64: coding == Some("base64"),
+            escaped: coding == Some("escaped"),
+            kept: number("content_bytes"),
+            cut: record.get("content_cut") == Some(&Value::Bool(true)),
+            arrived: number("content_original_bytes").or_else(|| number("size")),
+        }
+    }
+}
+
 /// What a viewer reads of a message: that there is one and how long it is.
-fn message_note(text: &str, coded: bool) -> String {
-    let bytes = if coded { (text.len() / 4 * 3).saturating_sub(text.bytes().rev().take_while(|b| *b == b'=').count().min(2)) } else { text.len() };
-    format!("{MESSAGE_NOTE}{bytes} bytes, administrators only]")
+fn message_note(text: &str, sizes: Sizes) -> String {
+    let stored = text.len() as u64;
+    let (kept, as_stored) = if sizes.base64 {
+        let padding = text.bytes().rev().take_while(|byte| *byte == b'=').count().min(2) as u64;
+        ((stored / 4 * 3).saturating_sub(padding), false)
+    } else if sizes.escaped {
+        // Displayed, `\\t` is two characters; only the sensor knows what it was.
+        sizes.kept.map_or((stored, true), |kept| (kept, false))
+    } else {
+        (stored, false)
+    };
+    let form = if as_stored { " in its stored form" } else { "" };
+    if !sizes.cut {
+        return format!("{MESSAGE_NOTE}{kept} bytes{form}, administrators only]");
+    }
+    match sizes.arrived.filter(|arrived| *arrived > kept || as_stored) {
+        Some(arrived) => format!("{MESSAGE_NOTE}{arrived} bytes, the first {kept}{form} kept, administrators only]"),
+        None => format!("{MESSAGE_NOTE}more than the {kept} bytes{form} kept, administrators only]"),
+    }
+}
+
+/// The note in the place of a text that is, or can be, a message.
+pub(crate) fn note_message(text: &mut String, base64: bool) {
+    if !text.is_empty() && !text.starts_with(MESSAGE_NOTE) {
+        *text = message_note(text, Sizes { base64, ..Sizes::default() });
+    }
 }
 
 /// Takes from one sensor record, in place, what only an administrator reads
@@ -153,7 +159,8 @@ fn message_note(text: &str, coded: bool) -> String {
 pub(crate) fn hide_record_values(record: &mut Value) {
     match record {
         Value::Object(map) => {
-            let coded = map.get("content_encoding").and_then(Value::as_str) == Some("base64");
+            let sizes = Sizes::beside(map);
+            let pair = viewer_rule::withheld_pair(map);
             // `data` holds protocol bytes in most records; for HL7 it is the message.
             let hl7 = map.get("proto").and_then(Value::as_str) == Some("hl7");
             // A canarytoken firing's token is taken out with its links (`strip_canary_ids`),
@@ -164,12 +171,14 @@ pub(crate) fn hide_record_values(record: &mut Value) {
                 match child {
                     Value::String(text) if message => {
                         if !text.is_empty() && !text.starts_with(MESSAGE_NOTE) {
-                            *text = message_note(text, coded && key.eq_ignore_ascii_case("content"));
+                            // The sizes are those of `content`.
+                            let sizes = if key.eq_ignore_ascii_case("content") { sizes } else { Sizes::default() };
+                            *text = message_note(text, sizes);
                         }
                     }
-                    Value::Null => {}
-                    Value::String(text) if text.is_empty() => {}
-                    _ if is_access_name(key) && !(firing && CANARY_ID_KEYS.contains(&key.as_str())) => *child = Value::String(REDACT_MARKER.to_string()),
+                    _ if (pair && key == "value") || (is_access_name(key) && !(firing && CANARY_ID_KEYS.contains(&key.as_str()))) => {
+                        viewer_rule::hide(child);
+                    }
                     _ => hide_record_values(child),
                 }
             }
@@ -353,7 +362,7 @@ pub fn strip_secrets(value: &mut Value) {
 }
 
 /// Fields that hold a packet or a request as base64.
-fn is_coded_name(key: &str) -> bool {
+pub(crate) fn is_coded_name(key: &str) -> bool {
     matches!(key, "payload" | "packet" | "http_request_body" | "http_response_body" | "content" | "data" | "body") || key.ends_with("_b64")
 }
 
@@ -376,30 +385,14 @@ fn strip_digests(map: &mut Map<String, Value>) {
     }
 }
 
-/// A name in an answer can be what somebody typed: counts by address.
-fn strip_names(map: &mut Map<String, Value>) {
-    if !map.keys().any(|key| typed_password::without(key).is_some()) {
-        return;
-    }
-    for (key, value) in std::mem::take(map) {
-        let key = typed_password::without(&key).unwrap_or(key);
-        match map.get_mut(&key) {
-            // Two that differ in the password only are one to a viewer.
-            Some(known) => {
-                if let (Some(one), Some(two)) = (known.as_u64(), value.as_u64()) {
-                    *known = Value::from(one.saturating_add(two));
-                }
-            }
-            None => {
-                map.insert(key, value);
-            }
-        }
-    }
-}
-
 fn strip_object(map: &mut Map<String, Value>) {
     if is_stored_event(map) {
         redact_stored_event(map);
+        let mut event = Value::Object(std::mem::take(map));
+        viewer_rule::withhold_captured(&mut event, &crate::sensor_catalog::current_message_ports());
+        if let Value::Object(event) = event {
+            *map = event;
+        }
     }
     // A whole document: the ingest pipeline copies the requested address and
     // host name next to the record, and they contain the id too.
@@ -437,7 +430,8 @@ fn strip_object(map: &mut Map<String, Value>) {
         }
         strip_secrets(value);
     }
-    strip_names(map);
+    // A name in an answer can be what somebody typed: counts by address.
+    viewer_rule::rename(map, typed_password::without);
 }
 
 /// An indicator object for a secret kind (`{kind: "credential", value:
@@ -504,7 +498,122 @@ pub fn redact_login_message(text: &str) -> Option<String> {
 /// Runs a request whose answer is read without credentials and without
 /// canarytokens: the handler knows ([`accounts_only`]), its searches match
 /// whole words and values only (`viewer_search`) and its answer is redacted.
+///
+/// An address of ours in the question is taken for its neighbour, which is none
+/// ([`Asked::of`]): the answer is the one for any address we know nothing of,
+/// and does not say that it is ours.
 pub async fn viewer_answer(state: &AppState, request: Request, next: Next) -> Response {
+    let ours = Ours::configured();
+    let Some((asked, target)) = Asked::of(request.uri(), &ours) else {
+        return answer_to_viewer(state, request, |request| next.run(request)).await;
+    };
+    // A new request: the address may be one of the route's parameters, and
+    // those are read when a route is found.
+    let (parts, body) = request.into_parts();
+    let mut instead = Request::new(body);
+    *instead.method_mut() = parts.method;
+    *instead.uri_mut() = target;
+    *instead.headers_mut() = parts.headers;
+    fn keep<T: Clone + Send + Sync + 'static>(from: &axum::http::Extensions, to: &mut axum::http::Extensions) {
+        from.get::<T>().cloned().map(|one| to.insert(one));
+    }
+    keep::<crate::trust::VerifiedActor>(&parts.extensions, instead.extensions_mut());
+    keep::<crate::trust::ActorBinding>(&parts.extensions, instead.extensions_mut());
+    keep::<crate::trust::DevRequest>(&parts.extensions, instead.extensions_mut());
+    keep::<crate::service_identity::ServiceIdentity>(&parts.extensions, instead.extensions_mut());
+    let routes: axum::Router = crate::api_router().with_state(state.clone()).into();
+    ASKED.scope(Arc::new(asked), answer_to_viewer(state, instead, |request| async { routes.oneshot(request).await.unwrap_or_else(|never| match never {}) })).await
+}
+
+tokio::task_local! {
+    static ASKED: Arc<Asked>;
+}
+
+/// What a request names of ours, and what it was taken for.
+#[derive(Debug, Default)]
+struct Asked(Vec<(Ours, String)>);
+
+impl Asked {
+    /// None when it names nothing of ours.
+    fn of(uri: &Uri, ours: &Ours) -> Option<(Asked, Uri)> {
+        let target = uri.path_and_query()?.as_str();
+        let found = ours.find(target);
+        if found.is_empty() {
+            return None;
+        }
+        let (mut asked, mut instead, mut from) = (Asked::default(), String::with_capacity(target.len()), 0);
+        for one in found {
+            instead.push_str(&target[from..one.at.start]);
+            from = one.at.end;
+            // A name that writes an address of ours is a name nobody has.
+            let neighbour = one.address.and_then(|address| ours.neighbour(address));
+            match neighbour {
+                Some(address) => {
+                    instead.push_str(&address.to_string());
+                    asked.0.push((Ours::new(&[address.to_string()]), percent_decode(&target[one.at])));
+                }
+                None => instead.push_str("unknown.invalid"),
+            }
+        }
+        instead.push_str(&target[from..]);
+        let target = Uri::builder().path_and_query(instead).build().ok()?;
+        Some((asked, target))
+    }
+
+    /// Puts what was asked back into the answer.
+    fn restore(&self, text: &str) -> Option<String> {
+        self.0.iter().fold(None, |text_now: Option<String>, (address, asked)| address.replaced(text_now.as_deref().unwrap_or(text), asked).or(text_now))
+    }
+
+    fn restore_value(&self, value: &mut Value) {
+        match value {
+            Value::String(text) => {
+                if let Some(clean) = self.restore(text) {
+                    *text = clean;
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(|item| self.restore_value(item)),
+            Value::Object(map) => {
+                map.values_mut().for_each(|child| self.restore_value(child));
+                viewer_rule::rename(map, |name| self.restore(name));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// What one answer is read with. Taken from the request once: a long answer is
+/// read on another thread, a stream after the request.
+#[derive(Clone, Default)]
+struct Reading {
+    canary: Option<canary_values::Request>,
+    ours: Arc<Ours>,
+    asked: Arc<Asked>,
+}
+
+impl Reading {
+    fn of_this_request() -> Reading {
+        Reading { canary: canary_values::request(), ours: Arc::new(Ours::configured()), asked: ASKED.try_with(Arc::clone).unwrap_or_default() }
+    }
+
+    fn value(&self, value: &mut Value) {
+        strip_secrets(value);
+        if let Some(own) = &self.canary {
+            own.hidden.blank_value(value, &own.asked);
+        }
+        viewer_rule::hide_ours(value, &self.ours);
+        if !self.asked.0.is_empty() {
+            self.asked.restore_value(value);
+        }
+    }
+
+    fn text(&self, text: &str) -> Option<String> {
+        let hidden = self.ours.replaced(text, viewer_rule::OURS);
+        self.asked.restore(hidden.as_deref().unwrap_or(text)).or(hidden)
+    }
+}
+
+async fn answer_to_viewer<F: Future<Output = Response>>(state: &AppState, request: Request, run: impl FnOnce(Request) -> F) -> Response {
     let hidden = match canary_values::current(state).await {
         Ok(hidden) => hidden,
         Err(error) => {
@@ -516,7 +625,7 @@ pub async fn viewer_answer(state: &AppState, request: Request, next: Next) -> Re
     let account = request.extensions().get::<crate::trust::VerifiedActor>().map_or("", |actor| actor.subject.as_str()).into();
     let own = canary_values::Request { hidden, asked: asked.into(), account, reason: Default::default() };
     let reason = own.reason.clone();
-    let answer = canary_values::scope(own, async { redact_response(scope(true, next.run(request)).await).await }).await;
+    let answer = canary_values::scope(own, async { redact_response(scope(true, run(request)).await).await }).await;
     match reason.get() {
         Some(reason) if answer.status().is_server_error() => (axum::http::StatusCode::SERVICE_UNAVAILABLE, *reason).into_response(),
         _ => answer,
@@ -527,21 +636,26 @@ pub async fn viewer_answer(state: &AppState, request: Request, next: Next) -> Re
 /// re-serialized; a Server-Sent Events stream is redacted event by event as
 /// it is sent. Anything else (CSV, PDF, binary) is built from layer-1 data;
 /// text and plain bytes among it lose the canarytoken names all the same.
-pub async fn redact_response(response: Response) -> Response {
+pub async fn redact_response(mut response: Response) -> Response {
+    let reading = Reading::of_this_request();
+    for value in response.headers_mut().values_mut() {
+        if let Some(clean) = value.to_str().ok().and_then(|text| reading.text(text)).and_then(|clean| HeaderValue::from_str(&clean).ok()) {
+            *value = clean;
+        }
+    }
     let content_type = response
         .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let canary = canary_values::request();
     if content_type.starts_with("text/event-stream") {
         let (parts, body) = response.into_parts();
         let stream = body.into_data_stream().then(move |chunk| {
-            let canary = canary.clone();
+            let reading = reading.clone();
             async move {
                 let bytes = chunk.map_err(anyhow::Error::from)?;
-                canary_values::aside(canary.clone().as_ref(), bytes.len(), move || redact_sse_chunk(&bytes, canary.as_ref())).await
+                canary_values::aside(reading.canary.clone().as_ref(), bytes.len(), move || map_sse_data(&bytes, |value| reading.value(value))).await
             }
         });
         return Response::from_parts(parts, Body::from_stream(stream));
@@ -555,7 +669,7 @@ pub async fn redact_response(response: Response) -> Response {
         return Response::from_parts(parts, Body::from(UPSTREAM_ERROR));
     }
     let json = content_type.starts_with("application/json");
-    if !json && (sent_as_it_is(&content_type) || (canary.is_none() && !is_read_as_text(&content_type))) {
+    if !json && (sent_as_it_is(&content_type) || (reading.canary.is_none() && !is_read_as_text(&content_type))) {
         return response;
     }
     if !json && !is_read_as_text(&content_type) {
@@ -567,7 +681,7 @@ pub async fn redact_response(response: Response) -> Response {
         tracing::warn!("credential view: response too large to redact; refused to a viewer");
         return (axum::http::StatusCode::BAD_GATEWAY, "response too large to redact for this role").into_response();
     };
-    let read = canary_values::aside(canary.clone().as_ref(), bytes.len(), move || redact_bytes(bytes, json, &content_type, canary.as_ref())).await;
+    let read = canary_values::aside(reading.canary.clone().as_ref(), bytes.len(), move || redact_bytes(bytes, json, &content_type, &reading)).await;
     let Ok(body) = read else {
         tracing::error!("credential view: an answer could not be redacted; refused to a viewer");
         return (axum::http::StatusCode::BAD_GATEWAY, UPSTREAM_ERROR).into_response();
@@ -591,22 +705,27 @@ fn without_typed_passwords(bytes: Bytes, content_type: &str) -> Bytes {
     clean.map_or(bytes, Bytes::from)
 }
 
-fn redact_bytes(bytes: Bytes, json: bool, content_type: &str, canary: Option<&canary_values::Request>) -> Bytes {
+fn redact_bytes(bytes: Bytes, json: bool, content_type: &str, reading: &Reading) -> Bytes {
     let parsed = if json { serde_json::from_slice::<Value>(&bytes).ok() } else { None };
-    let Some(mut value) = parsed else {
-        // A download, or labelled JSON but not JSON (an error text): nothing
-        // structured to strip, but text can hold an address somebody typed.
-        let bytes = without_typed_passwords(bytes, content_type);
-        let Some(own) = canary else { return bytes };
-        let mut bytes = bytes.to_vec();
-        own.hidden.blank_bytes(&mut bytes, &own.asked);
-        return bytes.into();
-    };
-    strip_secrets(&mut value);
-    if let Some(own) = canary {
-        own.hidden.blank_value(&mut value, &own.asked);
+    if let Some(mut value) = parsed {
+        reading.value(&mut value);
+        return serde_json::to_vec(&value).unwrap_or_default().into();
     }
-    serde_json::to_vec(&value).unwrap_or_default().into()
+    // A download, or labelled JSON but not JSON (an error text): nothing
+    // structured to strip, but text can hold an address somebody typed.
+    let mut bytes = without_typed_passwords(bytes, content_type).to_vec();
+    if let Some(own) = &reading.canary {
+        own.hidden.blank_bytes(&mut bytes, &own.asked);
+    }
+    let text = (content_type.starts_with("text/") || content_type.contains("json") || content_type.contains("xml")).then(|| std::str::from_utf8(&bytes).ok()).flatten();
+    match text {
+        Some(text) => reading.text(text).map_or(bytes, String::into_bytes),
+        None => {
+            reading.ours.blank(&mut bytes, content_type.starts_with("application/vnd.tcpdump.pcap"));
+            bytes
+        }
+    }
+    .into()
 }
 
 /// Pictures, video and packed files are sent on as they are.
@@ -654,15 +773,6 @@ fn map_sse_data(bytes: &Bytes, change: impl Fn(&mut Value)) -> Bytes {
         out.push_str(line);
     }
     out.into()
-}
-
-fn redact_sse_chunk(bytes: &Bytes, canary: Option<&canary_values::Request>) -> Bytes {
-    map_sse_data(bytes, |value| {
-        strip_secrets(value);
-        if let Some(own) = canary {
-            own.hidden.blank_value(value, &own.asked);
-        }
-    })
 }
 
 /// The keys of a canarytoken firing whose link held the token's management
@@ -818,12 +928,47 @@ mod tests {
         assert!(!other.to_string().contains("hush"), "{other}");
         assert_eq!((&other["honeypot"]["tokenType"], &other["honeypot"]["tokenizer"]), (&json!("bearer"), &json!("bpe")));
         // A coding that is none does not count below zero.
-        assert_eq!(message_note("=", true), "[message of 0 bytes, administrators only]");
+        assert_eq!(message_note("=", Sizes { base64: true, ..Sizes::default() }), "[message of 0 bytes, administrators only]");
         // An answer's own `content` is not a captured message.
         let mut own = json!({"content": "how to read this page", "token": "page-3"});
         let before = own.clone();
         strip_secrets(&mut own);
         assert_eq!(own, before);
+    }
+
+    /// apiary-backend#261: the size is the one the sensor states, from the same
+    /// object as the message.
+    #[test]
+    fn a_message_is_as_long_as_the_sensor_says() {
+        let note = |record: Value| {
+            let mut record = json!({"honeypot": record});
+            strip_secrets(&mut record);
+            let text = record["honeypot"]["content"].as_str().unwrap().to_string();
+            let once = record.clone();
+            strip_secrets(&mut record);
+            assert_eq!(record, once, "both layers may run");
+            text
+        };
+        for (record, sizes) in [
+            // A, a tab and B, stored as four characters.
+            (json!({"content": "A\\tB", "content_encoding": "escaped", "content_bytes": 3}), "3 bytes"),
+            (json!({"content": "A\\tB", "content_encoding": "escaped"}), "4 bytes in its stored form"),
+            (json!({"content": "A\\tB", "content_encoding": "escaped", "content_bytes": -3}), "4 bytes in its stored form"),
+            (json!({"content": "A\\tB", "content_encoding": "escaped", "content_bytes": "3"}), "4 bytes in its stored form"),
+            (json!({"content": "gr\u{fc}n"}), "5 bytes"),
+            (json!({"content": "aHVzaC1mZw==", "content_encoding": "base64"}), "7 bytes"),
+            (json!({"content": "A\\tB", "content_encoding": "escaped", "content_bytes": 3, "content_cut": true, "size": 9018}), "9018 bytes, the first 3 kept"),
+            (json!({"content": "hush", "content_bytes": 4, "content_cut": true, "content_original_bytes": 9000, "size": 9018}), "9000 bytes, the first 4 kept"),
+            (json!({"content": "hush", "content_bytes": 4, "content_cut": true}), "more than the 4 bytes kept"),
+        ] {
+            assert_eq!(note(record), format!("[message of {sizes}, administrators only]"));
+        }
+        // Two messages in one record, each with its own size.
+        let mut nested = json!({"honeypot": {"content_bytes": 99, "parts": [
+            {"content": "A\\tB", "content_encoding": "escaped", "content_bytes": 3}, {"content": "C\\tD", "content_encoding": "escaped"}]}});
+        strip_secrets(&mut nested);
+        assert_eq!(nested["honeypot"]["parts"][0]["content"], "[message of 3 bytes, administrators only]");
+        assert_eq!(nested["honeypot"]["parts"][1]["content"], "[message of 4 bytes in its stored form, administrators only]");
     }
 
     #[test]
@@ -880,7 +1025,7 @@ mod tests {
     #[test]
     fn live_feed_frames_are_redacted_line_by_line() {
         let frame = format!("event: events\ndata: {}\n\n: keep-alive\n", json!([cowrie_event()]));
-        let out = redact_sse_chunk(&Bytes::from(frame), None);
+        let out = map_sse_data(&Bytes::from(frame), |value| Reading::default().value(value));
         let text = std::str::from_utf8(&out).unwrap();
         assert!(!text.contains(SECRET), "{text}");
         assert!(text.starts_with("event: events\ndata: [") && text.ends_with("\n\n: keep-alive\n"), "{text}");

@@ -489,7 +489,7 @@ pub(crate) fn listed(entries: &[String], ip: &str) -> bool {
     })
 }
 
-fn parse_entry(entry: &str) -> Option<(IpAddr, u8)> {
+pub(crate) fn parse_entry(entry: &str) -> Option<(IpAddr, u8)> {
     if entry.contains('/') {
         return parse_cidr(entry);
     }
