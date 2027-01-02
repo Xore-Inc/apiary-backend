@@ -80,16 +80,17 @@ fn stored(analyzer: &str, state: &str, summary: &str, share: &RunShare) -> Value
         payload_sha256: "a".repeat(64),
         payload_kind: MARK.into(),
         owner: MARK.into(),
-        tag_log: vec![
-            RunTag { id: MARK.into(), label: TAG.into(), added_by: MARK.into(), added_at: MARK.into(), ..Default::default() },
-            RunTag { id: "gone".into(), label: MARK.into(), added_by: MARK.into(), removed_by: MARK.into(), removed_at: MARK.into(), ..Default::default() },
-        ],
         state: if legacy { "completed".into() } else { state.into() },
         children: vec![child],
         shares: vec![share.clone()],
         ..Default::default()
     })
     .unwrap();
+    // Never serialized from the struct: put in as the store holds it.
+    run["tag_log"] = json!([
+        RunTag { id: MARK.into(), label: TAG.into(), added_by: MARK.into(), added_at: MARK.into(), ..Default::default() },
+        RunTag { id: "gone".into(), label: MARK.into(), added_by: MARK.into(), removed_by: MARK.into(), removed_at: MARK.into(), ..Default::default() },
+    ]);
     // Fields a later version may add stay private until someone lists them.
     run["future_field"] = json!(MARK);
     run["children"][0]["future_field"] = json!({"text": MARK});
