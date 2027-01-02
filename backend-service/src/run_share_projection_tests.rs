@@ -5,7 +5,8 @@
 //! view.
 
 use crate::run_shares::{redacted_view, POLICY_REVISION};
-use crate::workbench_domain::{registry, url_classification, RunShare, RunTag, WorkbenchChild, WorkbenchRun};
+use crate::run_tags::RunTag;
+use crate::workbench_domain::{registry, url_classification, RunShare, WorkbenchChild, WorkbenchRun};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::response::IntoResponse;
