@@ -134,6 +134,8 @@ services:
       SERVICES_ADAPTER_SOCKET: /run/services-adapter/control.sock
       WORKER_LOOPS: user-retention-sweep,reports-scheduler
       PAYLOAD_DIRS: /dionaea-lib/binaries,/cowrie-downloads
+      # Pictures of documents' pages, made by apiary-analysis (APIARY#4726).
+      DOCUMENT_PAGES_DIR: /document-pages
       SCRIPT_PAYLOAD_DIR: /state/script-payloads
       FILEBEAT_URL: http://filebeat:5066
       # APIARY#4477: the alertmanager stack on the `alerts` network. Sending
@@ -162,6 +164,7 @@ services:
       - *backend-tls
       - {type: volume, source: dashboard-state, target: /state}
       - {type: volume, source: services-adapter-socket, target: /run/services-adapter}
+      - {type: volume, source: document-pages, target: /document-pages, read_only: true}
       - {type: volume, source: dionaea-lib, target: /dionaea-lib, read_only: true}
       - {type: bind, source: /opt/stacks/apiary/logs/cowrie/downloads, target: /cowrie-downloads, read_only: true}
       - {type: bind, source: /opt/stacks/apiary/logs/dashboard-backend, target: /logs/dashboard-backend}
@@ -342,6 +345,10 @@ volumes:
   services-adapter-socket:
     external: true
     name: services-adapter-socket
+  # Made by the payload-analysis stack (apiary-analysis), which writes it.
+  document-pages:
+    external: true
+    name: document-pages
 
 networks:
   bff:

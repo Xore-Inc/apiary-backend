@@ -401,7 +401,7 @@ pub async fn export(
     Path((kind, id, name)): Path<(String, String, String)>,
 ) -> Response {
     match read_record(state, headers, verified, &kind, &id).await {
-        Ok(record) => export_response(&kind, &id, &name, &record),
+        Ok(record) => export_response(&kind, &id, &name, &record, page_report(&kind, &id).await.as_ref()),
         Err((status, message)) => problem(status, message),
     }
 }
@@ -425,9 +425,24 @@ pub(crate) async fn read_record(
     }
 }
 
+/// The page report a web page run's sandbox job left, if this backend holds the
+/// runs' files; without it an export says what the record alone says.
+async fn page_report(kind: &str, id: &str) -> Option<Value> {
+    if kind != "sandbox" {
+        return None;
+    }
+    for route in [crate::run_options::WINDOWS_ROUTE, crate::run_options::LINUX_ROUTE] {
+        let job = crate::workbench_domain::WorkbenchChild { analyzer_id: route.into(), job: id.into(), ..Default::default() };
+        if let Ok(Some(webpages)) = crate::run_viewer_pages::read_webpages(&job).await {
+            return Some(webpages);
+        }
+    }
+    None
+}
+
 /// The named export of a record, as an attachment.
-fn export_response(kind: &str, id: &str, name: &str, record: &Value) -> Response {
-    let Some(file) = crate::run_exports::downloads(kind, id, record)
+fn export_response(kind: &str, id: &str, name: &str, record: &Value, webpages: Option<&Value>) -> Response {
+    let Some(file) = crate::run_exports::downloads(kind, id, record, webpages)
         .into_iter()
         .find(|file| file.path.strip_prefix("report/") == Some(name))
     else {
@@ -520,7 +535,8 @@ pub async fn zip(State(state): State<AppState>, Path((kind, id)): Path<(String, 
     });
 
     // The reports and exports, rendered from the record (APIARY#4560).
-    parts.extend(crate::run_exports::downloads(&kind, &id, &record).into_iter().map(|file| Part {
+    let webpages = page_report(&kind, &id).await;
+    parts.extend(crate::run_exports::downloads(&kind, &id, &record, webpages.as_ref()).into_iter().map(|file| Part {
         path: file.path.into(),
         source: Source::Bytes(file.bytes),
         encrypted: false,
@@ -737,16 +753,16 @@ mod tests {
     #[tokio::test]
     async fn an_export_is_the_archives_own_file() {
         let record = json!({"sandbox": {"risk_score": 0, "iocs": {"dns_domains": ["example.org"]}}});
-        for file in crate::run_exports::downloads("sandbox", "linux-1", &record) {
+        for file in crate::run_exports::downloads("sandbox", "linux-1", &record, None) {
             let name = file.path.trim_start_matches("report/");
-            let response = export_response("sandbox", "linux-1", name, &record);
+            let response = export_response("sandbox", "linux-1", name, &record, None);
             assert_eq!(response.status(), StatusCode::OK, "{name}");
             assert_eq!(response.headers()[header::CONTENT_DISPOSITION], format!("attachment; filename=\"linux-1-{name}\""));
             let body = axum::body::to_bytes(response.into_body(), 1 << 20).await.expect("body");
             assert_eq!(body.as_ref(), file.bytes.as_slice(), "{name}");
         }
         for name in ["run.json", "report/misp-event.json", "../misp-event.json"] {
-            assert_eq!(export_response("sandbox", "linux-1", name, &record).status(), StatusCode::NOT_FOUND, "{name}");
+            assert_eq!(export_response("sandbox", "linux-1", name, &record, None).status(), StatusCode::NOT_FOUND, "{name}");
         }
     }
 
