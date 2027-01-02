@@ -2241,12 +2241,17 @@ async fn delete_index_docs(state: &AppState, run: &WorkbenchRun, artifacts: &[cr
             Artifact::CapeResult { sha256 } => note("cape-analysis-v1", state.es.delete_doc("cape-analysis-v1", &format!("cape:{sha256}")).await.is_ok()),
             Artifact::GhidraResult { sha256 } => {
                 note("ghidra-analysis-v1", state.es.delete_doc("ghidra-analysis-v1", &format!("ghidra:{sha256}")).await.is_ok());
-                note("ghidra-report-artifacts-v1", state.es.delete_by_query("ghidra-report-artifacts-v1", json!({"term": {"sha256": sha256}})).await.is_ok());
+                // The static tools result of the same sample is another run's, unless it is listed itself.
+                let its_files = json!({"bool": {"filter": [{"term": {"sha256": sha256}}], "must_not": [{"term": {"kind": "statictools"}}]}});
+                note("ghidra-report-artifacts-v1", state.es.delete_by_query("ghidra-report-artifacts-v1", its_files).await.is_ok());
             }
             Artifact::RevdeckResult { sha256 } => {
                 note("revdeck-analysis-v1", state.es.delete_doc("revdeck-analysis-v1", &format!("revdeck:{sha256}")).await.is_ok());
             }
-            Artifact::StatictoolsResult { .. } | Artifact::Tool { .. } => {}
+            Artifact::StatictoolsResult { sha256 } => {
+                note("ghidra-report-artifacts-v1", state.es.delete_doc("ghidra-report-artifacts-v1", &format!("{sha256}:statictools")).await.is_ok());
+            }
+            Artifact::Tool { .. } => {}
         }
     }
     // Files a URL run's browser downloaded, as the host removed them.
