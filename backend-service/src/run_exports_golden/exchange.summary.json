@@ -61,6 +61,23 @@
     "sha256": 1,
     "url": 1
   },
+  "iocs_turned_down": [
+    {
+      "count": 1,
+      "reason": "not-a-hash",
+      "type": "sha256"
+    },
+    {
+      "count": 1,
+      "reason": "not-a-public-address",
+      "type": "ipv4"
+    },
+    {
+      "count": 1,
+      "reason": "not-a-domain-name",
+      "type": "domain"
+    }
+  ],
   "platform": "windows",
   "run": {
     "engine": "CAPE sandbox",

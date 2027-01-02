@@ -58,6 +58,13 @@
     "sha256": 1,
     "url": 2
   },
+  "iocs_turned_down": [
+    {
+      "count": 1,
+      "reason": "not-a-public-address",
+      "type": "ipv4"
+    }
+  ],
   "platform": "Windows",
   "run": {
     "engine": "APIARY sandbox",
