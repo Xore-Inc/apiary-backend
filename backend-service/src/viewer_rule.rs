@@ -139,7 +139,7 @@ pub(crate) fn withhold(record: &mut Value) -> bool {
             }
             any
         }
-        Value::Array(items) => items.iter_mut().fold(false, |any, item| withhold(item) || any),
+        Value::Array(items) => items.iter_mut().filter_map(|item| withhold(item).then_some(())).count() > 0,
         Value::String(text) => match typed_password::without(text) {
             Some(clean) => {
                 *text = clean;

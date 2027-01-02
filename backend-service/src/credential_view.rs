@@ -37,6 +37,7 @@
 //! plain word (`passwd` asks, `echo hunter2`) cannot be told from any other.
 
 use std::future::Future;
+use std::ops::Range;
 use std::sync::Arc;
 
 use axum::{
@@ -51,7 +52,9 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 
-use crate::{canary_values, own_addresses::Ours, trust::percent_decode, typed_password, viewer_rule, AppState};
+use crate::flow_ids::{self, Flow};
+use crate::own_addresses::{Ours, Says};
+use crate::{canary_values, packed_files, trust::percent_decode, typed_password, viewer_rule, AppState};
 use crate::secrets_boundary::REDACT_MARKER;
 
 tokio::task_local! {
@@ -73,6 +76,9 @@ pub async fn scope<F: Future>(on: bool, future: F) -> F::Output {
 /// The most response bytes redacted in one piece. A JSON response above it is
 /// refused to a viewer rather than passed through unredacted.
 const MAX_REDACT_BYTES: usize = 64 << 20;
+
+/// A packed file takes the time of a long answer, however short it is.
+const PACKED_IS_LONG: usize = 1 << 20;
 
 /// What a viewer reads instead of a server error's own text.
 const UPSTREAM_ERROR: &str = "the backend could not answer this read; the details are in its log";
@@ -501,8 +507,12 @@ pub fn redact_login_message(text: &str) -> Option<String> {
 ///
 /// An address of ours in the question is taken for its neighbour, which is none
 /// ([`Asked::of`]): the answer is the one for any address we know nothing of,
-/// and does not say that it is ours.
+/// and does not say that it is ours. A link with a flow's inner id asks for the
+/// flow (`flow_ids`).
 pub async fn viewer_answer(state: &AppState, request: Request, next: Next) -> Response {
+    if let Some(token) = &state.trust.bff {
+        flow_ids::install(&token.current);
+    }
     let ours = Ours::configured();
     let Some((asked, target)) = Asked::of(request.uri(), &ours) else {
         return answer_to_viewer(state, request, |request| next.run(request)).await;
@@ -529,40 +539,77 @@ tokio::task_local! {
     static ASKED: Arc<Asked>;
 }
 
-/// What a request names of ours, and what it was taken for.
+/// What a request names of ours, and what was asked instead.
 #[derive(Debug, Default)]
-struct Asked(Vec<(Ours, String)>);
+struct Asked(Vec<(Instead, String)>);
+
+#[derive(Debug)]
+enum Instead {
+    Address(Ours),
+    Text(String),
+}
 
 impl Asked {
     /// None when it names nothing of ours.
     fn of(uri: &Uri, ours: &Ours) -> Option<(Asked, Uri)> {
         let target = uri.path_and_query()?.as_str();
-        let found = ours.find(target);
+        let mut found: Vec<(Range<usize>, Result<Flow, Says>)> = flow_ids::inner_ids(target).into_iter().map(|(at, flow)| (at, Ok(flow))).collect();
+        found.extend(ours.find(target).into_iter().map(|one| (one.at, Err(one.says))));
         if found.is_empty() {
             return None;
         }
+        found.sort_by_key(|(at, _)| at.start);
+        let coded = |hash: String| hash.replace('+', "%2B").replace('/', "%2F").replace('=', "%3D").replace(':', "%3A");
         let (mut asked, mut instead, mut from) = (Asked::default(), String::with_capacity(target.len()), 0);
-        for one in found {
-            instead.push_str(&target[from..one.at.start]);
-            from = one.at.end;
-            // A name that writes an address of ours is a name nobody has.
-            let neighbour = one.address.and_then(|address| ours.neighbour(address));
-            match neighbour {
-                Some(address) => {
-                    instead.push_str(&address.to_string());
-                    asked.0.push((Ours::new(&[address.to_string()]), percent_decode(&target[one.at])));
+        for (number, (at, what)) in found.into_iter().enumerate() {
+            if at.start < from {
+                continue;
+            }
+            let before = &target[from..at.start];
+            instead.push_str(before);
+            from = at.end;
+            let typed = percent_decode(&target[at.clone()]);
+            match what {
+                // The link we wrote ourselves. In a search text the hash needs
+                // its quotes.
+                Ok(flow) => {
+                    let alone = ["/", "%22", "\""].iter().any(|end| before.ends_with(end)) || ["community_id=", "id="].iter().any(|end| before.ends_with(end));
+                    let quote = if alone { "" } else { "%22" };
+                    instead.push_str(&format!("{quote}{}{quote}", coded(flow_ids::hash(&flow))));
                 }
-                None => instead.push_str("unknown.invalid"),
+                // A hash somebody made of two addresses would say that one of
+                // them is ours: no flow has this one.
+                Err(Says::Flow(_)) => {
+                    let nobodys = rand::random();
+                    instead.push_str(&coded(flow_ids::hash(&nobodys)));
+                    asked.0.push((Instead::Text(flow_ids::seal(&nobodys)), typed));
+                }
+                Err(Says::Address(address)) if ours.neighbour(address).is_some() => {
+                    let neighbour = ours.neighbour(address).unwrap_or(address).to_string();
+                    instead.push_str(&neighbour);
+                    asked.0.push((Instead::Address(Ours::new(&[neighbour])), typed));
+                }
+                Err(_) => {
+                    let name = format!("q{number}.unknown.invalid");
+                    instead.push_str(&name);
+                    asked.0.push((Instead::Text(name), typed));
+                }
             }
         }
         instead.push_str(&target[from..]);
-        let target = Uri::builder().path_and_query(instead).build().ok()?;
-        Some((asked, target))
+        Some((asked, Uri::builder().path_and_query(instead).build().ok()?))
     }
 
     /// Puts what was asked back into the answer.
     fn restore(&self, text: &str) -> Option<String> {
-        self.0.iter().fold(None, |text_now: Option<String>, (address, asked)| address.replaced(text_now.as_deref().unwrap_or(text), asked).or(text_now))
+        self.0.iter().fold(None, |restored: Option<String>, (instead, asked)| {
+            let text = restored.as_deref().unwrap_or(text);
+            let now = match instead {
+                Instead::Address(address) => address.replaced(text, asked),
+                Instead::Text(name) => text.contains(name.as_str()).then(|| text.replace(name.as_str(), asked)),
+            };
+            now.or(restored)
+        })
     }
 
     fn restore_value(&self, value: &mut Value) {
@@ -605,6 +652,15 @@ impl Reading {
         if !self.asked.0.is_empty() {
             self.asked.restore_value(value);
         }
+    }
+
+    /// Whether a viewer would not read these bytes as they are.
+    fn changes(&self, bytes: &[u8]) -> bool {
+        let mut read = bytes.to_vec();
+        if let Some(own) = &self.canary {
+            own.hidden.blank_bytes(&mut read, &own.asked);
+        }
+        self.ours.blank(&mut read, false) || read != bytes || std::str::from_utf8(bytes).is_ok_and(|text| typed_password::without(text).is_some())
     }
 
     fn text(&self, text: &str) -> Option<String> {
@@ -681,6 +737,15 @@ pub async fn redact_response(mut response: Response) -> Response {
         tracing::warn!("credential view: response too large to redact; refused to a viewer");
         return (axum::http::StatusCode::BAD_GATEWAY, "response too large to redact for this role").into_response();
     };
+    if !json && packed_files::is_packed(&bytes) {
+        let (file, reader) = (bytes.clone(), reading.clone());
+        let can_be_shown = canary_values::aside(reading.canary.clone().as_ref(), bytes.len().max(PACKED_IS_LONG), move || packed_files::can_be_shown(&file, &|part| reader.changes(part))).await;
+        return match can_be_shown {
+            Ok(true) => Response::from_parts(parts, Body::from(bytes)),
+            Ok(false) => (axum::http::StatusCode::FORBIDDEN, "this packed file is for administrators: it holds something a view-only account does not read, or it cannot be unpacked to look").into_response(),
+            Err(_) => (axum::http::StatusCode::BAD_GATEWAY, UPSTREAM_ERROR).into_response(),
+        };
+    }
     let read = canary_values::aside(reading.canary.clone().as_ref(), bytes.len(), move || redact_bytes(bytes, json, &content_type, &reading)).await;
     let Ok(body) = read else {
         tracing::error!("credential view: an answer could not be redacted; refused to a viewer");
@@ -728,11 +793,11 @@ fn redact_bytes(bytes: Bytes, json: bool, content_type: &str, reading: &Reading)
     .into()
 }
 
-/// Pictures, video and packed files are sent on as they are.
+/// Pictures and video are sent on as they are, and the reports: what stands in a
+/// PDF is taken out when it is drawn (`report_pdf`, `reports_data`).
 fn sent_as_it_is(content_type: &str) -> bool {
     const PACKED: &[&str] = &[
-        "image/png", "image/jpeg", "image/gif", "image/webp", "video/", "application/pdf", "application/zip", "application/gzip", "application/x-7z-compressed",
-        "application/x-rar-compressed", "application/x-ole-storage", "application/vnd.openxmlformats-", "application/vnd.oasis.opendocument.",
+        "image/png", "image/jpeg", "image/gif", "image/webp", "video/", "application/pdf",
     ];
     PACKED.iter().any(|kind| content_type.starts_with(kind))
 }
@@ -740,9 +805,13 @@ fn sent_as_it_is(content_type: &str) -> bool {
 /// Types whose bytes name a thing where they hold its name, so that blanking
 /// the bytes hides it. An answer without a type is taken for one of them.
 fn is_read_as_text(content_type: &str) -> bool {
-    const READ: &[&str] = &["application/octet-stream", "application/x-sh", "application/x-executable", "application/x-msdownload", "application/vnd.tcpdump.pcap"];
+    const READ: &[&str] = &[
+        "application/zip", "application/gzip", "application/x-7z-compressed", "application/x-rar-compressed", "application/x-ole-storage",
+        "application/octet-stream", "application/x-sh", "application/x-executable", "application/x-msdownload", "application/vnd.tcpdump.pcap",
+    ];
     let essence = content_type.split(';').next().unwrap_or("").trim();
     essence.is_empty() || essence.starts_with("text/") || essence.ends_with("json") || essence.ends_with("xml") || READ.contains(&essence)
+        || ["application/vnd.openxmlformats-", "application/vnd.oasis.opendocument."].iter().any(|kind| essence.starts_with(kind))
 }
 
 /// One SSE frame with `change` applied to each `data:` line that holds JSON;

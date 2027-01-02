@@ -9,6 +9,8 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ops::Range;
 
+use crate::flow_ids::{self, Flow};
+
 /// The IPv4 addresses an IPv6 address may carry: its last 32 bits (NAT64, ISATAP,
 /// mapped), and those of 6to4 and Teredo.
 fn carried(address: Ipv6Addr) -> Vec<Ipv4Addr> {
@@ -52,6 +54,14 @@ fn read_by_clients(host: &str) -> Option<Ipv4Addr> {
         return None;
     }
     Some(first.iter().enumerate().fold(*last, |all, (at, part)| all | part << (24 - 8 * at)).into())
+}
+
+/// Whether a word is a whole address in one number: nobody else's number has
+/// these ten digits, so it needs no link around it. The private addresses are
+/// left to links.
+fn is_one_number(word: &str) -> bool {
+    let long = word.len() >= 8 && (word.bytes().all(|byte| byte.is_ascii_digit()) || word.get(..2).is_some_and(|start| start.eq_ignore_ascii_case("0x")));
+    long && read_by_clients(word).is_some_and(|ip| crate::run_exports::public(ip.into()))
 }
 
 /// The addresses a name writes out, as providers name their lines and as the
@@ -120,14 +130,24 @@ pub(crate) fn is_ours(address: IpAddr) -> bool {
 pub(crate) struct Ours {
     v4: Vec<(u32, u8)>,
     v6: Vec<(u128, u8)>,
+    /// Our domain names, lower case.
+    domains: Vec<String>,
 }
 
 /// A place in a text that says an address of ours.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Found {
     pub(crate) at: Range<usize>,
-    /// The address itself; none for a name that writes one.
-    pub(crate) address: Option<IpAddr>,
+    pub(crate) says: Says,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Says {
+    Address(IpAddr),
+    /// A name of ours, or one that writes an address of ours.
+    Name,
+    /// The hash of a connection: of our address and the other one (`flow_ids`).
+    Flow(Flow),
 }
 
 /// Longer runs without a break are a digest, a key or coded bytes.
@@ -138,7 +158,7 @@ impl Ours {
     pub(crate) fn configured() -> Ours {
         let mut entries = crate::dashboard::self_addresses();
         entries.push(crate::fleet::tunnel_sensor_ip().to_string());
-        Ours::new(&entries)
+        Ours { domains: our_domains(), ..Ours::new(&entries) }
     }
 
     pub(crate) fn new(entries: &[String]) -> Ours {
@@ -154,10 +174,6 @@ impl Ours {
         ours.v6.sort_unstable();
         ours.v6.dedup();
         ours
-    }
-
-    fn is_empty(&self) -> bool {
-        self.v4.is_empty() && self.v6.is_empty()
     }
 
     fn lists(&self, address: IpAddr) -> bool {
@@ -215,7 +231,7 @@ impl Ours {
     /// spelling of an address, with a port or a word at its side, percent-coded,
     /// as the number a client reads from a link, or as a name that writes it.
     pub(crate) fn find(&self, text: &str) -> Vec<Found> {
-        if self.is_empty() || !text.bytes().any(|byte| byte.is_ascii_digit() || byte == b':') {
+        if self.domains.is_empty() && !text.bytes().any(|byte| byte.is_ascii_digit() || byte == b':') {
             return Vec::new();
         }
         if !text.contains(['%', '\\']) {
@@ -230,6 +246,7 @@ impl Ours {
     }
 
     fn find_in(&self, text: &[u8]) -> Vec<Found> {
+        let flows = flow_ids::hashes(text);
         let mut found = Vec::new();
         let mut at = 0;
         while at < text.len() {
@@ -241,6 +258,11 @@ impl Ours {
             let run = at..at + length;
             at = run.end;
             let Ok(name) = std::str::from_utf8(&text[run.clone()]) else { continue };
+            let host = name.split(':').next().unwrap_or(name).trim_end_matches('.');
+            if !self.domains.is_empty() && host.len() <= LONGEST_NAME && names(&self.domains, &host.trim_start_matches('.').to_ascii_lowercase()) {
+                found.push(Found { at: run.start..run.start + host.len(), says: Says::Name });
+                continue;
+            }
             if length < 2 || !name.contains([':', '.', '-', '_']) && length > 15 || !name.bytes().any(|byte| byte.is_ascii_digit() || byte == b':') {
                 continue;
             }
@@ -248,12 +270,16 @@ impl Ours {
             self.addresses_in(name, run.start, &mut found);
             if found.len() == before && length <= LONGEST_NAME {
                 let in_a_link = run.start > 0 && matches!(text[run.start - 1], b'@' | b'/' | b'\\') && (text[run.start - 1] == b'@' || (run.start > 1 && matches!(text[run.start - 2], b'/' | b'\\')));
-                let host = name.split(':').next().unwrap_or(name);
-                let read = in_a_link && read_by_clients(host).is_some_and(|ip| self.has(ip.into()));
+                let read = (in_a_link || is_one_number(host)) && read_by_clients(host).is_some_and(|ip| self.has(ip.into()));
                 if read || self.is_written_in(host) {
-                    found.push(Found { at: run.start..run.start + host.len(), address: None });
+                    found.push(Found { at: run.start..run.start + host.len(), says: Says::Name });
                 }
             }
+        }
+        if !flows.is_empty() {
+            found.retain(|one| !flows.iter().any(|(at, _)| one.at.start < at.end && at.start < one.at.end));
+            found.extend(flows.into_iter().map(|(at, flow)| Found { at, says: Says::Flow(flow) }));
+            found.sort_by_key(|one| one.at.start);
         }
         found
     }
@@ -279,7 +305,7 @@ impl Ours {
             // An IPv6 address starts a group; one behind `x:` is found at the next.
             if (starts && byte.is_ascii_hexdigit()) || (byte == b':' && (here == 0 || bytes[here - 1] != b':')) {
                 if let Some((length, address)) = self.v6_at(&name[here..]) {
-                    found.push(Found { at: offset + here..offset + here + length, address: Some(address) });
+                    found.push(Found { at: offset + here..offset + here + length, says: Says::Address(address) });
                     next = here + length;
                     continue;
                 }
@@ -290,7 +316,7 @@ impl Ours {
                 if !behind_a_number {
                     let four = name[here..here + length].trim_end_matches('.');
                     if let Some(address) = dotted(four).filter(|ip| self.has(IpAddr::V4(*ip))) {
-                        found.push(Found { at: offset + here..offset + here + four.len(), address: Some(address.into()) });
+                        found.push(Found { at: offset + here..offset + here + four.len(), says: Says::Address(address.into()) });
                     }
                 }
                 next = here + length;
@@ -322,7 +348,8 @@ impl Ours {
         }
     }
 
-    /// `text` with `note` in the place of every address of ours.
+    /// `text` with `note` in the place of every address and name of ours, and the
+    /// inner id in the place of a flow's hash.
     pub(crate) fn replaced(&self, text: &str, note: &str) -> Option<String> {
         let found = self.find(text);
         if found.is_empty() {
@@ -332,7 +359,10 @@ impl Ours {
         let mut from = 0;
         for one in found {
             out.push_str(&text[from..one.at.start]);
-            out.push_str(note);
+            match &one.says {
+                Says::Flow(flow) => out.push_str(&flow_ids::seal(flow)),
+                _ => out.push_str(note),
+            }
             from = one.at.end;
         }
         Some(out + &text[from..])
@@ -370,7 +400,9 @@ impl Ours {
     /// Pieces of text, one of which stands in every line that says an address of
     /// ours in a way a search for words could read bit by bit. Small letters.
     pub(crate) fn pieces(&self) -> Vec<String> {
-        let mut pieces = Vec::new();
+        // The field of a flow's hash, where a record stands as text.
+        let mut pieces = self.domains.clone();
+        pieces.push("community_id".to_string());
         for (net, bits) in &self.v4 {
             // Whole addresses for a small network, the first numbers of larger ones.
             let (numbers, step) = match bits {
@@ -389,6 +421,8 @@ impl Ours {
                 if numbers == 4 {
                     let turned: Vec<String> = octets.iter().rev().map(u8::to_string).collect();
                     pieces.extend([turned.join("-"), turned.join(".")]);
+                    let one = u32::from_be_bytes(octets);
+                    pieces.extend([one.to_string(), format!("0x{one:x}"), format!("0x{one:08x}")]);
                 }
             }
         }
@@ -402,6 +436,28 @@ impl Ours {
         pieces.sort_unstable();
         pieces.dedup();
         pieces
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_DOMAINS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// For one test's thread, which ends with the test.
+#[cfg(test)]
+pub(crate) fn override_domains(domains: &[&str]) {
+    TEST_DOMAINS.with(|slot| *slot.borrow_mut() = domains.iter().map(|name| name.to_string()).collect());
+}
+
+fn our_domains() -> Vec<String> {
+    #[cfg(test)]
+    return TEST_DOMAINS.with(|slot| slot.borrow().clone());
+    // Asked for every answer, so the setting is read once.
+    #[cfg(not(test))]
+    {
+        static DOMAINS: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| Own::configured().domains);
+        DOMAINS.clone()
     }
 }
 
@@ -440,6 +496,7 @@ fn decoded(text: &[u8]) -> (Vec<u8>, Vec<Range<usize>>) {
                 (b'%', _) => hex(at + 1, 2).map(|byte| (byte, 3)),
                 (b'\\', Some(b'u')) => hex(at + 2, 4).map(|byte| (byte, 6)),
                 (b'\\', Some(b'x')) => hex(at + 2, 2).map(|byte| (byte, 4)),
+                (b'\\', Some(b'/')) => Some((b'/', 2)),
                 _ => None,
             };
             let (byte, length) = code.unwrap_or((read[at], 1));
@@ -587,10 +644,40 @@ mod tests {
     }
 
     #[test]
+    fn an_address_in_one_number_needs_no_link() {
+        let ours = Ours::new(&["203.0.113.7".into(), "10.8.0.2".into()]);
+        for text in ["Fetches a file from 3405803783.", "ping 3405803783", "ping 0xCB007107"] {
+            let clean = ours.replaced(text, "NOTE").unwrap_or_else(|| panic!("{text}"));
+            assert!(clean.contains("NOTE") && !clean.contains("3405803783") && !clean.to_lowercase().contains("cb007107"), "{clean}");
+            assert!(ours.pieces().iter().any(|piece| text.to_lowercase().contains(piece.as_str())), "{text} is not left out of a search");
+        }
+        for text in ["3405803784", "34058037830", "167772162 bytes", "at 1798761600"] {
+            assert_eq!(ours.replaced(text, "NOTE"), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn our_names_and_a_flow_s_hash_are_found_too() {
+        let ours = Ours { domains: vec!["decoy.example".into()], ..ours() };
+        let hash = flow_ids::hash(b"twenty bytes of hash");
+        let inner = flow_ids::seal(b"twenty bytes of hash");
+        for (text, seen) in [
+            ("Host: www.Decoy.Example:443", "Host: NOTE:443".to_string()),
+            ("a@decoy.example. and notdecoy.example", "a@NOTE. and notdecoy.example".to_string()),
+            ("https://decoy.example/a", "https://NOTE/a".to_string()),
+            (&format!("flv1-{hash}|203.0.113.7"), format!("flv1-{inner}|NOTE")),
+            (&format!("\"{}\"", hash.replace('/', "\\/")), format!("\"{inner}\"")),
+        ] {
+            assert_eq!(ours.replaced(text, "NOTE"), Some(seen), "{text}");
+        }
+        assert_eq!(ours.replaced(&inner, "NOTE"), None);
+    }
+
+    #[test]
     fn what_only_looks_like_it_stays() {
         let ours = ours();
         for text in [
-            "203.0.113.70", "1203.0.113.7", "203.0.113", "1.203.0.113.7", "203.0.113.7.1", "version 10.8.1 build 1.0.8.10", "3405803783", "12:34:56", "2026-12-01T10:00:00.000Z",
+            "203.0.113.70", "1203.0.113.7", "203.0.113", "1.203.0.113.7", "203.0.113.7.1", "version 10.8.1 build 1.0.8.10", "3405803784", "12:34:56", "2026-12-01T10:00:00.000Z",
             "00:1a:2b:3c:4d:5e", "2001:db8:6::7", "::1", "gr\u{fc}n: 5 %", "", "100%", "\\", "%2", "a1b2c3d4-0000-4000-8000-0123456789ab",
         ] {
             assert_eq!(ours.replaced(text, "NOTE"), None, "{text}");

@@ -334,7 +334,9 @@ async fn event_appendix_rows(
             "must_not": [crate::es::internal_probe_exclusion()]
         }}
     });
-    let result = state.es.search(body).await?;
+    let mut result = state.es.search(body).await?;
+    // A report is a file that every signed-in account may open.
+    crate::viewer_rule::withhold_from_hits(&mut result);
     Ok(result["hits"]["hits"]
         .as_array()
         .into_iter()

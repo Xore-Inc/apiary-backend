@@ -13,8 +13,7 @@
 use base64::Engine as _;
 use chrono::{DateTime, FixedOffset, Utc};
 use serde::{Deserialize, Serialize};
-use aws_lc_rs::hmac;
-use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::aead::{Aad, Nonce, RandomizedNonceKey, AES_256_GCM, NONCE_LEN};
 use serde_json::{json, Map, Value};
 use std::sync::LazyLock;
 
@@ -87,24 +86,21 @@ pub fn cursor_sort(sort_field: &str, unmapped_type: &str) -> Value {
 
 #[derive(Serialize, Deserialize)]
 struct Cursor {
+    scope: String,
     pit: String,
     sort: Vec<Value>,
-    /// HMAC over the list's scope, the snapshot id and the sort values, under
-    /// this process's key (see [`cursor_mac`]).
-    #[serde(default)]
-    mac: String,
 }
 
 /// What a cursor answers with when it was issued for another list, or not by
 /// this process. The store handler maps it to 400.
 pub const CURSOR_FOREIGN: &str = "after is not a cursor from this list";
 
-/// The key cursors are signed with. Random per process: a cursor lives as long
+/// The key cursors are encrypted with: a cursor carries values of a row, which
+/// its reader may not be shown, and nobody else can make or change one. Random per process: a cursor lives as long
 /// as its two-minute snapshot, so a restart that invalidates it costs one
 /// restarted walk.
-static CURSOR_KEY: LazyLock<hmac::Key> = LazyLock::new(|| {
-    hmac::Key::generate(hmac::HMAC_SHA256, &SystemRandom::new()).expect("system random source for the cursor key")
-});
+static CURSOR_KEY: LazyLock<RandomizedNonceKey> =
+    LazyLock::new(|| RandomizedNonceKey::new(&AES_256_GCM, &rand::random::<[u8; 32]>()).expect("32 bytes are a key"));
 
 /// What a cursor is bound to: the indices the walk reads, and the sort and
 /// `_source` filter of the list that opened it.
@@ -118,37 +114,27 @@ pub fn cursor_scope(indices: &[&str], body: &Value) -> String {
     format!("{}\n{}\n{}", indices.join(","), body["sort"], body["_source"])
 }
 
-/// The bytes a cursor's signature covers: its scope, snapshot id and sort values.
-fn signed_input(scope: &str, pit: &str, sort: &[Value]) -> Vec<u8> {
-    let sort = Value::Array(sort.to_vec()).to_string();
-    [scope.as_bytes(), b"\0", pit.as_bytes(), b"\0", sort.as_bytes()].concat()
-}
-
-fn cursor_mac(scope: &str, pit: &str, sort: &[Value]) -> Vec<u8> {
-    hmac::sign(&CURSOR_KEY, &signed_input(scope, pit, sort)).as_ref().to_vec()
-}
-
 /// The opaque cursor a page answers with: the snapshot id and the last hit's
-/// sort values, signed for `scope`, base64url over JSON.
+/// sort values, encrypted for `scope`, as base64url.
 pub fn encode_cursor(pit: &str, sort: &Value, scope: &str) -> Option<String> {
-    let values = sort.as_array()?.clone();
-    let mac = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(cursor_mac(scope, pit, &values));
-    let bytes = serde_json::to_vec(&Cursor { pit: pit.to_string(), sort: values, mac }).ok()?;
+    let mut bytes = serde_json::to_vec(&Cursor { scope: scope.to_string(), pit: pit.to_string(), sort: sort.as_array()?.clone() }).ok()?;
+    let nonce = CURSOR_KEY.seal_in_place_append_tag(Aad::empty(), &mut bytes).ok()?;
+    bytes.extend_from_slice(nonce.as_ref());
     Some(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
 }
 
 fn parse_cursor(text: &str) -> Result<Cursor, String> {
-    let refused = || CURSOR_FOREIGN.to_string();
-    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(text.as_bytes()).map_err(|_| refused())?;
-    let cursor: Cursor = serde_json::from_slice(&bytes).map_err(|_| refused())?;
-    if cursor.pit.is_empty() || cursor.sort.is_empty() || cursor.mac.is_empty() {
-        return Err(refused());
-    }
-    Ok(cursor)
+    let read = || {
+        let mut bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(text.as_bytes()).ok()?;
+        let nonce = bytes.split_off(bytes.len().checked_sub(NONCE_LEN)?);
+        let plain = CURSOR_KEY.open_in_place(Nonce::try_assume_unique_for_key(&nonce).ok()?, Aad::empty(), &mut bytes).ok()?;
+        serde_json::from_slice::<Cursor>(plain).ok().filter(|cursor| !cursor.pit.is_empty() && !cursor.sort.is_empty())
+    };
+    read().ok_or_else(|| CURSOR_FOREIGN.to_string())
 }
 
-/// Whether `text` has the shape of a cursor, for refusing a malformed one
-/// before any search runs. The signature is checked by [`decode_cursor`].
+/// Whether `text` is a cursor of this process, for refusing any other before a
+/// search runs. Whether it is one of the list asked says [`decode_cursor`].
 pub fn check_cursor_shape(text: &str) -> Result<(), String> {
     parse_cursor(text).map(|_| ())
 }
@@ -157,10 +143,9 @@ pub fn check_cursor_shape(text: &str) -> Result<(), String> {
 /// it for `scope`. Any other value is refused with [`CURSOR_FOREIGN`].
 pub fn decode_cursor(text: &str, scope: &str) -> Result<(String, Value), String> {
     let cursor = parse_cursor(text)?;
-    let mac = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(cursor.mac.as_bytes())
-        .map_err(|_| CURSOR_FOREIGN.to_string())?;
-    hmac::verify(&CURSOR_KEY, &signed_input(scope, &cursor.pit, &cursor.sort), &mac).map_err(|_| CURSOR_FOREIGN.to_string())?;
+    if cursor.scope != scope {
+        return Err(CURSOR_FOREIGN.to_string());
+    }
     Ok((cursor.pit, Value::Array(cursor.sort)))
 }
 
@@ -234,24 +219,23 @@ mod tests {
         assert!(decode_cursor(&cursor, &unfiltered).is_err());
     }
 
-    /// A client cannot swap the snapshot id or the position inside a cursor it
-    /// was given: the signature covers both.
+    /// A client reads nothing from the cursor it was given and cannot change it.
     #[test]
-    fn a_tampered_cursor_is_refused() {
+    fn a_cursor_is_closed_and_a_tampered_one_is_refused() {
         let scope = cursor_scope(&["auth-failure-events"], &json!({"sort": cursor_sort("@timestamp", "date")}));
-        let cursor = encode_cursor("pit-a", &json!(["2026-11-30T00:00:00Z", 7]), &scope).unwrap();
-        let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(cursor.as_bytes()).unwrap();
-        let mut value: Value = serde_json::from_slice(&raw).unwrap();
-        value["pit"] = json!("pit-on-another-index");
-        let swapped = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&value).unwrap());
-        assert!(decode_cursor(&swapped, &scope).is_err());
-        value["pit"] = json!("pit-a");
-        value["sort"] = json!(["2026-11-30T00:00:00Z", 8]);
-        let moved = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&value).unwrap());
-        assert!(decode_cursor(&moved, &scope).is_err());
-        value.as_object_mut().unwrap().remove("mac");
-        let unsigned = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&value).unwrap());
-        assert!(check_cursor_shape(&unsigned).is_err());
+        let cursor = encode_cursor("pit-a", &json!(["192.0.2.7", 7]), &scope).unwrap();
+        let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let raw = engine.decode(cursor.as_bytes()).unwrap();
+        for told in ["192.0.2.7", "pit-a", "auth-failure-events"] {
+            assert!(!raw.windows(told.len()).any(|part| part == told.as_bytes()), "{told}");
+        }
+        for at in [0, raw.len() / 2, raw.len() - 1] {
+            let mut changed = raw.clone();
+            changed[at] ^= 1;
+            assert!(check_cursor_shape(&engine.encode(changed)).is_err());
+        }
+        let plain = engine.encode(br#"{"scope":"","pit":"pit-a","sort":[1]}"#);
+        assert!(check_cursor_shape(&plain).is_err() && decode_cursor(&plain, "").is_err());
     }
 
     #[test]

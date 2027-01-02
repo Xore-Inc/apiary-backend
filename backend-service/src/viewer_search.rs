@@ -51,7 +51,7 @@ use crate::credential_view::{accounts_only, is_hidden_name, CANARY_ID_MIN_LEN, F
 use crate::secrets_boundary::{BODY_FIELDS, CREDENTIAL_SENSORS, ENVELOPE_FIELDS, REDACT_KEYS, REDACT_MARKER, SECRET_HEADERS};
 use crate::own_addresses::Ours;
 use crate::viewer_rule::{self, is_secret_key, ACCESS_NAMES, MESSAGE_NAMES, PASSWORD_ENDINGS, PASSWORD_WORDS};
-use crate::{typed_password, AppState};
+use crate::{flow_ids, typed_password, AppState};
 
 type Refusal = (StatusCode, String);
 
@@ -108,7 +108,7 @@ fn viewer_clause(text: &str, language: Language, fields: &Fields) -> Result<Valu
             let not = |kinds: Vec<Value>| -> Vec<Value> { kinds.into_iter().chain(captures.clone()).collect() };
             let mut clauses = vec![
                 json!({"bool": {"filter": [plain(), plain_ones], "must_not": not(vec![firing()])}}),
-                json!({"bool": {"filter": [firing(), firings], "must_not": not(Vec::new())}}),
+                json!({"bool": {"filter": [firing(), firings]}}),
                 json!({"bool": {"filter": [others], "must_not": not(vec![firing(), plain()])}}),
             ];
             if let (Some(captures), Some(captured)) = (&captures, captured) {
@@ -320,7 +320,7 @@ fn around(kind: &str, clause: &Map<String, Value>, ours: &Ours) -> Option<Value>
         (_, one) => vec![one["value"].as_str()?.to_string()],
     };
     let own = |text: &str| crate::dashboard::parse_entry(text).is_some_and(|(network, bits)| ours.has_network(network, bits));
-    let left: Vec<(bool, String, Vec<(Ipv6Addr, Ipv6Addr)>)> = texts
+    let left: Vec<_> = texts
         .into_iter()
         .map(|text| match address_range(&text).filter(|_| !own(&text)) {
             Some((from, to)) => {
@@ -490,6 +490,8 @@ impl Fields {
             let last = base.rsplit('.').next().unwrap_or(base).to_ascii_lowercase();
             if is_hidden(name) {
                 fields.hidden = true;
+            } else if last.ends_with("community_id") && kind != "keyword" {
+                // Words of a flow's hash, whose inner id a viewer reads.
             } else if kind == "flattened" {
                 fields.flattened.push(name.clone());
             } else if PAIR_LIST_KEYS.contains(&last.as_str()) && matches!(kind.as_str(), "text" | "keyword" | "wildcard") {
@@ -709,6 +711,9 @@ impl Build<'_> {
             return Err(refused(name));
         }
         if self.of == Some(Documents::Captures) && !shown_of_a_capture(name) {
+            return Ok(nothing());
+        }
+        if name.strip_suffix(".keyword").unwrap_or(name).ends_with("community_id") && !flow_ids::is_hash(&leaf.literal()) {
             return Ok(nothing());
         }
         if self.fields.flattened.iter().any(|root| root == name) {
@@ -1220,7 +1225,8 @@ boolean risky(String line, Map p) {
     if (line.charAt(i) != (char)'-' || (i > 0 && (named(line.charAt(i - 1)) || line.charAt(i - 1) == (char)'.' || line.charAt(i - 1) == (char)'/'))) { i++; continue; }
     int from = i; while (i < n && named(line.charAt(i))) { i++; }
     String name = line.substring(from, i);
-    if (name.startsWith('--') && ends(name, name.length(), p.names)) { return true; }
+    int end = name.length(); while (end > 0 && (name.charAt(end - 1) == (char)'-' || name.charAt(end - 1) == (char)'_')) { end--; }
+    if (name.startsWith('--') && ends(name, end, p.names)) { return true; }
     if (last >= from && (name.endsWith('u') || name.startsWith('-u') || name.endsWith('user'))) { return true; }
   }
   return false;
@@ -2044,7 +2050,7 @@ mod tests {
                 continue;
             }
             let name = line[at..].split(|c| !named(c)).next().unwrap_or("");
-            if name.starts_with("--") && typed_password::NAME_ENDINGS.iter().any(|ending| name.ends_with(ending)) {
+            if name.starts_with("--") && typed_password::NAME_ENDINGS.iter().any(|ending| name.trim_end_matches(['-', '_']).ends_with(ending)) {
                 return true;
             }
             if line[at..].contains(':') && (name.ends_with('u') || name.starts_with("-u") || name.ends_with("user")) {
@@ -2266,6 +2272,61 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_range_with_our_address_in_it_goes_around_it() {
+        let _ours = crate::dashboard::override_self_ips("203.0.113.7");
+        let around = json!([{"range": {"destination.ip": {"gte": "203.0.113.0", "lte": "203.0.113.6"}}}, {"range": {"destination.ip": {"gte": "203.0.113.8", "lte": "203.0.113.15"}}}]);
+        let mapped = BTreeMap::from([("destination.ip", "ip"), ("name", "keyword")].map(|(name, kind)| (name.to_string(), kind.to_string())));
+        let fields = Fields::new(&mapped, false);
+        for text in ["destination.ip:\"203.0.113.0/28\"", "destination.ip:[203.0.113.0 TO 203.0.113.15]", "destination.ip:{203.0.112.255 TO 203.0.113.16}", "\"203.0.113.0/28\""] {
+            let mut clause = viewer_clause(text, EVENTS, &fields).unwrap();
+            assert_eq!(settled(&mut clause, true), Ok(()), "{text}");
+            assert_eq!(clause["bool"]["should"], around, "{text}: {clause}");
+            let negated = viewer_clause(&format!("NOT {text}"), EVENTS, &fields).unwrap();
+            assert!(negated.to_string().contains(&around.to_string()), "{negated}");
+        }
+        assert_eq!(viewer_clause("destination.ip:203.0.113.7", EVENTS, &fields).unwrap(), nothing());
+        // A comparison leaves out ours too, and every other question stays.
+        assert!(viewer_clause("destination.ip:>203.0.113.6", EVENTS, &fields).unwrap().to_string().contains(r#""gte":"203.0.113.8""#));
+        assert!(viewer_clause("destination.ip:\"198.51.100.0/24\"", EVENTS, &fields).unwrap()["query_string"].is_object());
+
+        // The filters of a request.
+        let ours = Ours::configured();
+        let gone_around = |mut clause: Value| {
+            go_around(&mut clause, &ours, None);
+            clause
+        };
+        for clause in [json!({"term": {"destination.ip": "203.0.113.0/28"}}), json!({"term": {"destination.ip": {"value": "203.0.113.0/28"}}}), json!({"terms": {"destination.ip": ["203.0.113.0/28"]}}),
+            json!({"range": {"destination.ip": {"gte": "203.0.113.0", "lt": "203.0.113.16"}}})] {
+            assert_eq!(gone_around(json!({"query": {"bool": {"filter": [clause]}}}))["query"]["bool"]["filter"][0]["bool"]["should"], around);
+        }
+        for clause in [json!({"bool": {"must_not": [{"terms": {"source.ip": ["203.0.113.0/28", "203.0.113.7"]}}]}}), json!({"terms": {"destination.ip": ["203.0.113.7"]}}),
+            json!({"term": {"source.ip": "198.51.100.0/24"}}), json!({"range": {"@timestamp": {"gte": "now-1h"}}}), json!({"aggs": {"a": {"terms": {"field": "url.path", "size": 5}}}})] {
+            assert_eq!(gone_around(clause.clone()), clause);
+        }
+    }
+
+    /// apiary-runbooks#73: what the network sensor recorded of a message is
+    /// found by nothing but who, when and which rule.
+    #[test]
+    fn a_captured_message_is_not_found_by_its_text() {
+        let captures = viewer_rule::captures().unwrap();
+        let of_captures = |text: &str| {
+            let clause = viewer_clause(text, EVENTS, &events()).unwrap();
+            let kinds = clause["bool"]["should"].as_array().cloned().unwrap_or_else(|| panic!("{text}: {clause}"));
+            kinds.iter().find(|kind| kind["bool"]["filter"][0] == captures).unwrap()["bool"]["filter"][1].clone()
+        };
+        for text in ["url.path:\"/x\"", "message:word", "suricata.eve.http.url.keyword:word", "suricata.eve.payload_printable:word", "honeypot.command:word"] {
+            assert_eq!(of_captures(text), nothing(), "{text}");
+        }
+        for (_, fields) in searches(&of_captures("word")) {
+            assert!(!fields.is_empty() && fields.iter().all(|field| shown_of_a_capture(field.trim_end_matches(".*"))), "{fields:?}");
+        }
+        let mut filter = json!({"bool": {"filter": [{"term": {"url.path": "/x"}}, {"term": {"source.ip": "192.0.2.7"}}]}});
+        go_around(&mut filter, &Ours::default(), Some(&captures));
+        assert_eq!(filter["bool"]["filter"], json!([{"bool": {"filter": [{"term": {"url.path": "/x"}}], "must_not": [captures]}}, {"term": {"source.ip": "192.0.2.7"}}]));
+    }
+
     /// Elasticsearch reads `>` and `<` only behind a field in the text, and
     /// every word of the part stays in that field.
     #[test]
@@ -2346,8 +2407,10 @@ mod tests {
             // A search over the records is for the events that are shown as
             // they are stored, or stands beside the check.
             let kinds = clause["bool"]["should"].as_array().unwrap();
-            assert_eq!((&kinds[0]["bool"]["filter"][0], &kinds[0]["bool"]["must_not"]), (&plain(), &json!([firing()])), "{text}");
-            assert_eq!((&kinds[1]["bool"]["filter"][0], &kinds[2]["bool"]["must_not"]), (&firing(), &json!([firing(), plain()])), "{text}");
+            let captures = viewer_rule::captures().unwrap();
+            assert_eq!((&kinds[0]["bool"]["filter"][0], &kinds[0]["bool"]["must_not"]), (&plain(), &json!([firing(), &captures])), "{text}");
+            assert_eq!((&kinds[1]["bool"]["filter"][0], &kinds[2]["bool"]["must_not"]), (&firing(), &json!([firing(), plain(), &captures])), "{text}");
+            assert_eq!(kinds[3]["bool"]["filter"][0], captures, "{text}");
             fn unchecked(value: &Value) -> usize {
                 let over = |part: &Value, start: &str| searches(part).iter().any(|(_, fields)| fields.iter().any(|field| field.starts_with(start)));
                 match value {
@@ -2363,7 +2426,7 @@ mod tests {
                     _ => 0,
                 }
             }
-            assert_eq!(kinds.iter().map(unchecked).collect::<Vec<_>>(), [1, 0, 0], "{text}");
+            assert_eq!(kinds.iter().map(unchecked).collect::<Vec<_>>(), [1, 0, 0, 0], "{text}");
         }
         assert_eq!(viewer_clause("*", EVENTS, &events()).unwrap(), json!({"match_all": {}}));
         assert_eq!(viewer_clause("*:*", EVENTS, &events()).unwrap(), json!({"match_all": {}}));
@@ -2511,6 +2574,9 @@ mod tests {
     #[ignore = "needs a disposable Elasticsearch in VIEWER_SEARCH_TEST_ES"]
     async fn a_value_is_found_exactly_where_a_viewer_reads_it() {
         const INDEX: &str = "honeypot-v2-rehearsal";
+        let _ours = crate::dashboard::override_self_ips("203.0.113.7");
+        let ports = [("destination.ip", "ip"), ("destination.port", "long"), ("source.port", "long")];
+        let mapping: BTreeMap<String, String> = mapped_texts().into_iter().chain(ports.map(|(name, kind)| (name.to_string(), kind.to_string()))).collect();
         let base = std::env::var("VIEWER_SEARCH_TEST_ES").expect("VIEWER_SEARCH_TEST_ES");
         let http = reqwest::Client::new();
         let send = |method: reqwest::Method, path: String, body: Value| {
@@ -2520,7 +2586,7 @@ mod tests {
         };
         send(reqwest::Method::DELETE, format!("/{INDEX}"), Value::Null).await;
         let mut properties = json!({});
-        for (name, kind) in mapped_texts() {
+        for (name, kind) in &mapping {
             if let Some(field) = name.strip_suffix(".keyword") {
                 let path = format!("/{}/fields", field.replace('.', "/properties/"));
                 let parent = path.split('/').skip(1).fold(&mut properties, |at, part| &mut at[part]);
@@ -2547,12 +2613,19 @@ mod tests {
                 "suricata": {"eve": {"http": {"url": [text]}, "alert": {"signature": "ET POLICY hawthorn"}}}}));
         }
         docs.push(json!({"@timestamp": "2026-01-01T00:00:00Z", "event": {"sensor": "suricata"}, "message": "GET /rowanberry tree", "suricata": {"eve": {"http": {"url": "/rowanberry/tree"}}}}));
+        // What the network sensor read of a message, its answer, and of our address.
+        let alert = |from: (&str, u16), to: (&str, u16), text: &str| json!({"@timestamp": "2026-01-01T00:00:00Z", "event": {"sensor": "suricata"},
+            "source": {"ip": from.0, "port": from.1}, "destination": {"ip": to.0, "port": to.1}, "message": text, "url": {"path": format!("/{text}")},
+            "suricata": {"eve": {"alert": {"signature": "ET POLICY medlar"}, "http": {"url": [text]}, "payload_printable": text}}});
+        docs.push(alert(("192.0.2.9", 40012), ("203.0.113.7", 5070), "sorrel"));
+        docs.push(alert(("203.0.113.7", 5070), ("192.0.2.9", 40012), "sorrel"));
+        docs.push(alert(("192.0.2.9", 40012), ("203.0.113.9", 80), "quince\ntamarisk http://203.0.113.7/x\nteasel 3405803783"));
         for (n, doc) in docs.iter().enumerate() {
             let stored = send(reqwest::Method::PUT, format!("/{INDEX}/_doc/{n}?refresh=true"), doc.clone()).await;
             assert_eq!(stored["result"], "created", "{stored}");
         }
 
-        let fields = Fields::new(&mapped_texts(), true);
+        let fields = Fields::new(&mapping, true);
         let in_record = |path: &str| fields.root_of(path).is_some();
         let quoted = |text: &str| format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""));
         let mut wrong = Vec::new();
@@ -2621,7 +2694,7 @@ mod tests {
                 wrong.push(format!("{text}: {} instead of {wanted}: {}", answer["hits"]["total"]["value"], answer["error"]["failed_shards"][0]["reason"]));
             }
         }
-        assert_eq!(docs.len(), of_records + 3 * several + 1);
+        assert_eq!(docs.len(), of_records + 3 * several + 4);
         // Changed values are found by what is left of them.
         // Of a canarytoken firing nothing but its time and source is read.
         for (text, wanted) in [("\"login attempt [amber/[redacted]] failed\"", 1), ("honeypot.command:\"cat birch\"", 1), ("zeek.uri:\"/yarrow\"", 1), ("honeypot.username:amber", 1),
@@ -2633,6 +2706,17 @@ mod tests {
             let answer = send(reqwest::Method::POST, format!("/{INDEX}/_search"), body).await;
             if answer["hits"]["total"]["value"] != wanted {
                 wrong.push(format!("{text}: {} instead of {wanted}", answer["hits"]["total"]["value"]));
+            }
+        }
+        for (text, wanted) in [("sorrel", 0), ("message:sorrel", 0), ("suricata.eve.http.url:sorrel", 0), ("url.path:\"/sorrel\"", 0), ("medlar", 3), ("destination.port:5070", 1), ("medlar NOT sorrel", 3),
+            ("quince", 1), ("tamarisk", 0), ("teasel", 0), ("message:\"203.0.113.7\"", 0), ("message:3405803783", 0), ("destination.ip:\"203.0.113.0/28\"", 1), ("destination.ip:203.0.113.7", 0),
+            ("destination.ip:[203.0.113.7 TO 203.0.113.9]", 1), ("destination.ip:203.0.113.9", 1)] {
+            let mut body = json!({"query": viewer_clause(text, EVENTS, &fields).unwrap()});
+            settle(&mut body).unwrap();
+            define(&mut body);
+            let answer = send(reqwest::Method::POST, format!("/{INDEX}/_search"), body).await;
+            if answer["hits"]["total"]["value"] != wanted {
+                wrong.push(format!("{text}: {} instead of {wanted}: {}", answer["hits"]["total"]["value"], answer["error"]["failed_shards"][0]["reason"]));
             }
         }
         assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));

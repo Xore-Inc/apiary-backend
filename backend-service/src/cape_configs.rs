@@ -104,10 +104,10 @@ fn shown(value: &Value) -> (String, bool) {
 }
 
 fn answer(report: &Value, page: usize) -> Value {
-    // A viewer's copy has no password fields, as in the summary and the raw report (#3976).
+    // A viewer's copy says where a password or key was, not what it was (#3976).
     let mut configs = report["CAPE"]["configs"].clone();
     if crate::credential_view::accounts_only() {
-        crate::credential_view::strip_secrets(&mut configs);
+        crate::viewer_rule::withhold(&mut configs);
     }
     let all = records(&configs);
     let mut flat: HashMap<String, usize> = HashMap::new();
