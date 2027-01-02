@@ -521,9 +521,13 @@ const LOOK_UPS_PER_PASS: Duration = Duration::from_secs(20);
 /// Read-modify-write attempts before an alert upsert gives up (#2044).
 const OBSERVE_CAS_ATTEMPTS: usize = 3;
 
-/// Writes the finding's own fields into the alert's record.
+/// Writes the finding's own fields into the alert's record. What was affected
+/// stays when this check could not tell.
 fn store_finding(record: &mut Value, finding: &Finding) {
-    if let (Some(record), Value::Object(fields)) = (record.as_object_mut(), finding.stored()) {
+    if let (Some(record), Value::Object(mut fields)) = (record.as_object_mut(), finding.stored()) {
+        if finding.affected.is_none() {
+            fields.remove("Affected");
+        }
         record.extend(fields);
     }
 }
@@ -901,8 +905,12 @@ impl Notifier {
     async fn payload_capture_alerts(&mut self, mark_only: bool) {
         for row in crate::payload_seen::capture_rows(&self.state).await {
             // Not for files that may all still be on their way.
-            if row.whole && row.health.seen_not_captured > row.recent.len() as u64 {
-                self.observe(findings::still_arriving(findings::payload_capture(&row.health), &row.recent), mark_only).await;
+            if row.health.seen_not_captured > row.recent.len() as u64 {
+                let mut finding = findings::still_arriving(findings::payload_capture(&row.health), &row.recent);
+                if !row.whole {
+                    finding.affected = None;
+                }
+                self.observe(finding, mark_only).await;
             }
         }
     }

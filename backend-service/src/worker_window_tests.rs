@@ -492,6 +492,25 @@ async fn a_restart_between_the_decision_and_the_growth_hides_nothing() {
     assert!(sent.len() == 2 && sent[1].contains("39 other downloads are missing, among them") && sent[1].ends_with("40 missing downloads now, 1 then."), "{sent:?}");
 }
 
+/// A check that was only partly answered takes files for missing that are not:
+/// it opens nothing, and the decision after it keeps what was known before.
+#[tokio::test]
+async fn a_check_that_could_not_read_everything_opens_nothing() {
+    let store = Store::start().await;
+    let (hook, got) = webhook(200).await;
+    let mut notifier = watching(&store.url, &hook);
+    let mut partly = missing(0..40);
+    partly.affected = None;
+    pass(&mut notifier, &[missing(0..1)]).await;
+    pass(&mut notifier, std::slice::from_ref(&partly)).await;
+    let key = partly.key();
+    let record = resolved_now(store.get(ALERT_INDEX, &key), chrono::Utc::now());
+    assert_eq!(record["Review"]["known"]["affected"]["count"], 1);
+    store.put(ALERT_INDEX, &key, record);
+    pass(&mut notifier, &[partly]).await;
+    assert_eq!((store.get(ALERT_INDEX, &key)["Review"]["state"].as_str(), got.lock().unwrap().len()), (Some("resolved"), 1));
+}
+
 /// Slow growth is measured against the decision, and sends one message.
 #[tokio::test]
 async fn growth_in_small_steps_sends_one_message() {

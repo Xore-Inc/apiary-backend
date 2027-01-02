@@ -243,7 +243,7 @@ pub struct Captured {
     /// Of `health.missing`, the files that may still arrive.
     pub recent: Vec<String>,
     /// Every search was answered. Without that, files look missing that are
-    /// not, and the row is for the page only.
+    /// not, and their names say nothing about a resolved alert.
     pub whole: bool,
 }
 
