@@ -101,13 +101,17 @@ async fn overview(sensor: &str, viewer: bool, change: impl Fn(&mut Value) + Clon
 
 #[tokio::test]
 async fn the_overview_says_whether_its_numbers_are_whole() {
+    let mut wrong = Vec::new();
     for (case, code, change) in short_of_whole() {
         let found = overview("cowrie", false, change, 3).await.unwrap();
         assert_eq!(found["events"], 3, "{case}: what was found stays");
-        assert_eq!((&found["coverage"]["state"], &found["coverage"]["comparable"]), (&json!("partial"), &json!(false)), "{case}: {found}");
-        assert_eq!(found["coverage"]["reasons"][0]["code"], code, "{case}");
-        assert!(found["coverage"]["reasons"][0]["text"].as_str().is_some_and(|text| text.ends_with('.')), "{case}");
+        let said = &found["coverage"];
+        let sentence = said["reasons"][0]["text"].as_str().is_some_and(|text| text.ends_with('.'));
+        if said["state"] != "partial" || said["comparable"] != false || said["reasons"][0]["code"] != code || !sentence {
+            wrong.push(format!("{case}: {said}"));
+        }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
     for events in [3, 0] {
         let found = overview("cowrie", false, |_| (), events).await.unwrap();
         assert_eq!((&found["events"], &found["unique_sources"]), (&json!(events), &json!(events)));
@@ -173,11 +177,15 @@ async fn the_sensor_list_says_whether_it_is_whole() {
         .await;
         serde_json::to_value(crate::sensors::catalog(State(state)).await.unwrap().0).unwrap()
     };
+    let mut wrong = Vec::new();
     for (case, code, change) in short_of_whole() {
         let found = list(change).await;
-        assert_eq!((&found["sensors"][0]["sensor"], &found["coverage"]["state"]), (&json!("x"), &json!("partial")), "{case}");
-        assert_eq!(found["coverage"]["reasons"][0]["code"], code, "{case}");
+        assert_eq!(found["sensors"][0]["sensor"], "x", "{case}");
+        if found["coverage"]["state"] != "partial" || found["coverage"]["reasons"][0]["code"] != code {
+            wrong.push(format!("{case}: {}", found["coverage"]));
+        }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
     assert_eq!(list(|_| ()).await["coverage"]["state"], "complete");
 }
 
@@ -204,11 +212,16 @@ async fn only_a_whole_answer_replaces_a_page_snapshot() {
         assert!(asked >= 16);
         assert_eq!(stored, asked, "{events} events");
     }
-    for (case, _, change) in short_of_whole() {
-        assert_eq!(written(change, 3).await.1, 0, "{case}");
+    let mut cases: Vec<(&str, Change)> = short_of_whole().into_iter().map(|(case, _, change)| (case, change)).collect();
+    cases.push(("every part is missing", |answer| answer["aggregations"] = json!({})));
+    cases.push(("no index, nothing to keep", |answer| *answer = no_index()));
+    let mut replaced = Vec::new();
+    for (case, change) in cases {
+        if written(change, 3).await.1 > 0 {
+            replaced.push(case);
+        }
     }
-    assert_eq!(written(|answer| answer["aggregations"] = json!({}), 3).await.1, 0, "every part is missing");
-    assert_eq!(written(|answer| *answer = no_index(), 0).await.1, 0, "no index, nothing to keep");
+    assert!(replaced.is_empty(), "these replaced the former snapshot: {replaced:?}");
 }
 
 /// The store of the additional sensors with `rows` rows, `change` applied to
@@ -251,22 +264,23 @@ async fn every_additional_sensor_is_read() {
 
 #[tokio::test]
 async fn a_list_that_is_not_whole_is_a_failed_read() {
-    for (case, _, change) in short_of_whole() {
-        assert!(additions(3, 0, change).await.0.is_err(), "{case}");
-        let (read, seen) = additions(201, 1, change).await;
-        assert!(read.is_err(), "{case}, second page");
-        assert_eq!(seen.lock().unwrap().last().unwrap().0, Method::DELETE, "{case}: the snapshot is given back");
+    let mut cases: Vec<(&str, Change)> = short_of_whole().into_iter().map(|(case, _, change)| (case, change)).collect();
+    cases.push(("refused", |answer| answer["status"] = json!(503)));
+    cases.push(("no rows in it", |answer| { answer["hits"].as_object_mut().unwrap().remove("hits"); }));
+    cases.push(("an empty page", |answer| answer["hits"]["hits"] = json!([])));
+    cases.push(("a row less", |answer| { answer["hits"]["hits"].as_array_mut().unwrap().pop(); }));
+    let mut wrong = Vec::new();
+    for (case, change) in cases {
+        for (rows, page) in [(3, 0), (201, 1)] {
+            let (read, seen) = additions(rows, page, change).await;
+            if let Ok(read) = read {
+                wrong.push(format!("{case}, page {page}: taken for a list of {}", read.len()));
+            } else if seen.lock().unwrap().last().unwrap().0 != Method::DELETE {
+                wrong.push(format!("{case}, page {page}: the snapshot is not given back"));
+            }
+        }
     }
-    let broken: [(&str, Change); 4] = [
-        ("refused", |answer| answer["status"] = json!(503)),
-        ("no rows in it", |answer| { answer["hits"].as_object_mut().unwrap().remove("hits"); }),
-        ("an empty page", |answer| answer["hits"]["hits"] = json!([])),
-        ("a row less", |answer| { answer["hits"]["hits"].as_array_mut().unwrap().pop(); }),
-    ];
-    for (case, change) in broken {
-        assert!(additions(3, 0, change).await.0.is_err(), "{case}");
-        assert!(additions(201, 1, change).await.0.is_err(), "{case}, second page");
-    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 #[tokio::test]
@@ -281,7 +295,8 @@ async fn without_the_index_there_are_no_additional_sensors() {
 }
 
 /// The same against Elasticsearch itself: that its whole answers are taken for
-/// whole, and a shard without a copy for a gap.
+/// whole, by every kind of reader that needs one, and a shard without a copy
+/// for a gap.
 #[tokio::test]
 #[ignore = "needs a disposable Elasticsearch in SEARCH_ANSWER_TEST_ES"]
 async fn elasticsearch_itself_is_understood() {
@@ -310,16 +325,19 @@ async fn elasticsearch_itself_is_understood() {
     assert_eq!(overview("cowrie").await["coverage"]["state"], "complete");
     assert_eq!(crate::sensor_catalog::read_additions(&state.es).await.unwrap().len(), 0);
 
+    let ours = crate::dashboard::override_self_ips("198.51.100.1");
     let keyword = || json!({"type": "keyword"});
     let mappings = json!({"properties": {
         "@timestamp": {"type": "date"}, "honeypot": {"type": "flattened"}, "event": {"properties": {"sensor": keyword(), "kind": keyword()}},
         "source": {"properties": {"ip": {"type": "ip"}, "geo": {"properties": {"country_iso_code": keyword(), "city_name": keyword(), "location": {"type": "geo_point"}}}}},
-        "destination": {"properties": {"port": {"type": "integer"}}}, "url": {"properties": {"path": keyword()}},
+        "destination": {"properties": {"port": {"type": "integer"}, "ip": {"type": "ip"}}}, "url": {"properties": {"path": keyword()}},
+        "network": {"properties": {"transport": keyword()}}, "zeek": {"type": "flattened"}, "zeek_kw": {"properties": {"schema": {"type": "integer"}}},
     }});
     send(Method::PUT, "/honeypot-v2-one", json!({"settings": {"number_of_replicas": 0}, "mappings": mappings})).await;
     let sensors = ["cowrie", "hellpot", crate::ipp::SENSOR];
     for (n, sensor) in sensors.iter().cycle().take(9).enumerate() {
-        let event = json!({"@timestamp": chrono::Utc::now().to_rfc3339(), "event": {"sensor": sensor}, "source": {"ip": format!("192.0.2.{n}")}, "honeypot": {"duration_ms": "5"}});
+        let event = json!({"@timestamp": chrono::Utc::now().to_rfc3339(), "event": {"sensor": sensor}, "source": {"ip": format!("192.0.2.{n}"), "geo": {"country_iso_code": "DE", "city_name": "Example", "location": {"lat": 50.0, "lon": 10.0}}},
+            "honeypot": {"duration_ms": "5", "session": format!("s{n}"), "eventid": "cowrie.command.input", "input": "id", "canonical_shasum": "0".repeat(64)}});
         send(Method::POST, "/honeypot-v2-one/_doc?refresh=true", event).await;
     }
     for sensor in sensors.into_iter().chain(["mailoney"]) {
@@ -327,10 +345,33 @@ async fn elasticsearch_itself_is_understood() {
         assert_eq!(found["coverage"]["state"], "complete", "{sensor}: {found}");
         assert_eq!(found["events"], if sensor == "mailoney" { 0 } else { 3 });
     }
-    crate::page_rollup::write_cycle(&state).await;
+    for (index, field) in [("conn", "ja4l"), ("modbus_detailed", "func"), ("s7comm", "function_name"), ("dnp3", "fc_request"), ("iec104_asdu", "type_id")] {
+        let index = format!("/zeek-v1-{index}-one");
+        send(Method::PUT, &index, json!({"settings": {"number_of_replicas": 0}, "mappings": mappings})).await;
+        let record = json!({"@timestamp": chrono::Utc::now().to_rfc3339(), "event": {"sensor": "zeek"}, "source": {"ip": "192.0.2.1"}, "destination": {"port": 502},
+            "network": {"transport": "tcp"}, "zeek": {field: "x", "conn_state": "S0"}});
+        send(Method::POST, &format!("{index}/_doc?refresh=true"), record).await;
+    }
+    send(Method::POST, "/dashboard-canarytokens-v1/_doc?refresh=true", json!({"id": "tokenforthistest0123456", "hostname": ""})).await;
+    send(Method::PUT, "/dashboard-payload-inventory-v1", json!({"mappings": {"properties": {"Hash": keyword(), "SHA256": keyword()}}})).await;
+
+    crate::rollups::run_cycle(&state, std::time::Duration::from_secs(1)).await;
     let before = stored().await;
-    println!("pages stored: {before:?}");
-    assert!(before.len() >= 10, "{before:?}");
+    assert_eq!(before.len(), 16, "every page: {before:?}");
+    let kept = |index: &'static str, query: Value| {
+        let found = state.es.search_complete(&[index], json!({"size": 1, "query": query}));
+        async move { found.await.unwrap()["hits"]["total"]["value"].as_u64().unwrap() }
+    };
+    for index in ["attack-rollup-v1", "geo-rollup-v1", "dashboard-port-demand-v1"] {
+        state.es.refresh(index).await.unwrap();
+    }
+    assert!(kept("attack-rollup-v1", json!({"match": {"kind": crate::rollups::session_classes::KIND}})).await > 0, "session classes");
+    assert_eq!(kept("geo-rollup-v1", json!({"match_all": {}})).await, 1, "map");
+    assert!(kept("dashboard-port-demand-v1", json!({"match_all": {}})).await > 0, "port demand");
+    crate::source_rows::refresh(&state, chrono::Utc::now()).await.expect("source rows");
+    crate::canary_values::current(&state).await.expect("the values a view-only account is not shown");
+    crate::capture_coverage::coverage(State(state.clone()), None, axum::extract::Query(Default::default())).await.expect("capture coverage");
+    drop(ours);
 
     // Another day's index, whose shard is nowhere.
     let nowhere = json!({"settings": {"number_of_replicas": 0, "index.routing.allocation.require._name": "nowhere"}, "mappings": mappings});
