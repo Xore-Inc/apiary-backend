@@ -60,6 +60,13 @@
     "sha256": 2,
     "url": 1
   },
+  "iocs_turned_down": [
+    {
+      "count": 2,
+      "reason": "not-a-public-address",
+      "type": "ipv4"
+    }
+  ],
   "platform": "windows",
   "run": {
     "engine": "CAPE sandbox",

@@ -81,6 +81,15 @@ def test_context_must_not_become_a_detection():
     assert ("ipv4", "context-became-detection") in found["stix"]
 
 
+def test_only_a_comment_that_asks_for_nothing_is_passed_over():
+    event = read("sandbox", "misp-event")
+    note = {"type": "comment", "value": "Left out: signatures: 1.", "to_ids": False}
+    event["Event"]["Attribute"].append(note)
+    assert unexpected("sandbox", event=event) == {}
+    note["to_ids"] = True
+    assert ("comment", "value-added") in unexpected("sandbox", event=event)["misp"]
+
+
 def test_a_weaker_restriction_and_a_lost_role_are_found():
     bundle, event = read("exchange", "stix-2.1"), read("exchange", "misp-event")
     for item in bundle["objects"]:

@@ -143,6 +143,16 @@
         "type": "filename",
         "uuid": "04880326-9d1c-5893-938b-09241dbafd6c",
         "value": "C:\\Users\\analyst\\AppData\\Roaming\\upd,ate.exe"
+      },
+      {
+        "category": "Other",
+        "disable_correlation": true,
+        "distribution": "5",
+        "timestamp": "1797123870",
+        "to_ids": false,
+        "type": "comment",
+        "uuid": "895a6790-37e5-5cd0-9470-0035a08fb877",
+        "value": "Left out: signatures: 2 (not part of this format); ipv4: 1 (not-a-public-address)."
       }
     ],
     "Orgc": {

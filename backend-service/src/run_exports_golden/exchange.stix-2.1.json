@@ -251,7 +251,7 @@
     {
       "created": "2026-12-13T01:08:56.000Z",
       "created_by_ref": "identity--a2f4de2d-41ab-56d1-9db1-66eb9849f630",
-      "description": "CAPE sandbox of exchange.exe. Malicious activity, Score 7.0 / 10",
+      "description": "CAPE sandbox of exchange.exe. Malicious activity, Score 7.0 / 10. Left out: signatures: 2 (not part of this format); file-path: 1 (no STIX form); sha256: 1 (not-a-hash); ipv4: 1 (not-a-public-address); domain: 1 (not-a-domain-name).",
       "id": "report--1d22f1ec-e831-5c15-b9f3-663fffd922a8",
       "modified": "2026-12-13T01:08:56.000Z",
       "name": "CAPE sandbox run: exchange.exe",

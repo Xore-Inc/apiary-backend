@@ -1,7 +1,7 @@
 {
   "accounting": {
     "kept": 12,
-    "mapping": 1,
+    "mapping": 2,
     "merged": 2,
     "misp": {
       "context": 1,

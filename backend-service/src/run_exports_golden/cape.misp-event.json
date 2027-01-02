@@ -132,6 +132,16 @@
         "type": "filename",
         "uuid": "9244b165-3b82-56eb-880f-becc4c70648a",
         "value": "C:\\Users\\analyst\\AppData\\Local\\Temp\\loader.dll"
+      },
+      {
+        "category": "Other",
+        "disable_correlation": true,
+        "distribution": "5",
+        "timestamp": "1797124136",
+        "to_ids": false,
+        "type": "comment",
+        "uuid": "abcb22d9-22fa-5523-b07e-961de952ecb4",
+        "value": "Left out: signatures: 2 (not part of this format); ipv4: 2 (not-a-public-address)."
       }
     ],
     "Orgc": {
