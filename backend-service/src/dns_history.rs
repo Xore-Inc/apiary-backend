@@ -4,7 +4,9 @@
 //!
 //! The runs are chosen before anything is read or counted, as for related runs,
 //! so a run outside that scope changes no number. A record is counted once,
-//! however many runs reach it (CAPE keeps one per sample). Nothing is stored:
+//! however many runs reach it. CAPE keeps one record per sample, whoever ran
+//! it last: it is read for a run only if it is the one that run was finished
+//! with, never one written after. Nothing is stored:
 //! the history is read from the run records, which keeps their retention, and a
 //! record written again changes no count. A viewer's names and data are
 //! withheld before anything is compared or counted.
@@ -28,7 +30,7 @@ use crate::es::Es;
 use crate::run_viewer::{error, text, Failure};
 use crate::services_control::urlencode;
 use crate::trust::VerifiedActor;
-use crate::workbench_domain::{WorkbenchRun, MAX_RUNS};
+use crate::workbench_domain::{WorkbenchChild, WorkbenchRun, MAX_RUNS};
 use crate::AppState;
 
 const PAGE_SIZE: usize = 20;
@@ -57,6 +59,18 @@ struct Read<'a> {
     observations: Vec<Observation>,
 }
 
+/// Whether the sample's CAPE record is the one this child was finished with:
+/// written between its start and its end (to the second, as the run's own
+/// reconciliation reads it). A record without these times is nobody's.
+fn finished_with(child: &WorkbenchChild, record: &Value) -> bool {
+    let time = |value: &str| DateTime::parse_from_rfc3339(value).ok();
+    let slack = chrono::Duration::seconds(1);
+    match (time(&child.created_at), time(text(record, "completed_at")), time(&child.updated_at)) {
+        (Some(started), Some(written), Some(ended)) => written >= started - slack && written <= ended + slack,
+        _ => false,
+    }
+}
+
 /// The records of `runs` (newest first), and of no other run.
 async fn read<'a>(es: &Es, runs: &'a [WorkbenchRun]) -> anyhow::Result<Vec<Read<'a>>> {
     let (mut sandbox, mut cape) = (BTreeMap::new(), BTreeMap::new());
@@ -66,7 +80,7 @@ async fn read<'a>(es: &Es, runs: &'a [WorkbenchRun]) -> anyhow::Result<Vec<Read<
                 // Kept by the sample's checksum: only a finished child of this
                 // run stands for having produced it.
                 if child.state == "completed" {
-                    cape.entry(format!("cape:{}", run.payload_sha256.to_ascii_lowercase())).or_insert(run);
+                    cape.entry(format!("cape:{}", run.payload_sha256.to_ascii_lowercase())).or_insert_with(Vec::new).push((run, child));
                 }
             } else if !child.job.is_empty() && crate::payload_runs::SANDBOX_ANALYZERS.contains(&child.analyzer_id.as_str()) {
                 sandbox.entry(format!("sandbox:{}", child.job)).or_insert(run);
@@ -84,8 +98,10 @@ async fn read<'a>(es: &Es, runs: &'a [WorkbenchRun]) -> anyhow::Result<Vec<Read<
         }
     }
     for hit in capes {
-        if let Some(run) = cape.get(text(&hit, "_id")) {
-            out.push(Read { run, observations: cape_observations(&hit["_source"]["cape"]) });
+        let record = &hit["_source"]["cape"];
+        let reached = cape.get(text(&hit, "_id")).and_then(|of| of.iter().find(|(_, child)| finished_with(child, record)));
+        if let Some((run, _)) = reached {
+            out.push(Read { run, observations: cape_observations(record) });
         }
     }
     Ok(out)
@@ -199,7 +215,7 @@ fn answer(records: &[Read], name: &str, page: usize, viewer: bool, full: bool, t
     let runs: BTreeSet<&str> = records.iter().map(|record| record.run.id.as_str()).collect();
     json!({
         "basis": format!(
-            "From the sandbox records of the runs you may open{}. The network sensors' DNS records are not in it. A question is no answer, and an answer from the simulated internet says nothing about the real one.",
+            "From the sandbox records of the runs you may open{}. The network sensors' DNS records are not in it, nor is a CAPE record that a later analysis of the same sample has replaced. A question is no answer, and an answer from the simulated internet says nothing about the real one.",
             if full { format!(" (the newest {} runs)", count(MAX_RUNS as u64)) } else { String::new() }
         ),
         "runs_read": runs.len(),

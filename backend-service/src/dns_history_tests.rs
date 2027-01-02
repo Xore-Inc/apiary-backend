@@ -19,7 +19,7 @@ fn run(id: &str, sample: &str, owner: &str, analyzer: &str, at: u32) -> Value {
     json!({"schema_version": crate::workbench_domain::SCHEMA_VERSION, "id": id, "payload_sha256": sha(sample), "payload_kind": "elf", "owner": owner,
         "idempotency_key": id, "state": "completed", "created_at": format!("2026-12-20T10:{at:02}:00Z"), "updated_at": "2026-12-20T11:00:00Z",
         "children": [{"analyzer_id": analyzer, "display_name": analyzer, "state": "completed", "options": {"timeout_seconds": 60, "max_queue_age_seconds": 60, "retry_limit": 0},
-            "created_at": "", "updated_at": "", "deadline": "", "queue_deadline": "", "attempts": 1, "retryable": false, "cancelable": false, "detonates": true,
+            "created_at": "2026-12-19T00:00:00Z", "updated_at": "2026-12-24T00:00:00Z", "deadline": "", "queue_deadline": "", "attempts": 1, "retryable": false, "cancelable": false, "detonates": true,
             "gpu_consuming": false, "local_only": true, "stale": false, "job": format!("job-{id}")}]})
 }
 
@@ -61,6 +61,11 @@ fn one_name() -> Vec<Doc> {
 }
 
 async fn get(docs: Vec<Doc>, actor: &str, role: &str, query: &str) -> Value {
+    read_as(docs, actor, role, "/api/v1/dns/history", query).await
+}
+
+/// One read through the real router, as `actor` with `role`.
+async fn read_as(docs: Vec<Doc>, actor: &str, role: &str, path: &str, query: &str) -> Value {
     let es = crate::test_store::serve(docs).await;
     let signer = Signer::generate();
     let mut state = crate::caller_limits_router_tests::state(&es);
@@ -72,7 +77,6 @@ async fn get(docs: Vec<Doc>, actor: &str, role: &str, query: &str) -> Value {
         callers: Vec::new(),
         identity: crate::service_identity::Identity::default(),
     });
-    let path = "/api/v1/dns/history";
     let request = Request::get(format!("{path}{query}"))
         .header("x-service-token", crate::caller_limits_router_tests::BFF)
         .header("x-actor-assertion", signer.mint_as(actor, role, "GET", path, chrono::Utc::now().timestamp()))
@@ -170,4 +174,52 @@ async fn our_own_address_is_never_a_link() {
     let docs = vec![stored_run(R1, "a", "bob", "cape", 10), cape("a", "guarded", "2026-12-20T10:00:00Z", json!([{"request": "back.example.org", "type": "A", "answers": answers(&[("A", OWN_ADDRESS)])}]))];
     let answer = get(docs, "bob", "admin", "").await;
     assert_eq!(rows(&answer)[0].5, "");
+}
+
+#[tokio::test]
+async fn a_cape_record_written_after_the_run_is_not_that_runs() {
+    // Bob's run of the sample ended on the 20th. The record of the sample is
+    // kept once, so what a later analysis by another account wrote replaces it.
+    let mut mine = run(R1, "a", "bob", "cape", 10);
+    mine["children"][0]["updated_at"] = json!("2026-12-20T11:00:00Z");
+    let mine: Doc = (crate::workbench_es::RUNS_INDEX, R1, mine);
+    let theirs = stored_run(FOREIGN, "a", "alice", "cape", 20);
+    let record = |at: &str, address: &str| cape("a", "guarded", at, json!([{"request": "one.example.org", "type": "A", "answers": answers(&[("A", address)])}]));
+
+    let own = get(vec![mine.clone(), record("2026-12-20T10:59:00Z", "192.0.2.7")], "bob", "viewer", "").await;
+    assert_eq!(rows(&own).len(), 1);
+
+    let later = record("2026-12-22T10:00:00Z", "192.0.2.9");
+    let none = get(vec![mine.clone()], "bob", "viewer", "").await;
+    for role in ["viewer", "admin"] {
+        let with = get(vec![mine.clone(), later.clone()], "bob", role, "").await;
+        assert_eq!(with["rows"], json!([]), "{role}");
+    }
+    assert_eq!(none, get(vec![mine.clone(), theirs.clone(), later.clone()], "bob", "viewer", "").await);
+    // The account whose analysis wrote it reads it, and so does an administrator
+    // through that run.
+    assert_eq!(rows(&get(vec![mine.clone(), theirs.clone(), later.clone()], "alice", "viewer", "").await).len(), 1);
+    assert_eq!(rows(&get(vec![mine, theirs, later], "bob", "admin", "").await).len(), 1);
+}
+
+#[tokio::test]
+async fn the_dns_rows_of_a_cape_report_are_withheld_like_the_report() {
+    let _addresses = crate::dashboard::override_self_ips(OWN_ADDRESS);
+    crate::own_addresses::override_domains(&["own.example"]);
+    let token_name = format!("{TOKEN}.tokens.example.net");
+    // The written-out rows join name and data into one text.
+    let docs = vec![
+        cape("a", "guarded", "2026-12-20T10:00:00Z", json!([
+            {"request": OWN_NAME, "type": "A", "answers": answers(&[("CNAME", token_name.as_str()), ("A", OWN_ADDRESS)])},
+        ])),
+        (crate::canarytokens::CANARY_INDEX, TOKEN, json!({"id": TOKEN, "hostname": token_name.clone()})),
+    ];
+    let path = format!("/api/v1/cape/{}/raw", sha("a"));
+    let admin = read_as(docs.clone(), "bob", "admin", &path, "").await["dns_rows"].to_string();
+    let viewer = read_as(docs, "bob", "viewer", &path, "").await;
+    assert_eq!(viewer["dns_rows"].as_array().unwrap().len(), 1);
+    for held in [OWN_ADDRESS, OWN_NAME, TOKEN] {
+        assert!(admin.contains(held), "{held}: {admin}");
+        assert!(!viewer.to_string().contains(held), "{held}: {viewer}");
+    }
 }
