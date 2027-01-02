@@ -2153,4 +2153,157 @@ mod tests {
         assert!(!android.contains("elevate"), "{android}");
         assert!(placement(LINUX_ROUTE, "no-such-guest", "", "app", "").is_err());
     }
+
+    /// The sandbox's published files (`contracts/sandbox/`, apiary-sandbox#45):
+    /// every request this backend writes is one of the examples the runners are
+    /// tested with.
+    #[test]
+    fn the_published_sandbox_requests_are_the_ones_this_backend_writes() {
+        let examples: Value = serde_json::from_str(include_str!("../contracts/sandbox/examples.json")).unwrap();
+        for route in [LINUX_ROUTE, WINDOWS_ROUTE, BROWSER_ROUTE, CAPE_ROUTE] {
+            let example = &examples["request"][route];
+            let mut options: RunOptions = serde_json::from_value(example["options"].clone()).unwrap_or_else(|e| panic!("{route}: {e}"));
+            // A client sends no actions; the backend embeds the profile's.
+            let automation = options.automation.take();
+            let url = (example["target"]["kind"] == "url")
+                .then(|| crate::run_target::url_target(example["target"]["url"].as_str().unwrap(), example["target"]["mode"].as_str().unwrap()).unwrap());
+            let mut options = normalize_target(route, true, url.is_some(), options).unwrap_or_else(|e| panic!("{route}: {e}"));
+            options.automation = automation;
+            let hash = url.as_ref().map_or_else(|| example["sha256"].as_str().unwrap().to_string(), |u| u.sha256.clone());
+            let run = MarkerRun {
+                run_id: example["run_id"].as_str().unwrap().into(),
+                recording_expires_at: example["recording_expires_at"].as_str().unwrap().into(),
+                url,
+                tools: serde_json::from_value(example["tools"].clone()).unwrap(),
+                owner: String::new(),
+                attempt: example["attempt"].as_i64().unwrap(),
+            };
+            let written: Value = serde_json::from_str(&marker_body(route, &hash, &options, &run)).unwrap();
+            assert_eq!(&written, example, "{route}");
+        }
+    }
+
+    /// A value this type writes has the shape the published schema gives it.
+    fn assert_published(value: &Value, schema: &Value, at: &str) {
+        let kind = match value {
+            Value::Bool(_) => "boolean",
+            Value::String(_) => "string",
+            Value::Number(_) => "integer",
+            Value::Array(_) => "array",
+            Value::Object(_) => "object",
+            Value::Null => "null",
+        };
+        if schema["enum"].is_array() {
+            assert!(schema["enum"].as_array().unwrap().iter().all(|v| v.is_string()) && kind == "string", "{at} is a {kind}");
+            return;
+        }
+        assert_eq!(schema["type"], kind, "{at}");
+        if let Some(items) = value.as_array() {
+            items.iter().for_each(|item| assert_published(item, &schema["items"], at));
+        }
+        if let Some(fields) = value.as_object() {
+            let published = schema["properties"].as_object().unwrap_or_else(|| panic!("{at} has no properties"));
+            assert_eq!(fields.keys().collect::<std::collections::BTreeSet<_>>(), published.keys().collect(), "{at}");
+            fields.iter().for_each(|(name, item)| assert_published(item, &published[name], &format!("{at}.{name}")));
+        }
+    }
+
+    #[test]
+    fn the_published_sandbox_schema_has_this_backends_options() {
+        let schema: Value = serde_json::from_str(include_str!("../contracts/sandbox/request.schema.json")).unwrap();
+        let published = &schema["properties"]["options"];
+        let text = || "x".to_string();
+        // Every field, set: a new one does not compile here until it is published.
+        let every = RunOptions {
+            duration_seconds: 1,
+            start_location: text(),
+            start_subfolder: text(),
+            working_directory: text(),
+            change_extension: true,
+            hide_source: true,
+            command_line: text(),
+            browser: text(),
+            auto_confirm_uac: true,
+            elevate: true,
+            software_set: text(),
+            locale: text(),
+            interactivity: text(),
+            network_mode: text(),
+            tls_intercept: true,
+            tor_exit_country: text(),
+            guest_image: text(),
+            live_video: true,
+            control_mode: text(),
+            extend_max_seconds: 1,
+            idle_fallback_seconds: 1,
+            automation_profile: text(),
+            automation: Some(crate::automation_profiles::AutomationSpec {
+                actions: crate::automation_profiles::AutomationActions { extra_labels: vec![text()], browse_urls: vec![text()], ..Default::default() },
+                ..Default::default()
+            }),
+        };
+        assert_published(&serde_json::to_value(every).unwrap(), published, "options");
+        // What is always written is required; what is left out when empty is not.
+        let always = serde_json::to_value(RunOptions::default()).unwrap();
+        let required: std::collections::BTreeSet<&str> = published["required"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert_eq!(required, always.as_object().unwrap().keys().map(String::as_str).collect());
+
+        fn ids<'a>(values: impl IntoIterator<Item = &'a str>) -> std::collections::BTreeSet<&'a str> {
+            values.into_iter().collect()
+        }
+        fn listed(schema: &Value) -> std::collections::BTreeSet<&str> {
+            ids(schema["enum"].as_array().unwrap().iter().filter_map(Value::as_str))
+        }
+        let options = &published["properties"];
+        assert_eq!(listed(&options["network_mode"]), ids(NETWORK_MODES.iter().map(|(id, _)| *id)));
+        assert_eq!(listed(&options["tor_exit_country"]), ids(TOR_COUNTRIES.iter().copied()));
+        assert_eq!(listed(&options["control_mode"]), ids(CONTROL_MODES.iter().map(|(id, _)| *id)));
+        assert_eq!(listed(&options["browser"]), ids(BROWSERS.iter().map(|(id, _)| *id).chain(["none", "default"])));
+
+        let (mut locations, mut folders, mut driving, mut images) = (ids([]), ids([]), ids([]), ids([]));
+        for (route, hard_max) in [
+            (LINUX_ROUTE, LINUX_HARD_MAX_SECONDS),
+            (CAPE_ROUTE, CAPE_HARD_MAX_SECONDS),
+            (WINDOWS_ROUTE, WINDOWS_HARD_MAX_SECONDS),
+            (BROWSER_ROUTE, BROWSER_HARD_MAX_SECONDS),
+        ] {
+            let spec = route_spec(route).unwrap();
+            let part = schema["allOf"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|part| part["if"]["properties"]["route"]["const"] == route)
+                .unwrap_or_else(|| panic!("nothing published for {route}"));
+            let of = &part["then"]["properties"]["options"]["properties"];
+            let offered = |choices: &[Choice]| ids(choices.iter().filter(|c| c.supported).map(|c| c.id));
+            assert_eq!(listed(&of["start_location"]), offered(&spec.start_locations), "{route}");
+            assert_eq!(listed(&of["interactivity"]), offered(&spec.interactivity), "{route}");
+            assert_eq!(listed(&of["guest_image"]), ids(spec.guest_images.iter().map(|c| c.id)), "{route}");
+            assert_eq!(of["duration_seconds"]["minimum"], MIN_SECONDS, "{route}");
+            assert_eq!(of["duration_seconds"]["maximum"], hard_max, "{route}");
+            assert_eq!(of["extend_max_seconds"]["maximum"], control_bounds(route).unwrap(), "{route}");
+            locations.extend(listed(&of["start_location"]));
+            driving.extend(listed(&of["interactivity"]));
+            images.extend(listed(&of["guest_image"]));
+            // "" (where the sample lies) is left out of the request.
+            folders.extend(spec.working_directories.iter().map(|c| c.id).filter(|id| !id.is_empty()));
+        }
+        // The lists outside the routes cover every route's, and the GHOSTS
+        // route's "default".
+        locations.insert("default");
+        driving.insert("default");
+        images.insert("default");
+        assert_eq!(listed(&options["start_location"]), locations);
+        assert_eq!(listed(&options["interactivity"]), driving);
+        assert_eq!(listed(&options["guest_image"]), images);
+        assert_eq!(listed(&options["working_directory"]), folders);
+        assert_eq!(options["duration_seconds"]["maximum"], WINDOWS_HARD_MAX_SECONDS);
+
+        let run = MarkerRun::new("run_abc", "", chrono::Utc::now());
+        let envelope: Value = serde_json::from_str(&marker_body(LINUX_ROUTE, "abc", &RunOptions::default(), &run)).unwrap();
+        assert_eq!(
+            envelope.as_object().unwrap().keys().collect::<std::collections::BTreeSet<_>>(),
+            schema["properties"].as_object().unwrap().keys().collect()
+        );
+    }
 }

@@ -3103,6 +3103,181 @@ mod tests {
 
         assert_eq!(result, Err("deterministic analysis failed".to_string()));
     }
+
+    /// The sandbox's published files (`contracts/sandbox/`, apiary-sandbox#45):
+    /// requests, states, results and receipts are where this backend looks, and
+    /// every field it reads has the type it reads it as.
+    #[test]
+    fn the_sandbox_contract_is_the_one_this_backend_speaks() {
+        use std::collections::BTreeSet;
+        let parse = |text: &str| -> Value { serde_json::from_str(text).unwrap() };
+        let runs = parse(include_str!("../contracts/sandbox/runs.json"));
+        let examples = parse(include_str!("../contracts/sandbox/examples.json"));
+        let linux = parse(include_str!("../contracts/sandbox/linux-result.schema.json"));
+        let windows = parse(include_str!("../contracts/sandbox/windows-result.schema.json"));
+        let ghosts = parse(include_str!("../contracts/sandbox/ghosts-result.schema.json"));
+        let cape = parse(include_str!("../contracts/sandbox/cape-result.schema.json"));
+        assert_eq!(runs["format"], 1);
+        assert_eq!(runs["version"].as_str().unwrap().split('.').next(), Some("1"), "a new first number means a removed or changed field");
+
+        // Where requests go and results come from.
+        let routes = [
+            ("linux-sandbox", "linux-result"),
+            ("windows-sandbox", "windows-result"),
+            ("browser-check", "windows-result"),
+            ("windows-ghosts", "ghosts-result"),
+            ("cape", "cape-result"),
+        ];
+        assert_eq!(runs["runs"].as_array().unwrap().len(), routes.len(), "a route this backend doesn't know");
+        for (route, example) in routes {
+            let run = runs["runs"].as_array().unwrap().iter().find(|run| run["route"] == route).unwrap_or_else(|| panic!("no {route}"));
+            assert_eq!(run["request"]["dir"], marker_root(route).unwrap().env(), "{route}");
+            assert_eq!(run["request"]["name"], "{sha256}.request", "{route}");
+            for (name, state) in run["states"].as_object().unwrap() {
+                // Read for its reason by `windows_rejection`.
+                if name == ".request.rejected" {
+                    continue;
+                }
+                assert!(MARKER_STATES.iter().any(|(n, s, _)| n == name && state == s), "{route}: {name} {state}");
+            }
+            if route == "cape" {
+                let (root, ending) = hash_result("cape").unwrap();
+                assert_eq!(run["result"]["dir"], root.env());
+                assert_eq!(run["result"]["name"], format!("{{sha256}}{ending}"));
+                assert_eq!(run["receipt"]["dir"], crate::run_zip::job_root("cape-x").env());
+                assert_eq!(run["receipt"]["name"], "cape-{sha256}.cleanup");
+            } else {
+                let job = examples[example]["job"].as_str().unwrap();
+                // A receipt is read beside the result, and both are named after the job.
+                assert_eq!(run["result"]["dir"], crate::run_zip::job_root(job).env(), "{route}");
+                assert_eq!(run["receipt"]["dir"], run["result"]["dir"], "{route}");
+                assert_eq!(run["result"]["name"], "{job}.json", "{route}");
+                assert_eq!(run["receipt"]["name"], "{job}.cleanup", "{route}");
+                assert!(is_result_since(&format!("{job}.json"), 1, None, 0), "{job}");
+            }
+        }
+
+        // The type a field is read as, "null" aside.
+        fn types(field: &Value) -> BTreeSet<&str> {
+            let of = |value: &Value| match value {
+                Value::String(_) => "string",
+                Value::Number(_) => "integer",
+                _ => "other",
+            };
+            if let Some(values) = field["enum"].as_array() {
+                return values.iter().map(of).collect();
+            }
+            if !field["const"].is_null() {
+                return BTreeSet::from([of(&field["const"])]);
+            }
+            let list = field["type"].as_array().cloned().unwrap_or_else(|| vec![field["type"].clone()]);
+            list.iter().map(|t| t.as_str().unwrap_or("none")).filter(|t| *t != "null").map(|t| match t {
+                "string" => "string",
+                "integer" => "integer",
+                "number" => "number",
+                "array" => "array",
+                "object" => "object",
+                "boolean" => "boolean",
+                _ => "other",
+            }).collect()
+        }
+        let check = |route: &str, schema: &Value, read: &[(&str, &str)], never: &[&str]| {
+            for (field, kind) in read {
+                let published = &schema["properties"][field];
+                if never.contains(field) {
+                    assert!(published.is_null(), "{route} now writes {field}");
+                } else {
+                    assert_eq!(types(published), BTreeSet::from([*kind]), "{route}: {field}");
+                }
+            }
+        };
+
+        // What settles a sandbox child and its attempt.
+        let settles = [
+            ("sha256", "string"), ("job", "string"), ("run_status", "string"), ("timeout_reason", "string"),
+            ("exit_status", "string"), ("failure_reason", "string"), ("requested_at", "string"),
+            ("completed_at", "string"), ("started_at", "string"), ("attempt", "integer"),
+            ("risk_score", "integer"), ("risk_level", "string"), ("techniques", "array"), ("route", "string"),
+            ("run_id", "string"), ("run_options", "object"),
+        ];
+        assert_eq!(
+            settles.iter().map(|(name, _)| *name).collect::<BTreeSet<_>>(),
+            SANDBOX_FIELDS.iter().map(|(name, _)| *name).collect(),
+            "list every field the reconcile reads"
+        );
+        check("linux", &linux, &settles, &["route"]);
+        check("windows", &windows, &settles, &[]);
+        check("ghosts", &ghosts, &settles, &["timeout_reason", "attempt", "risk_score", "risk_level", "techniques", "run_id", "run_options"]);
+
+        // What the report views read.
+        let shown = [
+            ("artifacts", "object"), ("behaviour", "object"), ("changed_files", "array"), ("classification", "object"),
+            ("duration_seconds", "number"), ("files_written", "array"), ("hashes", "object"), ("ids", "object"),
+            ("iocs", "object"), ("netgw", "object"), ("network_summary", "object"), ("recording", "object"),
+            ("replay", "object"), ("sample_process_found", "boolean"), ("screenshots", "array"), ("target", "object"),
+            ("webpages", "object"),
+        ];
+        check("linux", &linux, &shown, &["behaviour", "sample_process_found", "screenshots", "webpages"]);
+        check("windows", &windows, &shown, &[]);
+        for (route, schema) in [("linux", &linux), ("windows", &windows), ("cape", &cape)] {
+            let netgw = &schema["properties"]["netgw"]["properties"];
+            assert_eq!(types(&netgw["mode"]), BTreeSet::from(["string"]), "{route}");
+            assert_eq!(types(&netgw["mitm"]["properties"]["flows"]), BTreeSet::from(["array"]), "{route}");
+            assert_eq!(types(&netgw["mitm"]["properties"]["flow_count"]), BTreeSet::from(["integer"]), "{route}");
+            let replay = &schema["properties"]["replay"]["properties"];
+            assert_eq!(types(&replay["recorded"]), BTreeSet::from(["boolean"]), "{route}");
+            assert_eq!(types(&replay["file"]), BTreeSet::from(["string"]), "{route}");
+        }
+
+        // A run's own result and no other's.
+        let run_id = examples["linux-result"]["run_id"].as_str().unwrap();
+        for (route, example) in [("linux-sandbox", "linux-result"), ("windows-sandbox", "windows-result")] {
+            assert!(belongs_to_run(&examples[example], run_id, route), "{route}");
+            assert!(!belongs_to_run(&examples[example], "run_other", route), "{route}");
+        }
+        assert_eq!(named_run_id(&examples["ghosts-result"]), None);
+
+        // CAPE's result, read through the same envelope as the reconcile.
+        assert_eq!(
+            [("exit_status", "string"), ("requested_at", "string"), ("completed_at", "string"), ("score", "number"), ("category", "string"), ("signatures", "array"), ("error", "string")]
+                .iter()
+                .filter(|(field, kind)| types(&cape["properties"][field]) != BTreeSet::from([*kind]))
+                .count(),
+            0
+        );
+        let envelope = |name: &str| Value::Object(result_envelope::parse(examples[name].to_string().as_bytes(), RESULT_FIELDS).unwrap());
+        assert_eq!(cape_outcome(&envelope("cape-result")), ("completed".into(), String::new(), "malscore 1.5; 1 signature(s); file".into()));
+        let (state, reason, _) = cape_outcome(&envelope("cape-failure"));
+        assert_eq!((state.as_str(), reason.as_str()), ("failed", "the analysis could not start"));
+
+        // Why a Windows request was refused.
+        let rejection = &examples["rejection"];
+        let schema = parse(include_str!("../contracts/sandbox/rejection.schema.json"));
+        for code in schema["properties"]["code"]["enum"].as_array().unwrap() {
+            let mut refused = rejection.clone();
+            refused["code"] = code.clone();
+            assert!(windows_rejection(&refused, refused["run_id"].as_str().unwrap(), refused["route"].as_str().unwrap()).is_some(), "{code}");
+        }
+
+        // The queues.
+        let queue = parse(include_str!("../contracts/sandbox/queue-status.schema.json"));
+        let job = &queue["properties"]["jobs"]["items"]["properties"];
+        for state in job["state"]["enum"].as_array().unwrap() {
+            assert_ne!(normalize_queue_state(state.as_str().unwrap()), "unknown", "{state}");
+        }
+        for field in ["sha256", "requested_at", "run_id"] {
+            assert_eq!(types(&job[field]), BTreeSet::from(["string"]), "{field}");
+        }
+        for field in ["worker_state", "updated_at"] {
+            assert_eq!(types(&queue["properties"][field]), BTreeSet::from(["string"]), "{field}");
+        }
+        let capes = parse(include_str!("../contracts/sandbox/cape-status.schema.json"));
+        for field in ["queued", "running", "failed"] {
+            assert_eq!(types(&queue["properties"]["counts"]["properties"][field]), BTreeSet::from(["integer"]), "{field}");
+            assert_eq!(types(&capes["properties"][field]), BTreeSet::from(["integer"]), "{field}");
+        }
+        assert_eq!(types(&queue["properties"]["counts"]["properties"]["completed"]), BTreeSet::from(["integer"]));
+    }
 }
 
 #[cfg(test)]

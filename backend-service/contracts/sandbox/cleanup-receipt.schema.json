@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Proof that a run was cleaned up ({job}.cleanup)",
+  "type": "object",
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "job": {
+      "type": "string",
+      "pattern": "^[a-z]+(-[A-Za-z0-9]+)+$"
+    },
+    "run_id": {
+      "type": "string"
+    },
+    "attempt": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "checked_at": {
+      "type": "string",
+      "description": "ISO 8601 with zone"
+    },
+    "checks": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {
+        "pattern": "^[a-z_]{1,40}$"
+      },
+      "additionalProperties": {
+        "type": "boolean"
+      }
+    }
+  },
+  "required": [
+    "version",
+    "job",
+    "run_id",
+    "attempt",
+    "checked_at",
+    "checks"
+  ]
+}

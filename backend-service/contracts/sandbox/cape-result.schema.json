@@ -1,0 +1,288 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Result of a CAPE run ({sha256}_cape.json)",
+  "description": "Names no run and no attempt; the clean-up receipt does.",
+  "type": "object",
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "requested_at": {
+      "type": "string",
+      "description": "ISO 8601 with zone"
+    },
+    "started_at": {
+      "type": "string",
+      "description": "ISO 8601 with zone"
+    },
+    "completed_at": {
+      "type": "string",
+      "description": "ISO 8601 with zone"
+    },
+    "exit_status": {
+      "enum": [
+        "ok",
+        "error"
+      ]
+    },
+    "error": {
+      "type": "string"
+    },
+    "task_id": {
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "cape_status": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "route": {
+      "type": "string",
+      "description": "CAPE's own network route, not the run route"
+    },
+    "score": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "category": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "signatures": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "severity": {
+            "type": [
+              "integer",
+              "number",
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "description",
+          "severity"
+        ]
+      }
+    },
+    "report": {
+      "type": "object",
+      "description": "CAPE's report, cut to a size limit"
+    },
+    "ids": {
+      "type": "object"
+    },
+    "control_mode": {
+      "type": "string"
+    },
+    "automation_profile": {
+      "type": "string"
+    },
+    "actions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ]
+      }
+    },
+    "run_options": {
+      "type": "object",
+      "properties": {
+        "version": {
+          "const": 1
+        },
+        "requested": {
+          "type": "object"
+        },
+        "applied": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "version",
+        "requested",
+        "applied"
+      ]
+    },
+    "netgw": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "properties": {
+        "mode": {
+          "type": "string"
+        },
+        "tls_intercept": {
+          "type": "boolean"
+        },
+        "tor_exit_country": {
+          "type": "string"
+        },
+        "egress": {
+          "type": "object",
+          "properties": {
+            "verdict": {
+              "type": "string"
+            },
+            "summary": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "verdict",
+            "summary"
+          ]
+        },
+        "guard": {
+          "type": "object"
+        },
+        "mitm": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "properties": {
+            "flow_count": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "flows": {
+              "type": "array"
+            },
+            "ssl_keys": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "properties": {
+                "file": {
+                  "type": "string"
+                },
+                "bytes": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "file",
+                "bytes"
+              ]
+            }
+          },
+          "required": [
+            "flow_count",
+            "flows",
+            "ssl_keys"
+          ]
+        }
+      },
+      "required": [
+        "mode",
+        "tls_intercept",
+        "tor_exit_country",
+        "egress",
+        "guard",
+        "mitm"
+      ]
+    },
+    "recording": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "properties": {
+        "file": {
+          "type": "string"
+        },
+        "run_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "bytes": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "file"
+      ]
+    },
+    "replay": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "properties": {
+        "recorded": {
+          "type": "boolean"
+        },
+        "file": {
+          "type": "string"
+        }
+      }
+    }
+  },
+  "required": [
+    "version",
+    "sha256",
+    "requested_at",
+    "started_at",
+    "completed_at",
+    "exit_status",
+    "task_id",
+    "cape_status",
+    "route",
+    "score",
+    "category",
+    "signatures",
+    "report"
+  ],
+  "if": {
+    "properties": {
+      "exit_status": {
+        "const": "error"
+      }
+    },
+    "required": [
+      "exit_status"
+    ]
+  },
+  "then": {
+    "required": [
+      "error"
+    ]
+  }
+}

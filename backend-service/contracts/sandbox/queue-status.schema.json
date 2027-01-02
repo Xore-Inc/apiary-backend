@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Queue of the Linux sandbox (status.json)",
+  "description": "The Windows and GHOSTS routes write no such file.",
+  "type": "object",
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "updated_at": {
+      "type": "string",
+      "description": "ISO 8601 with zone"
+    },
+    "worker_state": {
+      "enum": [
+        "idle",
+        "running",
+        "error"
+      ]
+    },
+    "counts": {
+      "type": "object",
+      "properties": {
+        "queued": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "running": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "completed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "failed": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "queued",
+        "running",
+        "completed",
+        "failed"
+      ]
+    },
+    "jobs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "source": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "capture_name": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "requested_at": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "run_id": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "state": {
+            "enum": [
+              "queued",
+              "running",
+              "failed"
+            ]
+          }
+        },
+        "required": [
+          "sha256",
+          "source",
+          "capture_name",
+          "requested_at",
+          "run_id",
+          "state"
+        ]
+      }
+    }
+  },
+  "required": [
+    "version",
+    "updated_at",
+    "worker_state",
+    "counts",
+    "jobs"
+  ]
+}

@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Queue of the CAPE worker (status.json)",
+  "type": "object",
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "updated_at": {
+      "type": "string",
+      "description": "ISO 8601 with zone"
+    },
+    "queued": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "running": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "failed": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "done": {
+      "type": "integer",
+      "minimum": 0
+    }
+  },
+  "required": [
+    "version",
+    "updated_at",
+    "queued",
+    "running",
+    "failed",
+    "done"
+  ]
+}

@@ -274,3 +274,24 @@ fn a_report_is_ready_when_it_was_first_read_not_when_the_host_ended() {
     track(&mut r, t(9), nothing, |_| None);
     assert!(r.attempt_log[0].report_ready_at.is_empty());
 }
+
+/// The receipt and the result times, as the sandbox publishes them (apiary-sandbox#45).
+#[test]
+fn the_sandbox_receipt_and_results_are_read_as_published() {
+    let examples: Value = serde_json::from_str(include_str!("../contracts/sandbox/examples.json")).unwrap();
+    let schema: Value = serde_json::from_str(include_str!("../contracts/sandbox/cleanup-receipt.schema.json")).unwrap();
+    for (field, kind) in [("version", Value::Null), ("job", json!("string")), ("run_id", json!("string")), ("attempt", json!("integer")), ("checked_at", json!("string")), ("checks", json!("object"))] {
+        assert_eq!(schema["properties"][field]["type"], kind, "{field}");
+    }
+    assert_eq!(schema["properties"]["version"]["const"], 1);
+    assert_eq!(schema["properties"]["checks"]["additionalProperties"]["type"], "boolean");
+    let receipt = &examples["cleanup-receipt"];
+    let (job, run_id) = (receipt["job"].as_str().unwrap(), receipt["run_id"].as_str().unwrap());
+    let queued = "2027-01-01T00:00:00+00:00";
+    assert_eq!(from_receipt(receipt, job, run_id, 1, queued).expect("read").state, PASSED);
+    assert!(from_receipt(receipt, job, run_id, 2, queued).is_none(), "another attempt's");
+    for name in ["linux-result", "windows-result"] {
+        assert!(is_result_of(&examples[name], 1, queued, None), "{name}");
+        assert!(!is_result_of(&examples[name], 2, queued, None), "{name}");
+    }
+}
