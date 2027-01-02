@@ -959,7 +959,7 @@ mod tests {
     #[test]
     fn each_format_says_what_it_does_not_carry_and_nothing_when_it_carries_all() {
         let said = |record: &Value| {
-            let facts = cape_facts("1", record);
+            let facts = cape_facts(&"a".repeat(64), record);
             let bundle = stix_bundle(&facts);
             let report = list(&bundle, "objects").iter().find(|o| o["type"] == "report").cloned().unwrap_or_default();
             let event = misp_event(&facts);
