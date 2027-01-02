@@ -57,6 +57,102 @@
         ],
         "type": "object"
       },
+      "DocumentPage": {
+        "properties": {
+          "has_picture": {
+            "description": "Whether a picture can be read for it.",
+            "type": "boolean"
+          },
+          "height": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "label": {
+            "type": "string"
+          },
+          "page": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "state": {
+            "description": "rendered, incomplete, blank, failed or skipped.",
+            "type": "string"
+          },
+          "text": {
+            "description": "The words for the picture, or for its place when there is none.",
+            "type": "string"
+          },
+          "width": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "page",
+          "state",
+          "label",
+          "text",
+          "has_picture"
+        ],
+        "type": "object"
+      },
+      "DocumentPages": {
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "note": {
+            "description": "What the state means for this document, as a sentence.",
+            "type": "string"
+          },
+          "pages": {
+            "description": "The pages the renderer worked on, by their number in the document.",
+            "items": {
+              "$ref": "#/components/schemas/DocumentPage"
+            },
+            "type": "array"
+          },
+          "pages_total": {
+            "description": "How many pages the document says it has; 0 when that is not known.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rendered_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "renderer": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "description": "complete, partial, encrypted, failed, waiting, too_large, unsupported or unavailable.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "state",
+          "label",
+          "note",
+          "pages_total",
+          "pages"
+        ],
+        "type": "object"
+      },
       "OpenShareLinkBody": {
         "description": "An attempt to open a share link: the token from the link, the code if the\nlink needs one, and who opens it.",
         "properties": {
@@ -1420,7 +1516,7 @@
             "serviceToken": []
           }
         ],
-        "summary": "Claim, hand over, release, resolve or open again an alert's review (APIARY#4709). Silences nothing.",
+        "summary": "Claim, hand over, release, resolve or open again an alert's review (APIARY#4709). Resolving keeps the alert quiet until there is new evidence; nothing else silences it.",
         "tags": [
           "stores"
         ]
@@ -13408,6 +13504,206 @@
         ]
       }
     },
+    "/api/v1/payloads/{hash}/pages": {
+      "get": {
+        "operationId": "get_api_v1_payloads__hash__pages",
+        "parameters": [
+          {
+            "description": "Payload id: 32 or 64 lower-case hex characters.",
+            "in": "path",
+            "name": "hash",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-fA-F]{32}([0-9a-fA-F]{32})?$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocumentPages"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "400": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Rejected: the request was understood but its input is not acceptable."
+          },
+          "401": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          },
+          "403": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Refused for this caller: an administrator's read."
+          },
+          "404": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No such stored file."
+          },
+          "502": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Elasticsearch refused or failed the query."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "The pages of a stored PDF file: which have a picture, and why others have none (administrators).",
+        "tags": [
+          "stores"
+        ]
+      }
+    },
+    "/api/v1/payloads/{hash}/pages/{page}": {
+      "get": {
+        "operationId": "get_api_v1_payloads__hash__pages__page_",
+        "parameters": [
+          {
+            "description": "Payload id: 32 or 64 lower-case hex characters.",
+            "in": "path",
+            "name": "hash",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-fA-F]{32}([0-9a-fA-F]{32})?$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The page's number in the document, from 1.",
+            "in": "path",
+            "name": "page",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "image/png": {
+                "schema": {
+                  "items": {
+                    "format": "int32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "The picture."
+          },
+          "400": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Rejected: the request was understood but its input is not acceptable."
+          },
+          "401": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          },
+          "403": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Refused for this caller: an administrator's read."
+          },
+          "404": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No such stored file, or no picture of that page."
+          },
+          "502": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Elasticsearch refused or failed the query."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "The picture of one page of a stored PDF file (administrators).",
+        "tags": [
+          "stores"
+        ]
+      }
+    },
     "/api/v1/payloads/{hash}/raw": {
       "get": {
         "operationId": "get_api_v1_payloads__hash__raw",
@@ -24785,6 +25081,111 @@
           }
         ],
         "summary": "The run viewer's Files section (apiary-dashboard#612, step 4): the files the guest created, changed or deleted, with time from payload start, operation, path, size, writing process, tags and the runner's content preview, written out as a display region, filtered and paged.",
+        "tags": [
+          "reports"
+        ]
+      }
+    },
+    "/api/v1/workbench/runs/{id}/viewer/{analyzer_id}/navigation": {
+      "get": {
+        "operationId": "get_api_v1_workbench_runs__id__viewer__analyzer_id__navigation",
+        "parameters": [
+          {
+            "description": "Workbench run id.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The sandbox analyzer of the run.",
+            "in": "path",
+            "name": "analyzer_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "`tree` or `time`.",
+            "in": "query",
+            "name": "order",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Operator identity the BFF forwards.",
+            "in": "header",
+            "name": "X-Actor-Username",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Success: `{state, text, count_text, omitted_text, tree: [step], unlinked: [step], rows: [step]}`. `state` is `not-kept` with its `text` for a run that did not record the steps. A step is `{key, from, kind, kind_label, title, url, at_text, how, analysis_href, request_href, children: [step]}`; `rows` are the steps in order of time, without `children`. `unlinked` are the steps whose origin the record does not prove, each with what followed from it. Addresses are text, never to be opened."
+          },
+          "400": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Rejected: the query string is not acceptable."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No accepted credential, or (under ACTOR_ASSERTION_MODE=enforce) a missing or invalid actor assertion; on the Workbench, also no actor identity."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "No such run in the caller's scope, or no sandbox analyzer of that id in it."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Elasticsearch refused or failed the read, or the web-page analysis file could not be read."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          },
+          {
+            "actorAssertion": [],
+            "serviceToken": []
+          }
+        ],
+        "summary": "The steps between the pages of a URL run (APIARY#4713, apiary-dashboard#735): every document request and visit of the run's navigation record, either nested under what it came from (`order=tree`, the default) or in order of time (`order=time`).",
         "tags": [
           "reports"
         ]

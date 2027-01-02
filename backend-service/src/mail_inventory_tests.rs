@@ -199,6 +199,15 @@ async fn without_an_attachment_there_is_no_rate() {
 }
 
 #[tokio::test]
+async fn an_empty_mail_is_read_and_a_broken_one_is_not() {
+    let mut all = another("m5", "", false);
+    all.push((MAIL_INDEX, "m6", json!({"imported_at": "2026-12-29T10:00:00Z", "eml_base64": "%%%", "size_bytes": 3})));
+    all.push((MAIL_INDEX, "m7", json!({"imported_at": "2026-12-29T10:00:00Z", "size_bytes": 3})));
+    let (_, body) = ask(all, "admin", "/api/v1/mail-attachments").await;
+    assert_eq!((&body["read"], &body["unreadable"]), (&json!(3), &json!(2)), "{body}");
+}
+
+#[tokio::test]
 async fn the_count_is_for_administrators() {
     let (status, body) = ask(documents(&mail(), false), "viewer", "/api/v1/mail-attachments").await;
     assert_eq!(status, 403, "{body}");
