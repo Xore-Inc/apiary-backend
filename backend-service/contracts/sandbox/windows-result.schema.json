@@ -1,0 +1,556 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Result of a Windows sandbox or Browser-only run ({job}.json)",
+  "type": "object",
+  "properties": {
+    "version": {
+      "const": 2
+    },
+    "job": {
+      "type": "string",
+      "pattern": "^windows-"
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "capture_name": {
+      "type": "string"
+    },
+    "source": {
+      "type": "string"
+    },
+    "requested_at": {
+      "type": "string"
+    },
+    "started_at": {
+      "type": "string"
+    },
+    "completed_at": {
+      "type": "string"
+    },
+    "duration_seconds": {
+      "type": "number"
+    },
+    "exit_status": {
+      "type": "string"
+    },
+    "run_status": {
+      "enum": [
+        "completed",
+        "failed"
+      ]
+    },
+    "guest_started": {
+      "type": "boolean"
+    },
+    "failure_reason": {
+      "type": "string"
+    },
+    "timeout_reason": {
+      "type": "string"
+    },
+    "risk_score": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 100
+    },
+    "network": {
+      "type": "string"
+    },
+    "platform": {
+      "type": "string"
+    },
+    "file_type": {
+      "type": "string"
+    },
+    "analysis_path": {
+      "type": "string"
+    },
+    "execution_mode": {
+      "type": "string"
+    },
+    "classification": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "platform": {
+          "type": "string"
+        },
+        "category": {
+          "type": "string"
+        },
+        "analysis_path": {
+          "type": "string"
+        },
+        "dynamic": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "code",
+        "label",
+        "platform",
+        "category",
+        "analysis_path",
+        "dynamic"
+      ]
+    },
+    "hashes": {
+      "type": "object",
+      "properties": {
+        "md5": {
+          "type": "string"
+        },
+        "sha1": {
+          "type": "string"
+        },
+        "sha256": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "md5",
+        "sha1",
+        "sha256"
+      ]
+    },
+    "stdout": {
+      "type": "string"
+    },
+    "stderr": {
+      "type": "string"
+    },
+    "runner_log": {
+      "type": "string"
+    },
+    "changed_files": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "sockets_before": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "sockets_after": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "top_syscalls": {
+      "type": "array"
+    },
+    "network_summary": {
+      "type": "object",
+      "properties": {
+        "packets": {
+          "type": "integer"
+        },
+        "bytes": {
+          "type": "integer"
+        },
+        "protocols": {
+          "type": "object"
+        },
+        "events": {
+          "type": "array"
+        },
+        "attempts": {
+          "type": "array"
+        },
+        "guest_packets": {
+          "type": "integer"
+        },
+        "guest_pcap_bytes": {
+          "type": "integer"
+        },
+        "guest_protocols": {
+          "type": "object"
+        },
+        "guest_events": {
+          "type": "array"
+        },
+        "dns_queries": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "dns_events": {
+          "type": "array"
+        },
+        "remote_ips": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "connections": {
+          "type": "array"
+        },
+        "off_bridge_packets": {
+          "type": "integer"
+        },
+        "by_interface": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "packets",
+        "bytes",
+        "protocols",
+        "events",
+        "dns_queries",
+        "remote_ips"
+      ]
+    },
+    "iocs": {
+      "type": "object"
+    },
+    "windows_forensics": {
+      "type": "object"
+    },
+    "artifacts": {
+      "type": "object"
+    },
+    "techniques": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "evidence": {
+            "type": "string"
+          },
+          "basis": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "evidence",
+          "basis"
+        ]
+      }
+    },
+    "truncated": {
+      "type": "boolean"
+    },
+    "risk_level": {
+      "enum": [
+        "critical",
+        "high",
+        "medium",
+        "low"
+      ]
+    },
+    "guest_image": {
+      "type": "string"
+    },
+    "run_options": {
+      "type": "object",
+      "properties": {
+        "requested": {
+          "type": "object"
+        },
+        "applied": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "requested",
+        "applied"
+      ]
+    },
+    "process_tree": {
+      "type": "array"
+    },
+    "files_written": {
+      "type": "array"
+    },
+    "registry_changes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "netgw": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "properties": {
+        "mode": {
+          "type": "string"
+        },
+        "tls_intercept": {
+          "type": "boolean"
+        },
+        "tor_exit_country": {
+          "type": "string"
+        },
+        "egress": {
+          "type": "object"
+        },
+        "guard": {
+          "type": "object"
+        },
+        "mitm": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "properties": {
+            "flow_count": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "flows": {
+              "type": "array"
+            },
+            "ssl_keys": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "properties": {
+                "file": {
+                  "type": "string"
+                },
+                "bytes": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "file",
+                "bytes"
+              ]
+            }
+          },
+          "required": [
+            "flow_count",
+            "flows",
+            "ssl_keys"
+          ]
+        }
+      },
+      "required": [
+        "mode",
+        "tls_intercept",
+        "tor_exit_country",
+        "egress"
+      ]
+    },
+    "screenshots": {
+      "type": "array"
+    },
+    "sample_process_found": {
+      "type": "boolean"
+    },
+    "recording": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "properties": {
+        "file": {
+          "type": "string"
+        },
+        "run_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "bytes": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "file"
+      ]
+    },
+    "route": {
+      "enum": [
+        "windows",
+        "windows-sandbox",
+        "browser-check"
+      ]
+    },
+    "target": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "enum": [
+            "file",
+            "url"
+          ]
+        },
+        "url": {
+          "type": "string"
+        },
+        "mode": {
+          "enum": [
+            "open",
+            "download"
+          ]
+        }
+      },
+      "required": [
+        "kind"
+      ]
+    },
+    "browser": {
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "downloads": {
+      "type": "array"
+    },
+    "tools": {
+      "type": "array"
+    },
+    "replay": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "properties": {
+        "recorded": {
+          "type": "boolean"
+        },
+        "file": {
+          "type": "string"
+        }
+      }
+    },
+    "webpages": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "properties": {
+        "pages": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "run_id": {
+      "type": "string",
+      "pattern": "^(run_[0-9a-f]{8,64})?$"
+    },
+    "attempt": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 999,
+      "description": "which attempt of the run; 0 when the request did not say"
+    },
+    "telemetry": {
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "behaviour": {
+      "type": "object"
+    },
+    "actions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ]
+      }
+    },
+    "control_mode": {
+      "enum": [
+        "automatic",
+        "manual",
+        "hybrid"
+      ]
+    },
+    "automation_profile": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "the automation the run applied"
+    },
+    "ids": {
+      "type": "object"
+    },
+    "evidence_cut": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "required": [
+    "version",
+    "job",
+    "sha256",
+    "capture_name",
+    "source",
+    "requested_at",
+    "started_at",
+    "completed_at",
+    "duration_seconds",
+    "exit_status",
+    "run_status",
+    "guest_started",
+    "failure_reason",
+    "timeout_reason",
+    "risk_score",
+    "network",
+    "platform",
+    "file_type",
+    "analysis_path",
+    "execution_mode",
+    "classification",
+    "hashes",
+    "stdout",
+    "stderr",
+    "runner_log",
+    "changed_files",
+    "sockets_before",
+    "sockets_after",
+    "top_syscalls",
+    "network_summary",
+    "iocs",
+    "windows_forensics",
+    "artifacts",
+    "techniques",
+    "truncated",
+    "risk_level",
+    "route"
+  ]
+}

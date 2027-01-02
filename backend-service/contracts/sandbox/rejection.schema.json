@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Why the Windows handoff refused a request ({sha256}.request.rejected)",
+  "type": "object",
+  "properties": {
+    "run_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "route": {
+      "enum": [
+        "windows-sandbox",
+        "browser-check"
+      ]
+    },
+    "code": {
+      "enum": [
+        "invalid",
+        "lookup-timeout",
+        "missing-sample",
+        "store-unavailable"
+      ]
+    }
+  },
+  "required": [
+    "run_id",
+    "route",
+    "code"
+  ],
+  "additionalProperties": false
+}

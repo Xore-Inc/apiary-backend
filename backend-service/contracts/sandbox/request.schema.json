@@ -1,0 +1,603 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Content of a request file",
+  "description": "A request file may also be empty: no options, the runner uses its defaults. The windows-ghosts runner reads only the file name.",
+  "type": "object",
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "route": {
+      "enum": [
+        "linux-sandbox",
+        "windows-sandbox",
+        "browser-check",
+        "windows-ghosts",
+        "cape"
+      ]
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "the sample's hash; for a URL run the hash of the URL"
+    },
+    "options": {
+      "type": "object",
+      "properties": {
+        "duration_seconds": {
+          "type": "integer",
+          "minimum": 30,
+          "maximum": 900
+        },
+        "start_location": {
+          "enum": [
+            "default",
+            "home",
+            "user_home",
+            "desktop",
+            "downloads",
+            "appdata",
+            "temp",
+            "system",
+            "windows",
+            "root"
+          ]
+        },
+        "start_subfolder": {
+          "type": "string",
+          "maxLength": 100,
+          "description": "folder below the start location; left out when empty"
+        },
+        "working_directory": {
+          "enum": [
+            "home",
+            "user_home",
+            "desktop",
+            "downloads",
+            "appdata",
+            "temp"
+          ],
+          "description": "left out when the sample starts where it lies"
+        },
+        "change_extension": {
+          "type": "boolean"
+        },
+        "hide_source": {
+          "type": "boolean"
+        },
+        "command_line": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "browser": {
+          "enum": [
+            "none",
+            "default",
+            "edge",
+            "chrome",
+            "firefox",
+            "ie"
+          ]
+        },
+        "auto_confirm_uac": {
+          "type": "boolean"
+        },
+        "elevate": {
+          "type": "boolean"
+        },
+        "software_set": {
+          "type": "string"
+        },
+        "locale": {
+          "type": "string"
+        },
+        "interactivity": {
+          "enum": [
+            "default",
+            "automated",
+            "off",
+            "live"
+          ]
+        },
+        "network_mode": {
+          "enum": [
+            "isolated",
+            "fakenet",
+            "mitm",
+            "tor",
+            "guarded",
+            "proxy"
+          ]
+        },
+        "tls_intercept": {
+          "type": "boolean"
+        },
+        "tor_exit_country": {
+          "enum": [
+            "any",
+            "at",
+            "ca",
+            "ch",
+            "cz",
+            "de",
+            "es",
+            "fi",
+            "fr",
+            "gb",
+            "ie",
+            "is",
+            "it",
+            "nl",
+            "no",
+            "pl",
+            "ro",
+            "se",
+            "us"
+          ]
+        },
+        "guest_image": {
+          "enum": [
+            "default",
+            "debian-arm64",
+            "android14",
+            "win11",
+            "win10",
+            "server2025"
+          ]
+        },
+        "live_video": {
+          "type": "boolean"
+        },
+        "control_mode": {
+          "enum": [
+            "automatic",
+            "manual",
+            "hybrid"
+          ]
+        },
+        "extend_max_seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 600
+        },
+        "idle_fallback_seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 900
+        },
+        "automation_profile": {
+          "type": "string"
+        },
+        "automation": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "actions": {
+              "type": "object",
+              "properties": {
+                "click_dialogs": {
+                  "type": "boolean"
+                },
+                "extra_labels": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "move_mouse": {
+                  "type": "boolean"
+                },
+                "scroll": {
+                  "type": "boolean"
+                },
+                "type_text": {
+                  "type": "boolean"
+                },
+                "open_documents": {
+                  "type": "boolean"
+                },
+                "enable_macros": {
+                  "type": "boolean"
+                },
+                "browse_urls": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "reboot": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "click_dialogs",
+                "extra_labels",
+                "move_mouse",
+                "scroll",
+                "type_text",
+                "open_documents",
+                "enable_macros",
+                "browse_urls",
+                "reboot"
+              ],
+              "additionalProperties": false
+            },
+            "timing": {
+              "type": "object",
+              "properties": {
+                "start_delay_seconds": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "interval_min_ms": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "interval_max_ms": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "reboot_after_seconds": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "start_delay_seconds",
+                "interval_min_ms",
+                "interval_max_ms",
+                "reboot_after_seconds"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "id",
+            "name",
+            "actions",
+            "timing"
+          ],
+          "additionalProperties": false,
+          "description": "the profile's actions, embedded by the backend; left out without a profile"
+        }
+      },
+      "required": [
+        "duration_seconds",
+        "start_location",
+        "change_extension",
+        "hide_source",
+        "command_line",
+        "browser",
+        "auto_confirm_uac",
+        "elevate",
+        "software_set",
+        "locale",
+        "interactivity",
+        "network_mode",
+        "tls_intercept",
+        "tor_exit_country",
+        "guest_image",
+        "live_video",
+        "control_mode",
+        "extend_max_seconds",
+        "idle_fallback_seconds",
+        "automation_profile"
+      ],
+      "additionalProperties": false
+    },
+    "run_id": {
+      "type": "string",
+      "pattern": "^(run_[0-9a-f]{8,64})?$"
+    },
+    "attempt": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 999
+    },
+    "recording_expires_at": {
+      "type": "string"
+    },
+    "target": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "file"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "url"
+            },
+            "url": {
+              "type": "string",
+              "pattern": "^https?://\\S+$",
+              "maxLength": 2048
+            },
+            "mode": {
+              "enum": [
+                "open",
+                "download"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "url",
+            "mode"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "tools": {
+      "type": "array",
+      "maxItems": 10,
+      "items": {
+        "type": "object",
+        "properties": {
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "name": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "kind": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sha256",
+          "name",
+          "size",
+          "kind"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": [
+    "version",
+    "route",
+    "sha256",
+    "options",
+    "run_id",
+    "attempt",
+    "recording_expires_at",
+    "target",
+    "tools"
+  ],
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "route": {
+            "const": "linux-sandbox"
+          }
+        },
+        "required": [
+          "route"
+        ]
+      },
+      "then": {
+        "properties": {
+          "options": {
+            "properties": {
+              "duration_seconds": {
+                "type": "integer",
+                "minimum": 30,
+                "maximum": 200
+              },
+              "start_location": {
+                "enum": [
+                  "home",
+                  "desktop",
+                  "downloads",
+                  "appdata",
+                  "temp",
+                  "system",
+                  "root"
+                ]
+              },
+              "interactivity": {
+                "enum": [
+                  "default",
+                  "automated",
+                  "off",
+                  "live"
+                ]
+              },
+              "guest_image": {
+                "enum": [
+                  "default",
+                  "debian-arm64",
+                  "android14"
+                ]
+              },
+              "extend_max_seconds": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 300
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "route": {
+            "const": "cape"
+          }
+        },
+        "required": [
+          "route"
+        ]
+      },
+      "then": {
+        "properties": {
+          "options": {
+            "properties": {
+              "duration_seconds": {
+                "type": "integer",
+                "minimum": 30,
+                "maximum": 600
+              },
+              "start_location": {
+                "enum": [
+                  "default",
+                  "appdata"
+                ]
+              },
+              "interactivity": {
+                "enum": [
+                  "automated",
+                  "off",
+                  "live"
+                ]
+              },
+              "guest_image": {
+                "enum": [
+                  "default"
+                ]
+              },
+              "browser": {
+                "enum": [
+                  "none"
+                ]
+              },
+              "extend_max_seconds": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 0
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "route": {
+            "const": "windows-sandbox"
+          }
+        },
+        "required": [
+          "route"
+        ]
+      },
+      "then": {
+        "properties": {
+          "options": {
+            "properties": {
+              "duration_seconds": {
+                "type": "integer",
+                "minimum": 30,
+                "maximum": 900
+              },
+              "start_location": {
+                "enum": [
+                  "downloads",
+                  "desktop",
+                  "user_home",
+                  "appdata",
+                  "temp",
+                  "windows",
+                  "root"
+                ]
+              },
+              "interactivity": {
+                "enum": [
+                  "automated",
+                  "off",
+                  "live"
+                ]
+              },
+              "guest_image": {
+                "enum": [
+                  "win11",
+                  "win10",
+                  "server2025"
+                ]
+              },
+              "extend_max_seconds": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 600
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "route": {
+            "const": "browser-check"
+          }
+        },
+        "required": [
+          "route"
+        ]
+      },
+      "then": {
+        "properties": {
+          "options": {
+            "properties": {
+              "duration_seconds": {
+                "type": "integer",
+                "minimum": 30,
+                "maximum": 300
+              },
+              "start_location": {
+                "enum": [
+                  "downloads"
+                ]
+              },
+              "interactivity": {
+                "enum": [
+                  "off",
+                  "live"
+                ]
+              },
+              "guest_image": {
+                "enum": [
+                  "win11",
+                  "win10",
+                  "server2025"
+                ]
+              },
+              "extend_max_seconds": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 600
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

@@ -222,6 +222,48 @@ mod tests {
         let wrong_kind = json!({"version": 1, "kind": "other", "job": JOB}).to_string();
         assert!(validate_purge_marker(&purge_name(JOB), wrong_kind.as_bytes()).is_err());
     }
+
+    /// The purge marker and receipt the sandbox publishes (apiary-sandbox#45).
+    #[test]
+    fn the_purge_marker_and_receipt_are_the_published_ones() {
+        let examples: Value = serde_json::from_str(include_str!("../contracts/sandbox/examples.json")).unwrap();
+        let example = &examples["purge"];
+        let run = example["run_id"].as_str().unwrap();
+        let artifacts: Vec<Artifact> = serde_json::from_value(example["artifacts"].clone()).unwrap();
+        let written: Value = serde_json::from_str(&run_purge_body(run, &artifacts, false)).unwrap();
+        assert_eq!(&written, example);
+        assert_eq!(validate_purge_marker(&purge_name(run), example.to_string().as_bytes()).unwrap(), run);
+
+        // Every kind of artifact, and no other.
+        let schema: Value = serde_json::from_str(include_str!("../contracts/sandbox/purge.schema.json")).unwrap();
+        let published: std::collections::BTreeSet<String> = schema["properties"]["artifacts"]["items"]["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|kind| kind["properties"]["type"]["enum"].as_array().unwrap())
+            .map(|tag| tag.as_str().unwrap().to_string())
+            .collect();
+        let none = String::new;
+        let all = [
+            Artifact::LinuxJob { job: none() },
+            Artifact::WindowsJob { job: none() },
+            Artifact::CapeResult { sha256: none() },
+            Artifact::GhidraResult { sha256: none() },
+            Artifact::RevdeckResult { sha256: none() },
+            Artifact::StatictoolsResult { sha256: none() },
+            Artifact::Tool { sha256: none() },
+        ];
+        let known = all.iter().map(|a| serde_json::to_value(a).unwrap()["type"].as_str().unwrap().to_string()).collect();
+        assert_eq!(published, known);
+
+        let receipt: Value = serde_json::from_str(include_str!("../contracts/sandbox/purge-receipt.schema.json")).unwrap();
+        for (field, kind) in [
+            ("run_id", "string"), ("dry_run", "boolean"), ("verified", "boolean"), ("reason", "string"),
+            ("removed", "array"), ("would_remove", "array"), ("downloads_removed", "array"),
+        ] {
+            assert_eq!(receipt["properties"][field]["type"], kind, "{field}");
+        }
+    }
 }
 
 #[cfg(test)]
