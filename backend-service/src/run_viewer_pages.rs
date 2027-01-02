@@ -166,11 +166,28 @@ pub async fn navigation(
 /// each step still names. JSON readers stop at about a hundred levels.
 const MAX_NESTED: usize = 24;
 
+/// This answer's own limits: the report is a file, whoever wrote it. The first
+/// two are the writer's (`webpage.py`), so an ordinary report is not cut.
+const MAX_STEPS: usize = 300;
+const MAX_ADDRESS: usize = 4096;
+const MAX_TITLE: usize = 1024;
+/// Bytes of all steps together.
+const MAX_STEPS_BYTES: usize = 4 * 1024 * 1024;
+
 fn navigation_answer(run_id: &str, analyzer: &str, sandbox: &Value, webpages: Option<&Value>, order: &str, job: &str) -> Value {
     let empty = Value::Null;
     let webpages_or = webpages.unwrap_or(&empty);
     let recorded = webpages_or["navigation"]["entries"].is_array();
-    let entries = list(&webpages_or["navigation"], "entries");
+    let all = list(&webpages_or["navigation"], "entries");
+    let entries = &all[..all.len().min(MAX_STEPS)];
+    let shortened = std::cell::Cell::new(false);
+    let clip = |value: &str, most: usize| match value.char_indices().nth(most) {
+        Some((end, _)) => {
+            shortened.set(true);
+            format!("{}\u{2026}", &value[..end])
+        }
+        None => value.to_string(),
+    };
     let pages = list(webpages_or, "pages");
     let text_of_state = if job.is_empty() {
         "This analyzer has not started a sandbox job yet."
@@ -186,28 +203,31 @@ fn navigation_answer(run_id: &str, analyzer: &str, sandbox: &Value, webpages: Op
     let t0 = payload_start(sandbox);
     let run = encode(run_id);
     let page_of = |id: &str| pages.iter().find(|page| !id.is_empty() && text(page, "id") == id);
-    let index: std::collections::HashMap<&str, usize> = entries.iter().enumerate().map(|(n, entry)| (text(entry, "id"), n)).collect();
+    let index: std::collections::HashMap<&str, usize> = all.iter().enumerate().map(|(n, entry)| (text(entry, "id"), n)).collect();
     let from: Vec<Option<usize>> = entries.iter().map(|entry| index.get(text(entry, "from")).copied()).collect();
     let name = |entry: &Value| {
         let title = page_of(text(entry, "page")).map(|page| text(page, "title")).unwrap_or("");
-        if title.is_empty() { text(entry, "url").to_string() } else { title.to_string() }
+        if title.is_empty() { clip(text(entry, "url"), MAX_ADDRESS) } else { clip(title, MAX_TITLE) }
     };
-    let node = |n: usize| {
+    // A step among the first `shown`: one it came from beyond them is not named.
+    let node = |n: usize, shown: usize| {
         let entry = &entries[n];
+        let parent = from[n].filter(|parent| *parent < shown);
         let status = entry["status"].as_u64().unwrap_or(0);
-        let kind = text(entry, "kind");
-        let kind_label = match (kind, status) {
+        let kind = clip(text(entry, "kind"), 64);
+        let kind_label = match (kind.as_str(), status) {
             ("redirect", _) => format!("Redirect ({status})"),
             ("frame", 0 | 200) => "Frame".to_string(),
             (_, 0 | 200) => "Page".to_string(),
             ("frame", _) => format!("Frame, answered {status}"),
             _ => format!("Page, answered {status}"),
         };
-        let how = match from[n] {
+        let how = match parent {
             Some(parent) => step_text(text(entry, "relation"), text(entry, "confidence"), &name(&entries[parent])),
+            None if from[n].is_some() => "The step it came from is not shown here.".to_string(),
             None if text(entry, "reason") == "browser-started" => "The browser itself started it, not a page.".to_string(),
             None if text(entry, "reason_text").is_empty() => "Origin not known.".to_string(),
-            None => format!("Origin not known: {}.", text(entry, "reason_text")),
+            None => format!("Origin not known: {}.", clip(text(entry, "reason_text"), MAX_TITLE)),
         };
         let page = text(entry, "page");
         let analysis = page_of(page).map(|_| format!("/analysis/web/{run}/{}", encode(page)));
@@ -219,43 +239,69 @@ fn navigation_answer(run_id: &str, analyzer: &str, sandbox: &Value, webpages: Op
             Some(format!("/analysis/web/{run}/{}?tab=http&request={flow}{analyzer}", encode(text(page, "id"))))
         });
         json!({
-            "key": text(entry, "id"),
-            "from": from[n].map(|parent| text(&entries[parent], "id")),
+            "key": clip(text(entry, "id"), 64),
+            "from": parent.map(|parent| clip(text(&entries[parent], "id"), 64)),
             "kind": kind,
             "kind_label": kind_label,
-            "title": page_of(page).map(|page| text(page, "title")).unwrap_or(""),
-            "url": text(entry, "url"),
+            "title": clip(page_of(page).map(|page| text(page, "title")).unwrap_or(""), MAX_TITLE),
+            "url": clip(text(entry, "url"), MAX_ADDRESS),
             "at_text": entry["at"].as_f64().map(|s| offset_text(t0, &epoch_iso(s))).unwrap_or_default(),
             "how": how,
             "analysis_href": analysis,
             "request_href": request,
         })
     };
+    let mut bytes = 0;
+    let shown = (0..entries.len())
+        .take_while(|n| {
+            bytes += node(*n, entries.len()).to_string().len();
+            bytes <= MAX_STEPS_BYTES
+        })
+        .count();
+    // Only what is shown counts.
+    shortened.set(false);
+    let entries = &entries[..shown];
+    let node = |n: usize| node(n, shown);
     let omitted = webpages_or["navigation"]["omitted"].as_u64().unwrap_or(0);
+    let mut left_out = Vec::new();
+    if omitted > 0 {
+        left_out.push(format!("{} more steps were beyond what the run keeps.", count(omitted)));
+    }
+    if shown < all.len() {
+        left_out.push(format!("{} more steps are not shown here: the answer is limited in size.", count((all.len() - shown) as u64)));
+    }
     let mut answer = json!({
         "state": if recorded { "recorded" } else { "not-kept" },
         "text": text_of_state,
         "count_text": format!("{} {}", count(entries.len() as u64), if entries.len() == 1 { "step" } else { "steps" }),
-        "omitted_text": if omitted > 0 { format!("{} more steps were beyond what the run keeps.", count(omitted)) } else { String::new() },
+        "omitted_text": "",
         "tree": [],
         "unlinked": [],
         "rows": [],
     });
+    // Said last: what was shortened is known only once the steps are written.
+    let mut said = |mut answer: Value| {
+        if shortened.get() {
+            left_out.push("Long addresses or titles are shortened.".to_string());
+        }
+        answer["omitted_text"] = json!(left_out.join(" "));
+        answer
+    };
     if order == "time" {
         let mut by_time: Vec<usize> = (0..entries.len()).collect();
         by_time.sort_by(|a, b| entries[*a]["at"].as_f64().unwrap_or(0.0).total_cmp(&entries[*b]["at"].as_f64().unwrap_or(0.0)));
         answer["rows"] = by_time.into_iter().map(node).collect();
-        return answer;
+        return said(answer);
     }
     let mut children = vec![Vec::new(); entries.len()];
-    for (n, parent) in from.iter().enumerate() {
-        if let Some(parent) = parent {
-            children[*parent].push(n);
+    for (n, parent) in from.iter().take(shown).enumerate() {
+        if let Some(parent) = parent.filter(|parent| *parent < shown) {
+            children[parent].push(n);
         }
     }
     let mut listed = vec![false; entries.len()];
     let (mut tree, mut unlinked) = (Vec::new(), Vec::new());
-    let roots = (0..entries.len()).filter(|n| from[*n].is_none());
+    let roots = (0..entries.len()).filter(|n| from[*n].filter(|parent| *parent < shown).is_none());
     // After the roots, whatever no root leads to: records that go in a circle.
     for start in roots.chain(0..entries.len()) {
         if listed[start] {
@@ -269,7 +315,7 @@ fn navigation_answer(run_id: &str, analyzer: &str, sandbox: &Value, webpages: Op
     let found = |list: Vec<(usize, Value)>| list.into_iter().map(|(_, found)| found).collect::<Value>();
     answer["tree"] = found(tree);
     answer["unlinked"] = found(unlinked);
-    answer
+    said(answer)
 }
 
 /// A step with what followed from it. `listed` keeps each step to one place,
@@ -778,6 +824,49 @@ mod tests {
         let rows = navigation(&graph, "time");
         assert_eq!(keys(&rows["rows"]), ["n1", "n2", "n3", "n4", "n5", "n6"]);
         assert_eq!((&rows["rows"][3]["from"], rows["rows"][3].get("children")), (&json!("n2"), None));
+    }
+
+    /// apiary-backend#284: the answer has limits of its own, whatever the file
+    /// holds, and says what they left out.
+    #[test]
+    fn a_report_beyond_the_limits_is_cut_and_the_answer_says_so() {
+        let mut entries = vec![step(1, "page", "1", "", "", "browser-started")];
+        entries.extend((2..=302).map(|n| step(n, "page", "", "n1", "link", "")));
+        let answer = navigation(&nav(entries), "time");
+        assert_eq!(answer["rows"].as_array().unwrap().len(), 300);
+        assert_eq!(answer["count_text"], "300 steps");
+        assert_eq!(answer["omitted_text"], "2 more steps are not shown here: the answer is limited in size.");
+
+        let mut long = step(1, "page", "", "", "", "browser-started");
+        long["url"] = json!(format!("https://example.test/{}", "\u{e9}".repeat(5000)));
+        let answer = navigation(&nav(vec![long, step(2, "page", "", "n1", "link", "")]), "tree");
+        assert_eq!(answer["tree"][0]["url"].as_str().unwrap().chars().count(), 4097);
+        assert!(answer["tree"][0]["children"][0]["how"].as_str().unwrap().chars().count() < 4200);
+        assert_eq!(answer["omitted_text"], "Long addresses or titles are shortened.");
+
+        // Within every limit of one step, but too much together.
+        let big = |n: u64| {
+            let mut s = step(n, "page", "", "", "", "no-request");
+            s["url"] = json!("\u{10000}".repeat(4096));
+            s
+        };
+        let answer = navigation(&nav((1..=300).map(big).collect()), "time");
+        assert!(serde_json::to_string(&answer).unwrap().len() < 4 * 1024 * 1024 + 4096);
+        assert!(answer["omitted_text"].as_str().unwrap().contains("are not shown here"));
+    }
+
+    #[test]
+    fn a_step_whose_origin_was_cut_off_says_so() {
+        let mut entries: Vec<Value> = (1..=299).map(|n| step(n, "page", "", "", "", "browser-started")).collect();
+        // Its origin comes after it in the file, beyond the limit.
+        entries.push(step(300, "page", "", "n301", "link", ""));
+        entries.push(step(301, "page", "", "", "", "browser-started"));
+        for order in ["tree", "time"] {
+            let answer = navigation(&nav(entries.clone()), order);
+            let all = if order == "tree" { &answer["unlinked"] } else { &answer["rows"] };
+            let cut = all.as_array().unwrap().iter().find(|s| s["key"] == "n300").unwrap();
+            assert_eq!((&cut["from"], &cut["how"]), (&Value::Null, &json!("The step it came from is not shown here.")));
+        }
     }
 
     #[test]
