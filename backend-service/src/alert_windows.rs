@@ -307,7 +307,7 @@ async fn release_one(es: &Es, windows: &[Window], window: &Window, now: DateTime
             let slow = matches!(kind, AlertKind::IngestLag | AlertKind::DeliveryLag);
             let patience = STILL_SEEN + if slow { slow_check } else { Duration::ZERO };
             let seen = record["LastSeen"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok());
-            !record["Acknowledged"].as_bool().unwrap_or(false) && seen.is_some_and(|at| (now - at.to_utc()).to_std().unwrap_or_default() <= patience)
+            !record["Acknowledged"].as_bool().unwrap_or(false) && !crate::alert_review::silences(record) && seen.is_some_and(|at| (now - at.to_utc()).to_std().unwrap_or_default() <= patience)
         });
         if still {
             open.push(title(record));
@@ -634,8 +634,15 @@ pub async fn preview(State(state): State<AppState>, Json(scope): Json<Scope>) ->
     }
     let count = matching.len();
     matching.truncate(PREVIEW_NAMED);
-    let complete = found["hits"]["total"]["value"].as_u64().unwrap_or(0) <= MOST_PREVIEWED as u64;
-    Ok(Json(json!({"since": since, "count": count, "complete": complete, "alerts": matching})))
+    // A failed shard or a timeout leaves alerts out without lowering anything else.
+    let incomplete = if crate::es::shards_failed(&found) > 0 || found["timed_out"] == true {
+        Some("The search answered only in part, so alerts can be missing here. Preview again.")
+    } else if found["hits"]["total"]["value"].as_u64().unwrap_or(0) > MOST_PREVIEWED as u64 {
+        Some("There were more alerts than one preview looks at.")
+    } else {
+        None
+    };
+    Ok(Json(json!({"since": since, "count": count, "complete": incomplete.is_none(), "incomplete_reason": incomplete, "alerts": matching})))
 }
 
 #[cfg(test)]

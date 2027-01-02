@@ -115,6 +115,9 @@ fn a_condition_without_events_opens_it_again_only_after_it_was_gone() {
     // A worker that was not running has not seen it gone.
     assert!(!reopen(&mut resolved_record(decided, gone), &finding, now - chrono::Duration::minutes(2), now));
     assert!(reopen(&mut resolved_record(decided, gone), &finding, watching, now));
+    // A worker a few passes old has seen what lasts: what it only now sees is
+    // back. A resolved alert is quiet, so missing this would miss the outage.
+    assert!(reopen(&mut resolved_record(decided, gone), &finding, now - chrono::Duration::minutes(10), now));
 }
 
 fn app(url: &str, user: &Signer) -> axum::Router {
@@ -216,4 +219,63 @@ fn the_list_filters_and_the_waiting_times_name_what_they_say() {
     assert_eq!((states["unassigned"].as_u64(), states["resolved"].as_u64()), (Some(3), Some(0)));
     assert_eq!(waiting[0]["severity"], "critical");
     assert_eq!(waiting[0]["oldest"], "2026-12-01T00:00:00Z");
+}
+
+#[test]
+fn resolving_is_recorded_as_what_silenced_it() {
+    let resolved = done(&Review::default(), "alice", &ask("resolve", 0, "our own scanner"));
+    let entry = resolved.history.last().unwrap();
+    assert_eq!((entry.action.as_str(), entry.by.as_str(), entry.silenced), ("resolve", "alice", true));
+    assert_eq!(action_label(entry), "Resolved it; quiet until there is new evidence");
+    let again = done(&resolved, "bob", &ask("reopen", 1, "not ours"));
+    assert!(!again.history.last().unwrap().silenced);
+}
+
+/// apiary-backend#263: an account made again in the identity provider is stored twice.
+#[tokio::test]
+async fn an_account_made_again_is_offered_once_as_it_was_seen_last() {
+    let store = Store::start().await;
+    let user = |subject: &str, name: &str, role: &str, month: u32| {
+        json!({"subject": subject, "last_username": name, "role_snapshot": role, "last_seen_at": format!("2026-{month:02}-01T00:00:00Z")})
+    };
+    store.put(
+        "dashboard-users-v1",
+        "users",
+        json!({"payload": {"users": [
+            user("bob-before", "bob", "admin", 1), user("bob-now", "bob", "admin", 12),
+            user("carl-before", "carl", "admin", 1), user("carl-now", "carl", "viewer", 12),
+        ]}}),
+    );
+    let state = crate::caller_limits_router_tests::state(&store.url);
+    let offered = crate::preferences::administrators(&state).await.unwrap();
+    assert_eq!(offered, [("bob-now".to_string(), "bob".to_string())]);
+}
+
+/// Decided 1 January: gone and back within the hour is the same occurrence,
+/// and the page and the history say so.
+#[test]
+fn a_resolved_condition_back_within_the_hour_is_noted_and_stays_quiet() {
+    let now = Utc::now();
+    let decided = now - chrono::Duration::hours(3);
+    let watching = now - chrono::Duration::days(1);
+    let finding = Finding::new(AlertKind::DeadLetters, "");
+    let absent_after = chrono::Duration::minutes(3);
+    let back = |record: &mut Value, watching| back_within(record, &finding, absent_after, watching, now);
+    let minutes = |n| now - chrono::Duration::minutes(n);
+
+    // Seen a pass ago, gone for over an hour (that reopens), or a worker that
+    // was not watching all that time: nothing to note.
+    assert!(!back(&mut resolved_record(decided, minutes(1)), watching));
+    assert!(!back(&mut resolved_record(decided, minutes(90)), watching));
+    assert!(!back(&mut resolved_record(decided, minutes(20)), minutes(5)));
+
+    let mut record = resolved_record(decided, minutes(20));
+    assert!(back(&mut record, watching));
+    assert!(back(&mut record, watching), "once more");
+    let review = Review::of(&record);
+    assert_eq!((review.history.len(), review.state.as_str(), review.revision, review.since), (2, RESOLVED, 1, Some(decided)));
+    let entry = review.history.last().unwrap();
+    assert_eq!((entry.by.as_str(), action_label(entry)), ("system", "Back within an hour, counted as the same occurrence"));
+    let shown = standing(&review, &TimeDisplay::default());
+    assert!(shown["quiet"].as_str().unwrap().starts_with("It was back within an hour and counts as the same occurrence."), "{shown}");
 }

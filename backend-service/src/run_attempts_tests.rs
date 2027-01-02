@@ -260,3 +260,17 @@ fn the_environment_changes_with_the_set_up_not_with_the_probe() {
     assert_eq!(revision(report(9, true, 0)), revision(report(8, true, 5)));
     assert_ne!(revision(report(9, true, 0)), revision(report(9, false, 0)));
 }
+
+#[test]
+fn a_report_is_ready_when_it_was_first_read_not_when_the_host_ended() {
+    let mut r = run("linux-sandbox");
+    end(&mut r, "completed", "linux-1");
+    track(&mut r, t(9), |_, _, _, _| Some(json!({"started_at": at(2), "completed_at": at(8)})), |_| None);
+    let a = &r.attempt_log[0];
+    assert_eq!((a.finished_at.clone(), a.report_ready_at.clone()), (at(8), at(9)));
+    // A failed attempt leaves no report to wait for.
+    let mut r = run("linux-sandbox");
+    end(&mut r, "failed", "linux-2");
+    track(&mut r, t(9), nothing, |_| None);
+    assert!(r.attempt_log[0].report_ready_at.is_empty());
+}

@@ -145,6 +145,7 @@ struct Group {
     waiting: Spans,
     working: Spans,
     total: Spans,
+    report: Spans,
 }
 
 /// The size bands of the split by sample size, smallest first, each with the
@@ -201,6 +202,8 @@ fn add_attempt(group: &mut Group, attempt: &Attempt) {
     group.working.add(&attempt.started_at, &attempt.finished_at, started_seen || finished_seen);
     if attempt.state == "completed" {
         group.total.add(&attempt.queued_at, &attempt.finished_at, finished_seen);
+        // Always as this service saw it.
+        group.report.add(&attempt.queued_at, &attempt.report_ready_at, true);
     }
 }
 
@@ -269,6 +272,7 @@ fn answer(runs: &[WorkbenchRun], window: &Window, by: SplitBy) -> Value {
                 "waiting": g.waiting.answer(),
                 "working": g.working.answer(),
                 "total": g.total.answer(),
+                "report": g.report.answer(),
             })
         })
         .collect();

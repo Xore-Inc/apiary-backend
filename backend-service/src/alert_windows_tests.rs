@@ -92,7 +92,9 @@ fn search(docs: &BTreeMap<(String, String), (Value, i64)>, indices: &str, body: 
     let buckets: Vec<Value> = buckets.iter().map(|(key, n)| json!({"key": key, "doc_count": n})).collect();
     hits.retain(|hit| body["search_after"][0].as_u64().is_none_or(|after| hit["sort"][0].as_u64().unwrap() > after));
     hits.truncate(body["size"].as_u64().unwrap_or(10) as usize);
-    axum::Json(json!({"took": 1, "timed_out": false, "_shards": {"total": 1, "successful": 1, "failed": 0},
+    // A test says a shard failed by writing ("failed-shard", index).
+    let failed = u64::from(docs.keys().any(|(kind, index)| kind == "failed-shard" && indices.contains(index.as_str())));
+    axum::Json(json!({"took": 1, "timed_out": false, "_shards": {"total": 1 + failed, "successful": 1, "failed": failed},
         "hits": {"total": {"value": total, "relation": "eq"}, "hits": hits}, "aggregations": {"held": {"buckets": buckets}}}))
     .into_response()
 }
@@ -206,6 +208,12 @@ async fn a_window_is_created_once_listed_previewed_and_cancelled() {
     let (status, preview) = call("POST", "/api/v1/alert-windows/preview", "admin", json!({"kinds": ["sensor.stale"], "sensors": ["cowrie"]})).await;
     assert_eq!(status, StatusCode::OK, "{preview}");
     assert_eq!((preview["count"].clone(), preview["alerts"][0]["key"].clone()), (json!(1), json!("stale:cowrie")));
+    assert_eq!((preview["complete"].clone(), preview["incomplete_reason"].clone()), (json!(true), Value::Null));
+    // A search that answers in part is not a whole count, however small.
+    store.put("failed-shard", ALERTS, json!({}));
+    let (_, partial) = call("POST", "/api/v1/alert-windows/preview", "admin", json!({"kinds": ["sensor.stale"], "sensors": ["cowrie"]})).await;
+    assert_eq!((partial["complete"].clone(), partial["count"].clone(), partial["alerts"][0]["key"].clone()), (json!(false), json!(1), json!("stale:cowrie")));
+    assert!(partial["incomplete_reason"].as_str().is_some_and(|reason| reason.contains("in part")), "{partial}");
 
     assert_eq!(call("DELETE", uri, "admin", Value::Null).await.0, StatusCode::NO_CONTENT);
     assert_eq!(call("DELETE", uri, "admin", Value::Null).await.0, StatusCode::NO_CONTENT, "again");

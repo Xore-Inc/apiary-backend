@@ -136,6 +136,24 @@ fn rows_split_by_sample_size_smallest_first() {
 }
 
 #[test]
+fn the_time_until_the_report_is_there_is_its_own_figure() {
+    let mut done = attempt(1, 0, Some(5), Some(8), "completed");
+    done.report_ready_at = at(20);
+    let runs = [
+        run(0, vec![done]),
+        run(0, vec![attempt(1, 0, Some(1), Some(2), "completed")]),
+        run(0, vec![attempt(1, 0, Some(1), Some(2), "failed")]),
+    ];
+    let report = &answer(&runs, &ALWAYS, SplitBy::Nothing)["rows"][0]["report"];
+    // Seen by this service, so approximate. A completed attempt from before the
+    // time was kept is missing; a failed one leaves no report.
+    assert_eq!(
+        (report["count"].as_u64(), report["p50_seconds"].as_f64(), report["approximate"].as_u64(), report["missing"].as_u64()),
+        (Some(1), Some(20.0), Some(1), Some(1))
+    );
+}
+
+#[test]
 fn windows_are_checked_and_counted_back_from_now() {
     let now = time(&at(0)).unwrap();
     let q = |since: &str| PerformanceQuery { since: Some(since.into()), ..Default::default() };

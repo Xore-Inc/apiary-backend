@@ -859,6 +859,9 @@ const ADMIN_READ_ROUTES: &[&str] = &[
     // Which runs produced a file and what they produced, with paths in the
     // guest (APIARY#4663).
     "/api/v1/payloads/{hash}/derivations",
+    // Pictures of a document's pages: what the file shows (APIARY#4726).
+    "/api/v1/payloads/{hash}/pages",
+    "/api/v1/payloads/{hash}/pages/{page}",
     // APIARY#4399: a model's words on a captured request.
     "/api/v1/workbench/runs/{id}/explanations/{analyzer_id}",
     // A run's whole data as one zip, with the sample (APIARY#4560).
@@ -881,6 +884,7 @@ const ADMIN_READ_ROUTES: &[&str] = &[
     "/api/v1/workbench/runs/{id}/viewer/{analyzer_id}/debug",
     "/api/v1/workbench/runs/{id}/viewer/{analyzer_id}/pages",
     "/api/v1/workbench/runs/{id}/viewer/{analyzer_id}/behaviours",
+    "/api/v1/workbench/runs/{id}/viewer/{analyzer_id}/navigation",
     // APIARY#4666: analysts' notes.
     "/api/v1/workbench/runs/{id}/viewer/{analyzer_id}/notes",
     "/api/v1/config/history",
