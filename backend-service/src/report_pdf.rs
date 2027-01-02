@@ -377,18 +377,6 @@ fn advance(face: Face, c: char) -> f64 {
     f64::from(font.get_glyph_width(glyph).unwrap_or(0)) / f64::from(font.units_per_em.max(1))
 }
 
-/// A character that leaves no mark of its own on paper, or changes how its
-/// neighbours are shown: the soft hyphen, fillers, zero width and the marks
-/// that turn the direction of writing.
-pub(crate) fn unseen(c: char) -> bool {
-    matches!(
-        c,
-        '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
-            | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
-            | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}'
-    )
-}
-
 /// The text as the face can show it. The faces cover Latin, and recorded
 /// bytes are not bound to it: a character the face has no glyph for, and
 /// every control character, is written as its code point (`\u{1b}`,
@@ -398,7 +386,7 @@ pub(crate) fn unseen(c: char) -> bool {
 /// a result must not be passed through here again; draw it with `line`.
 fn printable(face: Face, value: &str) -> std::borrow::Cow<'_, str> {
     let font = &faces()[face as usize];
-    let shown = |c: char| c == ' ' || !c.is_control() && !c.is_whitespace() && !unseen(c) && font.lookup_glyph_index(c as u32).is_some();
+    let shown = |c: char| c == ' ' || !c.is_whitespace() && !crate::run_notes::invisible(c) && font.lookup_glyph_index(c as u32).is_some();
     if value.chars().all(shown) && !value.contains("\\u{") {
         return std::borrow::Cow::Borrowed(value);
     }
@@ -509,6 +497,11 @@ fn tape_rows(width: f64, value: &str, line_ends_written: bool) -> Vec<String> {
             _ => line,
         };
         let mut shown = printable(Face::Mono, line).into_owned();
+        // Spaces at the end of a recorded line would not be seen.
+        let words_end = shown.trim_end_matches(' ').len();
+        let spaces = shown.len() - words_end;
+        shown.truncate(words_end);
+        shown.push_str(&"\\u{20}".repeat(spaces));
         if ended && line_ends_written {
             shown.push_str("\\u{a}");
         }
@@ -2008,7 +2001,7 @@ mod tests {
     #[test]
     fn white_space_and_unseen_characters_read_back() {
         let texts = [
-            "a b", "a  b", "a   b", " a b", "a b ", "  ", "a\tb", "a    b", "a\nb", "a\r\nb", "a\u{a0}b", "a\u{3000}b",
+            "a b", "a  b", "a   b", " a b", "a b ", "a b  ", "  ", "a\tb", "a    b", "a\nb", "a\r\nb", "a\u{a0}b", "a\u{3000}b",
             "a\u{200b}b", "a\u{ad}b", "ab", "a\u{202e}b", "a\\u{20}b",
         ];
         for (rows_of, name) in [(0, "wrapped"), (1, "value")] {

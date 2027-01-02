@@ -37,7 +37,7 @@ pub(crate) fn classify(raw: &str) -> Name {
     }
     // The mapping of UTS #46 drops what cannot be seen and folds look-alike
     // letters into ASCII ones. Either would pass a recorded name off as another.
-    if name.chars().any(|c| c.is_control() || c.is_whitespace() || crate::report_pdf::unseen(c)) {
+    if name.chars().any(|c| c.is_whitespace() || crate::run_notes::invisible(c)) {
         return Name::Malformed("a character no domain name has");
     }
     match idna::domain_to_ascii(name) {
